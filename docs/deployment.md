@@ -271,6 +271,13 @@ build/release/pyinstaller-dist/neu-box-deployment-tests/neu-box-deployment-tests
 /run/neu-box/sandbox-state/                     沙盒运行时状态
 ```
 
+BPF 的 `.rodata` 布局与受管策略属于 native ABI。升级到携带新布局的版本后，
+旧 pin 不会被复用：`setup` 加载时若发现 pinned 程序的 `.rodata` 布局、关联
+map 或实际策略（受管 major 清单、共享设备清单、宿主 mount namespace）与当前
+配置不一致，会明确报错，要求走 `neubox node pause` → `neubox node setup`
+重新加载，而不是就地替换或自动 detach。因此升级必须照常经过 pause/setup，
+不能只重启服务。
+
 安装后只有两个主要程序：`neuboxd`（Worker/守护进程）和 `neubox`（客户端，
 `/usr/local/bin/neubox`，唯一的公开命令）。
 

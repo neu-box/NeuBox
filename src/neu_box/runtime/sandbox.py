@@ -17,7 +17,7 @@ from datetime import datetime, timezone
 from typing import List, Optional
 
 from neu_box.config import sandbox_executable_path
-from neu_box.runtime import cgroup, devices
+from neu_box.runtime import bpf_policy, cgroup, devices
 from neu_box.runtime.containers import (
     ContainerIdentity,
     DockerExecutorError,
@@ -164,6 +164,16 @@ class SbxManager:
             logger.warning('读取 PID %s 的 cgroup 失败: %s', pid, exc)
         return ''
 
+    @staticmethod
+    def _policy_arguments(major: Optional[int]) -> list:
+        """native 私有策略参数: 受管 major 清单 + 精确共享设备清单。
+
+        清单来自 worker 配置（``NEU_BOX_BPF_EXTRA_MAJORS`` /
+        ``NEU_BOX_BPF_SHARED_DEVICES``）并并上本次发现的 major。所有
+        load/create 路径都走这里，保证同一份配置给出同一份策略。
+        """
+        return bpf_policy.native_arguments(major)
+
     def _run_native(self, *args) -> subprocess.CompletedProcess:
         """调用 native sandbox helper，返回 CompletedProcess。"""
         cmd = [self._native_path]
@@ -179,11 +189,11 @@ class SbxManager:
     def load_bpf(self) -> bool:
         """Ensure the native BPF program is loaded for managed devices."""
         major = self._device_major()
-        # CPU-only installations have no device filter; native helper cannot
-        # load a device program without a major and has nothing to enforce.
+        # CPU-only installations have no managed device major; there is nothing
+        # to enforce, so the program is not loaded at all.
         if major is None:
             return True
-        result = self._run_native('--device-major', str(major), 'load')
+        result = self._run_native(*self._policy_arguments(major), 'load')
         if result.returncode != 0:
             raise RuntimeError(f'加载 sandbox BPF 失败: {result.stderr.strip()}')
         return True
@@ -343,9 +353,8 @@ class SbxManager:
             # Native helper requires a device major even for CPU-only
             # sandboxes; major 0 simply matches no managed device.
             try:
-                major = self._device_major()
                 result = self._run_native(
-                    '--device-major', str(major if major is not None else 0),
+                    *self._policy_arguments(self._device_major()),
                     *args,
                 )
                 failed = result.returncode != 0

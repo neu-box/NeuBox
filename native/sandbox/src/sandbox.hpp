@@ -35,23 +35,64 @@ struct DeviceId {
     std::uint32_t minor;
 };
 
+auto operator==(const DeviceId& left, const DeviceId& right) -> bool;
+auto operator!=(const DeviceId& left, const DeviceId& right) -> bool;
+
 struct CgroupMajorKey {
     std::uint64_t cgroup_id;
     std::uint32_t major;
     std::uint32_t padding;
 };
 
+// .rodata 中两份清单的容量。必须与 bpf/device_block.bpf.c 的
+// BPF_CONFIG_MAX_MAJORS / BPF_CONFIG_MAX_SHARED 一致；超限清单在解析阶段
+// 直接失败，不截断。
+inline constexpr std::size_t kMaxManagedMajors = 16;
+inline constexpr std::size_t kMaxSharedDevices = 16;
+
 // .rodata 布局，必须与 bpf/device_block.bpf.c 的 struct bpf_config 一致。
-// 加载时会用 bpf_map__value_size() 复核，不一致直接拒绝加载。
+// 加载时会用 bpf_map__value_size() 复核，不一致直接拒绝加载；旧的 pinned
+// 程序也会因为布局/关联不符被拒绝复用。
 struct BpfConfig {
-    std::uint32_t device_major;
-    std::uint32_t padding;
+    std::uint32_t major_count;
+    std::uint32_t majors[kMaxManagedMajors];
+    std::uint32_t shared_count;
+    DeviceId shared[kMaxSharedDevices];
     std::uint64_t host_mnt_ns;
 };
 
+// 一份规范化后的受管策略: 受管 major 清单 + 精确共享设备清单。
+// 两份清单都去重升序，容量有界；行情来自用户态配置，native 侧不认识厂商
+// 常量。它只决定 BPF 的判定覆盖范围，不代表可分配设备。
+struct BpfPolicy {
+    std::vector<std::uint32_t> managed_majors;
+    std::vector<DeviceId> shared_devices;
+};
+
+// 把一份策略规范化（去重升序）并校验容量；不合法时抛异常。容量按最终
+// 规范化集合计算，超限一律失败，不截断。
+auto normalize_bpf_policy(const BpfPolicy& policy) -> BpfPolicy;
+
+// 私有 CLI 参数解析: "195,236" 形式的 major 清单与 "195:255,236:0" 形式的
+// 精确共享清单。空串表示空清单（显式关闭），非法项或溢出抛异常。
+auto parse_managed_majors(std::string_view text) -> std::vector<std::uint32_t>;
+auto parse_shared_devices(std::string_view text) -> std::vector<DeviceId>;
+
+// BpfConfig 与 BpfPolicy 的互转。任一方向的容量/解析问题都抛异常：坏配置
+// 不能被当成"范围外放行"。
+auto policy_from_config(const BpfConfig& config) -> BpfPolicy;
+auto config_from_policy(const BpfPolicy& policy, std::uint64_t host_mnt_ns) -> BpfConfig;
+
+// 比对 pinned .rodata 里的实际配置与期望策略；一致返回空串，不一致返回
+// 可读差异描述。
+auto describe_config_mismatch(const BpfConfig& actual, const BpfPolicy& expected,
+                             std::uint64_t host_mnt_ns) -> std::string;
+
 static_assert(sizeof(DeviceId) == 8);
 static_assert(sizeof(CgroupMajorKey) == 16);
-static_assert(sizeof(BpfConfig) == 16);
+static_assert(sizeof(BpfConfig) == 4 + 4 * kMaxManagedMajors + 4 +
+                                   8 * kMaxSharedDevices + 8);
+static_assert(sizeof(BpfConfig) % 8 == 0);
 
 class ProcessLock {
 public:
@@ -66,7 +107,7 @@ public:
 };
 
 void ensure_bpf_ready(const std::filesystem::path& object_path,
-                      std::uint32_t device_major);
+                      const BpfPolicy& policy);
 void validate_bpf_list_ready(const std::filesystem::path& object_path);
 void validate_bpf_status_ready(const std::filesystem::path& object_path);
 void require_bpf_ready();

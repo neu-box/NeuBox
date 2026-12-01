@@ -44,6 +44,11 @@ NEU_BOX_HOOK_BIN=/path/to/neu-box-hook uv run --frozen pytest -q tests/integrati
 make -C native/sandbox BUILD_DIR="$PWD/build/native-sandbox" test
 ```
 
+`test` 跑两组用户态用例：设备预留冲突（`tests/reservation_test.cpp`），以及
+BPF 受管范围策略与 pinned 配置读取路径（`tests/policy_test.cpp`）。后者把内核
+查询接口换成假实现，直接跑生产的解析/规范化/比对代码和 `.rodata` 读取路径，
+不需要 root、bpffs 或 pin，也不会加载或 attach 任何 BPF。
+
 完整构建会执行 native `make all test`、PyInstaller 打包和验收套件 `--self-check`：
 
 ```bash

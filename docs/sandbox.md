@@ -82,10 +82,19 @@ systemd D-Bus
 ## CLI
 
 ```text
-neu-box-sandbox [--bpf-object PATH] [--device-major MAJOR] COMMAND [ARGS...]
+neu-box-sandbox [--bpf-object PATH] [--managed-majors LIST]
+                [--shared-devices LIST] [--device-major MAJOR] COMMAND [ARGS...]
 ```
 
-`--device-major` 是 Python 侧发现的受管设备 major，`load` 和 `create` 必须显式提供。
+`--managed-majors` 是受管设备 major 清单（逗号分隔，可以是空串 = 没有受管
+major），`--shared-devices` 是精确共享的 `major:minor` 清单（同样可以是空串）。
+这两个是 Worker 的私有参数，`load` 和 `create` 必须显式给出；"没给参数"与
+"显式空清单"是两回事，前者直接报错。`--device-major MAJOR` 保留为单个 major
+的写法，与 `--managed-majors` 取并集，便于诊断时逐个指定。
+
+native CLI 与 BPF 都不认识任何厂商常量：受管范围完全来自这两个参数，`.rodata`
+里的一份 major 清单加一份精确共享清单。`major`/`minor` 都是十进制 uint32，
+共享项必须是精确 `major:minor`，没有通配。
 
 | 命令 | 作用 |
 | --- | --- |
@@ -124,6 +133,15 @@ tag 还必须与随包 `device_block.o` 在当前节点实际加载所得 tag �
 root attachment mode 必须精确为 `BPF_F_ALLOW_MULTI`，拒绝允许子 cgroup
 覆盖父级程序的挂载方式。部分缺失、同名外来程序、旧版 program，或 cgroup 存在但
 pin 丢失时，CLI 会 fail closed，不自动 detach 或热替换未知程序。
+
+`load`/`create` 还会核对 pinned program **实际生效的策略**：通过程序 fd 的
+`bpf_prog_info.nr_map_ids`/`map_ids` 找到它真正关联的 `.rodata`（内核里的名字
+形如 `device_b.rodata`，是 ELF 文件名前缀加节名），核对类型、`key_size`、
+`max_entries`、`value_size`（即布局）与只读属性，读 key 0 与期望的规范化配置
+比对。布局或策略/宿主 mount namespace 不一致、读不到、或多个 `.rodata` 候选时，
+明确报错要求 `neubox node pause` → `neubox node setup` 重载，不自动替换。
+只用内核已有的查询接口，不需要额外的 pin 或 `/run` 指纹文件：程序关联的 map
+仍在内核里，读得到。
 内核公开的 program tag 为 8 字节，这里用于发现陈旧或错配产物；它不是抵御
 恶意 root 的密码学证明，而 root 本身已经具备 detach/替换 BPF 的权限。
 
@@ -133,11 +151,29 @@ Worker 根据 `NEU_BOX_DEVICE_FILTER` 匹配 `/dev` 下的字符设备，通过
 `stat(2)` 获取实际 `major:minor` 后传给 CLI。native CLI 和 BPF 不按
 设备厂商维护固定的受管 major 列表。
 
+BPF 判定的受管范围是两份清单的并集语义：
+
+```
+受管 major  = {NEU_BOX_DEVICE_FILTER 扫出的单一 major（如果有）} ∪ NEU_BOX_BPF_EXTRA_MAJORS
+共享设备    = NEU_BOX_BPF_SHARED_DEVICES（精确 major:minor）
+```
+
+两个键的默认值（`195` / `195:255`）让不含它们的旧配置与旧版硬编码行为逐字
+等价：无论扫出来的 major 是什么（包括 CPU-only 路径的 0），`195` 照旧被管控、
+`195:255` 照旧放行。显式空值才是"这台机器没有额外 major / 没有共享例外"。
+辅助节点（`NEU_BOX_AUXILIARY_DEVICES`）不是卡，不参与这里，也不会被管控。
+
+判定顺序：非字符设备放行；受管清单外的 major 放行；精确共享清单命中的设备放行；
+其余进入下面的预留/委托判定。共享只按精确设备号匹配，没有通配。
+
 `reserved_devices` 保存实际设备号的精确预留 owner；
 `reserved_majors` 限制已在某个 major 上获得设备的 sandbox 访问其他
-minor。`195:255` 作为 NVIDIA control device 显式共享，全部块设备放行。
-驱动重载导致设备号变化时，已有 map 条目不会自动迁移，应先排空任务和
-sandbox 并执行 cleanup。
+minor。全部块设备放行。驱动重载导致设备号变化时，已有 map 条目不会自动迁移，
+应先排空任务和 sandbox 并执行 cleanup。
+
+受管范围只决定 BPF 覆盖哪些设备号，**不代表可分配设备**：资源分配仍然是
+`NEU_BOX_DEVICE_FILTER` 匹配到的卡；Worker 也仍然要求受管设备只有一个 major
+（多 major 的卡分配模型没有变）。
 
 这是“全局设备预留”，不是每个 sandbox 的完整设备 allowlist：
 未被任何 sandbox 预留的设备仍可由其他 cgroup 打开。设备 cgroup

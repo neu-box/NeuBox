@@ -135,9 +135,12 @@ def node_paths(root: str = '/dev') -> List[str]:
 
     这是**挂载口径**，和 ``scan_nodes`` 的分配口径是两个集合: 后者只数卡，
     前者还要带上辅助节点。辅助节点是别的 major（实测 234 卡 / 235 manager /
-    510 hdc / 511 svm），本来就不在 BPF 的受管 major 里（``devdrv_major``
-    之外的设备一律放行），所以给出去不削弱 davinciN 那层强制。受管卡一张都
-    没有时返回空 —— 没有受管 major 就没有 BPF，此时一个设备节点都不该给。
+    510 hdc / 511 svm），默认不在 BPF 的受管 major 清单里（清单外的设备一律
+    放行），所以给出去不削弱 davinciN 那层强制。受管卡一张都没有时返回空 ——
+    没有受管 major 就没有 BPF，此时一个设备节点都不该给。
+
+    ``NEU_BOX_BPF_EXTRA_MAJORS`` 可以把额外 major 加进 BPF 的判定范围，
+    但那是**判定范围**，不是分配范围: 它们仍然不算卡。
     """
     nodes = [path for path, _device in scan_nodes(root)]
     if not nodes:

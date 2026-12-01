@@ -1,5 +1,7 @@
 #include "sandbox.hpp"
 
+#include "pinned.hpp"
+
 #include <bpf/bpf.h>
 #include <bpf/libbpf.h>
 #include <fcntl.h>
@@ -9,13 +11,13 @@
 #include <algorithm>
 #include <array>
 #include <cerrno>
+#include <cstddef>
+#include <cstring>
 #include <filesystem>
-#include <fstream>
 #include <memory>
 #include <optional>
 #include <ostream>
 #include <set>
-#include <sstream>
 #include <stdexcept>
 #include <string>
 #include <system_error>
@@ -50,34 +52,21 @@ using BpfObject = std::unique_ptr<bpf_object, decltype(&bpf_object__close)>;
 struct MapPin {
     const char* name;
     std::string_view path;
+    // 关联校验用的 map 形状。pinned map 与 pinned program 必须真的是一起
+    // 加载出来的那两个对象: 同名但不同形状的 pin 会让隔离语义悄悄变掉。
+    std::uint32_t type;
+    std::uint32_t key_size;
+    std::uint32_t value_size;
 };
 
 constexpr std::array<MapPin, 3> kMaps{{
-    {"reserved_devices", kReservedDevicesPin},
-    {"reserved_majors", kReservedMajorsPin},
-    {"container_owner", kContainerOwnerPin},
+    {"reserved_devices", kReservedDevicesPin, BPF_MAP_TYPE_HASH, sizeof(DeviceId),
+     sizeof(std::uint64_t)},
+    {"reserved_majors", kReservedMajorsPin, BPF_MAP_TYPE_HASH, sizeof(CgroupMajorKey),
+     sizeof(std::uint8_t)},
+    {"container_owner", kContainerOwnerPin, BPF_MAP_TYPE_HASH, sizeof(std::uint64_t),
+     sizeof(std::uint64_t)},
 }};
-
-// Kept as a diagnostic helper for callers that need to discover the default
-// accelerator major.  Normal load paths pass an explicit major from Python so
-// that a configured CPU-only installation can deliberately use zero.
-[[maybe_unused]]
-auto discover_devdrv_major() -> std::optional<std::uint32_t> {
-    std::ifstream devices("/proc/devices");
-    std::string line;
-    while (std::getline(devices, line)) {
-        std::istringstream fields(line);
-        std::uint32_t major = 0;
-        std::string driver;
-        if (!(fields >> major >> driver)) {
-            continue;
-        }
-        if (driver == "devdrv-cdev") {
-            return major;
-        }
-    }
-    return std::nullopt;
-}
 
 void configure_device_block_object(bpf_object* object, const BpfConfig& values);
 
@@ -117,13 +106,26 @@ auto open_root_cgroup() -> Fd {
     return Fd(descriptor);
 }
 
-auto program_id(int descriptor) -> std::uint32_t {
+auto program_info(int descriptor) -> bpf_prog_info {
     bpf_prog_info info{};
     __u32 size = sizeof(info);
     if (bpf_obj_get_info_by_fd(descriptor, &info, &size) != 0) {
-        throw_errno("读取 BPF program ID");
+        throw_errno("读取 BPF program 信息");
     }
-    return info.id;
+    return info;
+}
+
+auto program_id(int descriptor) -> std::uint32_t {
+    return program_info(descriptor).id;
+}
+
+auto map_info(int descriptor) -> bpf_map_info {
+    bpf_map_info info{};
+    __u32 size = sizeof(info);
+    if (bpf_obj_get_info_by_fd(descriptor, &info, &size) != 0) {
+        throw_errno("读取 BPF map 信息");
+    }
+    return info;
 }
 
 auto attached_program_ids(int cgroup) -> std::vector<__u32> {
@@ -205,15 +207,46 @@ auto expected_program_tag(const fs::path& object_path) -> std::array<__u8, BPF_T
     return tag;
 }
 
-void validate_pinned_program(int descriptor, const fs::path& object_path) {
-    bpf_prog_info information{};
-    __u32 size = sizeof(information);
-    check_libbpf(bpf_obj_get_info_by_fd(descriptor, &information, &size),
-                 "读取 pinned BPF program 信息");
+void validate_pinned_program_identity(int descriptor, const fs::path& object_path) {
+    const bpf_prog_info information = program_info(descriptor);
     std::array<__u8, BPF_TAG_SIZE> pinned_tag{};
     std::copy(std::begin(information.tag), std::end(information.tag), pinned_tag.begin());
     if (pinned_tag != expected_program_tag(object_path)) {
-        throw std::runtime_error("pinned BPF program 与 RPM 中的 object 不匹配");
+        throw_reload_required("pinned BPF program 与 RPM 中的 object 不匹配");
+    }
+}
+
+// pinned maps 必须真的是 pinned program 加载出来的那一组，且形状一致。
+// （pinned 程序实际生效的策略由 pinned.cpp 的 read_associated_rodata_config
+// 从它关联的 .rodata 读出，不走磁盘上的 pin 名字。）
+void validate_pinned_maps(int program_descriptor) {
+    const std::vector<__u32> ids = program_map_ids(program_descriptor);
+    if (ids.empty()) {
+        throw_reload_required("无法从 pinned BPF program 读取关联的 map 清单");
+    }
+    const std::set<__u32> associated(ids.begin(), ids.end());
+    for (const MapPin& expected : kMaps) {
+        const Fd map = open_pin(expected.path);
+        const bpf_map_info info = map_info(map.get());
+        if (associated.count(info.id) == 0) {
+            throw_reload_required("pinned map " + std::string(expected.name) +
+                                  " 不属于 pinned BPF program");
+        }
+        if (info.type != expected.type || info.key_size != expected.key_size ||
+            info.value_size != expected.value_size) {
+            throw_reload_required("pinned map " + std::string(expected.name) + " 形状不匹配");
+        }
+    }
+}
+
+// 比对期望策略与内核里实际生效的配置。load/create 都要过这一关: 同一份
+// worker 配置下的所有加载路径必须给出同一份策略。
+void validate_pinned_policy(int program_descriptor, const BpfPolicy& policy,
+                            std::uint64_t host_mnt_ns) {
+    const BpfConfig actual = read_associated_rodata_config(program_descriptor);
+    const std::string mismatch = describe_config_mismatch(actual, policy, host_mnt_ns);
+    if (!mismatch.empty()) {
+        throw_reload_required("pinned BPF 策略与当前配置不一致: " + mismatch);
     }
 }
 
@@ -265,14 +298,11 @@ void configure_device_block_object(bpf_object* object, const BpfConfig& values) 
                  "设置 BPF 运行期配置");
 }
 
-void load_fresh_object(const fs::path& object_path, std::uint32_t device_major) {
+void load_fresh_object(const fs::path& object_path, const BpfPolicy& policy) {
     BpfObject object = open_object(object_path);
-    BpfConfig values{};
-    values.device_major = device_major;
-    values.padding = 0;
     // 加载者自己的 mount namespace 就是判定里的"宿主机": CLI 以宿主身份
     // 运行（它本来就需要 root 与 cgroup 写权限），容器里的进程拿不到它。
-    values.host_mnt_ns = mount_namespace_of(::getpid());
+    const BpfConfig values = config_from_policy(policy, mount_namespace_of(::getpid()));
     configure_device_block_object(object.get(), values);
 
     bpf_program* program = bpf_object__find_program_by_name(object.get(), "device_reserve");
@@ -352,7 +382,10 @@ void validate_bpf_status_ready(const fs::path& object_path) {
         throw std::runtime_error("BPF 程序尚未加载");
     }
     Fd program = open_pin(kBpfProgramPin);
-    validate_pinned_program(program.get(), object_path);
+    // 只读诊断命令不带策略，因此只校验程序身份、map 关联与 attachment；
+    // 它不能把"没有策略参数"误当成"期望空清单"。
+    validate_pinned_program_identity(program.get(), object_path);
+    validate_pinned_maps(program.get());
     Fd cgroup = open_root_cgroup();
     if (!validate_device_reserve_attachments(cgroup.get(), program_id(program.get()))) {
         throw std::runtime_error("BPF 程序尚未挂载");
@@ -366,13 +399,17 @@ void validate_bpf_list_ready(const fs::path& object_path) {
     validate_bpf_status_ready(object_path);
 }
 
-void ensure_bpf_ready(const fs::path& object_path, std::uint32_t device_major) {
+void ensure_bpf_ready(const fs::path& object_path, const BpfPolicy& policy) {
     if (pins_ready()) {
         Fd program = open_pin(kBpfProgramPin);
         // Reusing pins across an RPM replacement is safe only when they came
         // from the exact packaged BPF object.  A stale program can otherwise
         // survive pause/setup and enforce an obsolete map/layout forever.
-        validate_pinned_program(program.get(), object_path);
+        validate_pinned_program_identity(program.get(), object_path);
+        validate_pinned_maps(program.get());
+        // 程序对不代表策略对: .rodata 里的 scope/host namespace 也必须与
+        // 当前配置一致，否则旧 pin 会继续执行一份已经不成立的策略。
+        validate_pinned_policy(program.get(), policy, mount_namespace_of(::getpid()));
         Fd cgroup = open_root_cgroup();
         if (!is_attached(cgroup.get(), program.get()) &&
             bpf_prog_attach(program.get(), cgroup.get(), BPF_CGROUP_DEVICE, BPF_F_ALLOW_MULTI) !=
@@ -387,7 +424,7 @@ void ensure_bpf_ready(const fs::path& object_path, std::uint32_t device_major) {
     if (!cgroup_names().empty()) {
         throw std::runtime_error("存在 sandbox cgroup，但 BPF maps 已丢失");
     }
-    load_fresh_object(object_path, device_major);
+    load_fresh_object(object_path, policy);
 }
 
 void require_bpf_ready() {

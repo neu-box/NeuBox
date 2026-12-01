@@ -136,6 +136,12 @@ NEU_BOX_AUXILIARY_DEVICES=
 永远不影响分配口径（`NEU_BOX_DEVICE_FILTER` 匹配到的才算卡）。缺省值是昇腾的
 `davinci_manager,devmm_svm,hisi_hdc`；GPU 节点上通常留空。
 
+eBPF 的受管范围也不用为 NVIDIA 改动：默认 `NEU_BOX_BPF_EXTRA_MAJORS=195` 与
+`NEU_BOX_BPF_SHARED_DEVICES=195:255` 正好是 NVIDIA 的卡 major 和
+`/dev/nvidiactl`，与旧版硬编码行为等价。只有在这台机器的卡或 control device
+用了别的设备号时才显式改写它们（精确 `major:minor`，没有通配），并且只在维护窗口
+（`neubox node pause` → 改配置 → `neubox node setup`）生效。
+
 ## 4. 行为清单
 
 | 场景 | 行为 |

@@ -25,13 +25,16 @@ namespace fs = std::filesystem;
 void print_usage(std::ostream& output, std::string_view executable) {
     output << "cgroup 版本: v2\n\n"
            << "用法: " << executable
-           << " [--bpf-object PATH] [--device-major MAJOR]"
+           << " [--bpf-object PATH] [--managed-majors LIST] [--shared-devices LIST]"
+              " [--device-major MAJOR]"
               " {load|create|join|bind-container|unbind-container"
               "|status|destroy|list|cleanup}"
               " [参数]\n\n"
            << "  -h, --help\n"
            << "  --bpf-object PATH\n"
-           << "  --device-major MAJOR  Python 发现的受管设备 major\n"
+           << "  --managed-majors LIST  受管设备 major 清单（逗号分隔，可为空 = 无受管设备）\n"
+           << "  --shared-devices LIST  精确共享设备清单（major:minor，逗号分隔，可为空）\n"
+           << "  --device-major MAJOR   单个受管 major（与 --managed-majors 取并集）\n"
            << "  load\n"
            << "  create <name> <cpu> <mem> [major:minor ...]\n"
            << "          cpu    = CPU 核数 (0=不限)\n"
@@ -189,7 +192,7 @@ void destroy_one(std::string_view name) {
 
 auto dispatch(const std::vector<std::string_view>& arguments,
               const std::optional<fs::path>& bpf_object,
-              const std::optional<std::uint32_t>& device_major,
+              const std::optional<BpfPolicy>& explicit_policy,
               std::string_view executable) -> int {
     if (arguments.empty()) {
         print_usage(std::cerr, executable);
@@ -208,6 +211,15 @@ auto dispatch(const std::vector<std::string_view>& arguments,
     require_privilege();
     ProcessLock lock;
     const fs::path object_path = find_bpf_object(bpf_object);
+
+    // load/create 需要一份明确的策略。缺参数与"显式空清单"是两回事:
+    // 前者是调用方还没适配，后者是"这台机器没有受管设备"的正当配置。
+    const auto policy = [&explicit_policy]() -> const BpfPolicy& {
+        if (!explicit_policy.has_value()) {
+            throw std::invalid_argument("load/create 需要 --managed-majors（或 --device-major）");
+        }
+        return *explicit_policy;
+    };
 
     if (command == "list") {
         if (arguments.size() != 1) {
@@ -248,10 +260,7 @@ auto dispatch(const std::vector<std::string_view>& arguments,
             throw std::invalid_argument("load 不接受参数");
         }
         // load 是幂等的 ensure，不隐式删除活跃 sandbox 的 map。
-        if (!device_major.has_value()) {
-            throw std::invalid_argument("load 需要 --device-major");
-        }
-        ensure_bpf_ready(object_path, *device_major);
+        ensure_bpf_ready(object_path, policy());
         std::cout << "BPF 程序已加载并挂载\n";
         return 0;
     }
@@ -274,10 +283,7 @@ auto dispatch(const std::vector<std::string_view>& arguments,
                                      std::string(name));
         }
 
-        if (!device_major.has_value()) {
-            throw std::invalid_argument("create 需要 --device-major");
-        }
-        ensure_bpf_ready(object_path, *device_major);
+        ensure_bpf_ready(object_path, policy());
         const std::uint64_t owner = create_cgroup(name, cpu, memory);
         try {
             // 先持久化恢复信息。即使进程在 BPF 更新期间被强制终止，
@@ -421,6 +427,10 @@ auto main(int argc, char* argv[]) -> int {
 
     try {
         std::optional<std::filesystem::path> bpf_object;
+        // "没配"与"显式空清单"必须分得开: 前者是调用方还没适配（拒绝），
+        // 后者是这台机器没有受管设备/没有共享例外（合法配置）。
+        std::optional<std::vector<std::uint32_t>> managed_majors;
+        std::optional<std::vector<DeviceId>> shared_devices;
         std::optional<std::uint32_t> device_major;
         int index = 1;
         while (index < argc) {
@@ -445,14 +455,47 @@ auto main(int argc, char* argv[]) -> int {
                 index += 2;
                 continue;
             }
+            if (option == "--managed-majors") {
+                if (index + 1 >= argc) {
+                    throw std::invalid_argument("--managed-majors 缺少值（显式空清单请传空串）");
+                }
+                managed_majors = parse_managed_majors(argv[index + 1]);
+                index += 2;
+                continue;
+            }
+            if (option == "--shared-devices") {
+                if (index + 1 >= argc) {
+                    throw std::invalid_argument("--shared-devices 缺少值（显式空清单请传空串）");
+                }
+                shared_devices = parse_shared_devices(argv[index + 1]);
+                index += 2;
+                continue;
+            }
             break;
+        }
+
+        std::optional<BpfPolicy> policy;
+        if (managed_majors.has_value() || device_major.has_value()) {
+            BpfPolicy values;
+            values.managed_majors = managed_majors.value_or(std::vector<std::uint32_t>{});
+            // --device-major 沿用旧语义: 0 表示"没有受管设备"，不是真实的
+            // 设备 major，因此不进清单。清单由 --managed-majors 表达。
+            if (device_major.has_value() && *device_major != 0) {
+                values.managed_majors.push_back(*device_major);
+            }
+            values.shared_devices = shared_devices.value_or(std::vector<DeviceId>{});
+            // 规范化同时校验容量: 超限在这里就失败，不会被带进 .rodata。
+            policy = normalize_bpf_policy(values);
+        } else if (shared_devices.has_value()) {
+            throw std::invalid_argument(
+                "--shared-devices 需要同时给出 --managed-majors（或 --device-major）");
         }
 
         std::vector<std::string_view> arguments;
         for (; index < argc; ++index) {
             arguments.emplace_back(argv[index]);
         }
-        return dispatch(arguments, bpf_object, device_major, argv[0]);
+        return dispatch(arguments, bpf_object, policy, argv[0]);
     } catch (const std::exception& error) {
         std::cerr << "错误: " << error.what() << '\n';
         return 1;

@@ -11,6 +11,10 @@
 // 必须一律拒绝（RFC 要求未经 neu-box 的容器不得访问任何 Ascend 设备）。
 // 这条规则表达不出"这里本来就不该有容器"，因此容器需要正着判出来。
 //
+// 受管范围 (哪些设备参与判定) 不是本文件的知识: 它来自加载前写入的
+// .rodata 配置，由用户态按部署配置算出。BPF 这边只有"清单里有这张卡吗"
+// 和"这个 major 在受管清单里吗"两个有界查询，没有任何厂商常量。
+//
 // 编译: clang -O2 -g -target bpf -c device_block.bpf.c -o device_block.o
 //       （-g 必须保留: 读取 mnt ns 需要 CO-RE，见下）
 
@@ -93,11 +97,26 @@ char LICENSE[] SEC("license") = "GPL";
 //
 // 顺序和 padding 与 native/sandbox/src/sandbox.hpp 的 BpfConfig 一一对应；
 // 两侧由 static_assert + 加载时的 value_size 检查保证一致。
+//
+// 容量常量也必须与 native/sandbox/src/sandbox.hpp 一致: 两侧对"最多几项"
+// 的理解不同，用户态就会写出 BPF 读不到的配置。
+
+#define BPF_CONFIG_MAX_MAJORS 16
+#define BPF_CONFIG_MAX_SHARED 16
 
 struct bpf_config {
-    __u32 devdrv_major; // 受管设备 major，0 表示没有受管设备
-    __u32 __pad;        // 显式占位，让 host_mnt_ns 落在 8 字节边界
-    __u64 host_mnt_ns;  // 宿主机 mount namespace 的 inum，0 = 尚未配置
+    // 受管 major 清单（规范化、去重、升序）。只有 major 在这个清单里的字符
+    // 设备才参与判定；清单外的一律放行。count=0 表示没有受管设备。
+    __u32 major_count;
+    __u32 majors[BPF_CONFIG_MAX_MAJORS];
+
+    // 精确共享设备清单（规范化、去重、升序）。这些 major:minor 不做隔离，
+    // 任何进程都可打开（前提是它的 major 也在受管清单里 —— 否则它本来就
+    // 在范围外放行）。只接受精确设备号，没有通配。
+    __u32 shared_count;
+    struct dev_key shared[BPF_CONFIG_MAX_SHARED];
+
+    __u64 host_mnt_ns; // 宿主机 mount namespace 的 inum，0 = 尚未配置
 };
 
 const volatile struct bpf_config config = {};
@@ -146,6 +165,41 @@ static __always_inline __u64 current_mount_namespace(void) {
     return BPF_CORE_READ(task, nsproxy, mnt_ns, ns.inum);
 }
 
+// 配置容量是否自洽。用户态解析时已经拒绝超限清单，这里是第二道门：一个
+// 被截断的清单会让清单外的设备落到"范围外放行"，把坏配置变成静默放行。
+// 读不到/看不懂的配置只能收紧，不能放宽。
+static __always_inline int config_capacity_valid(void) {
+    return config.major_count <= BPF_CONFIG_MAX_MAJORS &&
+           config.shared_count <= BPF_CONFIG_MAX_SHARED;
+}
+
+// 这个 major 是否受管。线性扫描有界清单：容量在编译期固定，verifier 能证明
+// 循环有界。命中语义与旧版的 "major == devdrv_major" 完全一致 —— 旧版是
+// 只有一项的清单。
+static __always_inline int major_is_managed(__u32 major) {
+    __u32 count = config.major_count;
+    for (__u32 index = 0; index < BPF_CONFIG_MAX_MAJORS; ++index) {
+        if (index >= count)
+            break;
+        if (config.majors[index] == major)
+            return 1;
+    }
+    return 0;
+}
+
+// 这张卡是否在精确共享清单里。语义与旧版的 "(major,minor) == 显式共享"
+// 完全一致，旧版只有一项。
+static __always_inline int device_is_shared(__u32 major, __u32 minor) {
+    __u32 count = config.shared_count;
+    for (__u32 index = 0; index < BPF_CONFIG_MAX_SHARED; ++index) {
+        if (index >= count)
+            break;
+        if (config.shared[index].major == major && config.shared[index].minor == minor)
+            return 1;
+    }
+    return 0;
+}
+
 // ── BPF 程序入口 ───────────────────────────────────────────────────
 
 SEC("cgroup/dev")
@@ -156,12 +210,17 @@ int device_reserve(struct bpf_cgroup_dev_ctx* ctx) {
     if (dev_type != BPF_DEVCG_DEV_CHAR)
         return 1; // 1 = 允许
 
-    // 保留原有范围：NVIDIA control device 共享；除 NVIDIA 和
-    // devdrv-cdev 外的其他字符设备不参与隔离。
-    if ((ctx->major == 195 && ctx->minor == 255) ||
-        (ctx->major != 195 && (config.devdrv_major == 0 || ctx->major != config.devdrv_major))) {
+    // 配置容量不自洽 → 全部拒绝。截断的清单会让受管设备变成"范围外"，
+    // 那是放行；宁可拒绝全部字符设备。
+    if (!config_capacity_valid())
+        return 0;
+
+    // 范围外放行: 受管清单之外的 major 不参与隔离；清单内的精确共享设备
+    // （厂商的 control device 之类）不隔离。
+    if (!major_is_managed(ctx->major))
         return 1;
-    }
+    if (device_is_shared(ctx->major, ctx->minor))
+        return 1;
 
     struct dev_key exact_key = {.major = ctx->major, .minor = ctx->minor};
     __u64 my_mnt_ns = current_mount_namespace();

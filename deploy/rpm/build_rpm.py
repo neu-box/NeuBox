@@ -205,6 +205,8 @@ def _validate_native_sandbox(path: Path) -> None:
     )
     required_help = (
         "--bpf-object PATH",
+        "--managed-majors LIST",
+        "--shared-devices LIST",
         "create <name> <cpu> <mem>",
         "join <name> <PID>",
         "cleanup",
@@ -480,8 +482,9 @@ def _validate_bpf_object(path: Path) -> None:
         )
     )
     required_symbols = {
-        # 程序 + 三个 map + license。devdrv_major / host_mnt_ns 是
-        # struct bpf_config 的成员，不是全局符号，不能列在这里。
+        # 程序 + 三个 map + license。bpf_config 的成员（受管 major 清单 /
+        # 共享设备清单 / host_mnt_ns）不是全局符号，不能列在这里；布局由
+        # native CLI 加载时的 value_size 与 pinned 读取时的元数据校验。
         "device_reserve",
         "reserved_devices",
         "reserved_majors",

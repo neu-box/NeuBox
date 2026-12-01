@@ -14,12 +14,17 @@ RESERVATION_TEST := $(BUILD_DIR)/neu-box-sandbox-reservation-test
 OBJECT_DIR := $(BUILD_DIR)/obj
 RESERVATION_TEST_SOURCES := $(PROJECT_DIR)/tests/reservation_test.cpp \
 	$(PROJECT_DIR)/src/reservation.cpp
+POLICY_TEST := $(BUILD_DIR)/neu-box-sandbox-policy-test
+POLICY_TEST_SOURCES := $(PROJECT_DIR)/tests/policy_test.cpp \
+	$(PROJECT_DIR)/src/policy.cpp \
+	$(PROJECT_DIR)/src/pinned.cpp
 
-SANDBOX_SOURCE_NAMES := bpf cgroup main reservation state
+SANDBOX_SOURCE_NAMES := bpf cgroup main pinned policy reservation state
 SANDBOX_OBJECTS := $(addprefix $(OBJECT_DIR)/,$(addsuffix .o,$(SANDBOX_SOURCE_NAMES)))
 SANDBOX_DEPENDENCIES := $(SANDBOX_OBJECTS:.o=.d)
 NATIVE_CPP_SOURCES := $(addprefix $(PROJECT_DIR)/src/,$(addsuffix .cpp,$(SANDBOX_SOURCE_NAMES))) \
-	$(PROJECT_DIR)/tests/reservation_test.cpp
+	$(PROJECT_DIR)/tests/reservation_test.cpp \
+	$(PROJECT_DIR)/tests/policy_test.cpp
 NATIVE_FORMAT_SOURCES := $(NATIVE_CPP_SOURCES) \
 	$(PROJECT_DIR)/bpf/device_block.bpf.c
 
@@ -56,13 +61,21 @@ $(SANDBOX): $(SANDBOX_OBJECTS) $(BPF_OBJECT) $(BUILD_FILE)
 		-o $@ $(LIBBPF_LIBS) $(LDLIBS)
 
 $(RESERVATION_TEST): $(RESERVATION_TEST_SOURCES) \
-		$(PROJECT_DIR)/src/sandbox.hpp $(BUILD_FILE) | $(BUILD_DIR)
+		$(PROJECT_DIR)/src/sandbox.hpp $(PROJECT_DIR)/src/policy.cpp $(BUILD_FILE) | $(BUILD_DIR)
 	$(CXX) $(CPPFLAGS) $(REQUIRED_CPPFLAGS) $(CXXFLAGS) \
 		$(REQUIRED_CXXFLAGS) $(RESERVATION_TEST_SOURCES) \
+		$(PROJECT_DIR)/src/policy.cpp \
 		$(LDFLAGS) $(REQUIRED_LDFLAGS) -o $@
 
-test: $(RESERVATION_TEST)
+$(POLICY_TEST): $(POLICY_TEST_SOURCES) \
+		$(PROJECT_DIR)/src/sandbox.hpp $(PROJECT_DIR)/src/pinned.hpp $(BUILD_FILE) | $(BUILD_DIR)
+	$(CXX) $(CPPFLAGS) $(REQUIRED_CPPFLAGS) $(LIBBPF_CFLAGS) $(CXXFLAGS) \
+		$(REQUIRED_CXXFLAGS) $(POLICY_TEST_SOURCES) \
+		$(LDFLAGS) $(REQUIRED_LDFLAGS) -o $@ $(LIBBPF_LIBS) $(LDLIBS)
+
+test: $(RESERVATION_TEST) $(POLICY_TEST)
 	$(RESERVATION_TEST)
+	$(POLICY_TEST)
 
 format:
 	@command -v $(CLANG_FORMAT) >/dev/null || { \
@@ -79,7 +92,7 @@ lint:
 		$(CXXFLAGS) $(REQUIRED_CXXFLAGS)
 
 clean:
-	$(RM) $(SANDBOX) $(BPF_OBJECT) $(RESERVATION_TEST) \
+	$(RM) $(SANDBOX) $(BPF_OBJECT) $(RESERVATION_TEST) $(POLICY_TEST) \
 		$(SANDBOX_OBJECTS) $(SANDBOX_DEPENDENCIES) $(BPF_DEPENDENCY)
 	@rmdir $(OBJECT_DIR) $(BUILD_DIR) 2>/dev/null || true
 
