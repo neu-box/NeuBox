@@ -60,12 +60,12 @@ runtime 和 hook **不碰 BPF、不碰数据库**，只负责把可信的运行�
 同包安装 Worker、client 和 runtime。
 
 **`neu-box-runtime` 是默认 runtime**，用户不需要写 `--runtime`。没带 annotation
-的容器照常启动 —— wrapper 什么都不做，直接转发给真 runc；它会不会拿到设备由 BPF
-决定（没登记就拒绝）。
+的容器不注入登记 hook，但仍调用配置的驱动处理程序。Ascend handler 会检查能力位；
+NVIDIA handler 跳过普通 CPU 容器，拒绝没有 Neu Box 授权声明的 GPU 请求。
 
 代价是 wrapper 从此在**这台机器上所有容器**的启动路径上。所以它必须：
 
-- 对任何解析不出来的输入都**原样转发**，绝不因为自己的问题挡住无关容器；
+- 不认识的子命令原样转发；启用的 handler 无法完成检查时拒绝 create/exec；
 - 只往 stderr 写日志，不污染 stdout。
 
 ### 装机顺序是硬的
@@ -96,38 +96,73 @@ runtime 和 hook **不碰 BPF、不碰数据库**，只负责把可信的运行�
   create/run 上，不会认错。
 - 若 `annotations.sandbox_cgroup` 存在且非空 → 往 `hooks[NEU_BOX_HOOK_PHASE]`
   （默认 `createRuntime`）**追加**一条本 hook 的记录（已存在同 path 的就不重复加）。
-- 若 annotation 不存在 → **不动 config.json**，也不加 hook。容器照常起来，
-  然后在 BPF 那里被拒（这是设计好的 fail-closed 行为，不是 bug）。
+- 若 annotation 不存在 → 不加登记 hook；仍由 handler 决定是否调整 OCI 上下文或拒绝。
 - 若 annotation 存在、但**注入本身失败**（config.json 读不了/写不回、phase 配错）
   → **拒绝启动**。判据是"这个容器确认属于某个沙盒"：既然它是受管容器，
-  放它进去就等于让它在没有授权的情况下初始化 NPU 驱动。看不懂的输入（不是
-  create/run、没有 bundle、JSON 坏了）则是另一种情况 —— 一律**原样转发**，
-  不能因为自己的问题挡住无关容器。
+  放它进去就等于让它在没有授权的情况下初始化驱动。不认识的子命令、没有 bundle
+  的 create/run 会原样转发；bundle 存在但读取或解析失败时仍调用 handler，
+  打包的 handler 会拒绝这种输入。`none` 才会跳过厂商检查。
 - 写回 config.json 后 `exec` 真 runc，argv 原样。
-- **能力位守卫**（与 annotation 无关，所有 `create`/`run` 容器都过）：容器请求
-  了全套 capabilities（`--privileged` / `--cap-add=ALL`）时，Ascend 驱动
-  （`cann/driver`，`src/sdk_driver/pbl/uda/uda_access.c` 的 `uda_is_admin_task`）
-  会把它判成 **admin**：掩码 `ka_system_get_privileged_kernel_cap()` 在 6.3+
-  内核上是 bits 0..37（`CAP_CHOWN`…`CAP_AUDIT_READ`），比较是**超集**判定，
-  所以只有全套能力位才命中。命中的后果是驱动给这个 mount namespace 建一张
-  **全量** UDA 设备表（按 mnt ns 缓存），而 worker 那套 eBPF 只拦
-  `open("/dev/davinciN")`，驱动这条路径不看它 —— 沙盒隔离静默失效（真机实测：
-  申请 2 张卡的容器里 `torch.npu.device_count() == 8`）。
+- **驱动处理程序**（driver handler）：厂商相关的 OCI 处理全部下沉到独立可执行
+  文件，runtime 主路径只按 `NEU_BOX_DRIVER_HANDLER` 调用它们。**所有**
+  `create`/`run`/`exec` 都会调用（包括没有 annotation 的容器）：要不要处理由
+  handler 自己判断（见 `internal/driver` 的协议说明）。
+  - `NEU_BOX_DRIVER_HANDLER` 未配置/空 → 用打包的默认值
+    `/usr/libexec/neu-box/neu-box-ascend-guard`（**升级上来的机器行为不变**）；
+    `none` → 显式停用；其它值必须是绝对路径。
+  - handler 从 stdin 读一个 JSON 请求（`phase` 是 `prepare`（给 bundle 目录）或
+    `exec`（给 Process JSON 路径）），往 stdout 写一个 JSON 答复
+    （`ok`/`skip`/`deny`），日志走 stderr。**不经过 shell**。
+  - 启用了却丢失、不可执行、退非 0、超时、stdout 超限（64 KiB）、答复看不懂
+    → **一律拒绝本次 runc 调用**，绝不静默跳过。
+  - handler 允许把登记 hook 挪到别的 OCI 阶段（NVIDIA 需要 `prestart` 与官方
+    hook 同阶段排序），但落地后必须仍在 ENTRYPOINT 之前
+    （`prestart`/`createRuntime`/`createContainer`）且只出现一次，否则拒绝启动。
+
+打包的两个 handler：
+
+| handler | 管什么 |
+|---|---|
+| `neu-box-ascend-guard` | 昇腾能力位守卫（下面的「能力位守卫」），键 `NEU_BOX_CAP_GUARD` |
+| `neu-box-nvidia-guard` | NVIDIA 按 Worker 租约收敛 `NVIDIA_VISIBLE_DEVICES` 并排好官方 prestart hook，见 [`../../../docs/gpu-nvidia.md`](../../../docs/gpu-nvidia.md) |
+
+外部 handler 的 prepare 请求示例（JSON 通过 stdin 传入）：
+
+```json
+{"version":1,"phase":"prepare","subcommand":"create","bundle":"/run/container/bundle","hook":{"path":"/usr/libexec/neu-box/neu-box-hook","phase":"createRuntime"}}
+```
+
+exec 请求使用 `"phase":"exec"` 与 `"process":"/run/container/process.json"`，
+不传 bundle。成功响应例如 `{"version":1,"status":"ok","changed":true}`；
+无须处理时返回 `skip`；拒绝时返回 `deny` 并附 `reason`。厂商配置由 handler 自行读取，
+runtime 不按厂商名称分支。
+
+- **Ascend 能力位守卫**（在 `neu-box-ascend-guard` 里，与 annotation 无关，
+  所有 `create`/`run` 容器都过）：容器请求了全套 capabilities（`--privileged` /
+  `--cap-add=ALL`）时，Ascend 驱动（`cann/driver`，
+  `src/sdk_driver/pbl/uda/uda_access.c` 的 `uda_is_admin_task`）会把它判成
+  **admin**：掩码 `ka_system_get_privileged_kernel_cap()` 在 6.3+ 内核上是
+  bits 0..37（`CAP_CHOWN`…`CAP_AUDIT_READ`），比较是**超集**判定，所以只有全套
+  能力位才命中。命中的后果是驱动给这个 mount namespace 建一张**全量** UDA 设备
+  表（按 mnt ns 缓存），而 worker 那套 eBPF 只拦 `open("/dev/davinciN")`，驱动
+  这条路径不看它 —— 沙盒隔离静默失效（真机实测：申请 2 张卡的容器里
+  `torch.npu.device_count() == 8`）。
   默认 `NEU_BOX_CAP_GUARD=drop`：从 bounding/permitted/effective/ambient 四个
   集合里剪掉 `CAP_AUDIT_READ`（掩码覆盖得到的最后一位，容器几乎不可能用到），
   容器即掉出 admin 超集，其余能力位不动。于是受管容器只看到沙盒那几张卡、
   未登记容器一张都看不到（fail-closed）。`deny` 改成拒绝创建，`off` 关闭
   （排障用）。
-- 能力位守卫也管 **`exec`**：`docker exec` 那份 capability 不在 bundle 里，
-  而是 containerd 交给 `runc exec --process <file>` 的一份 Process JSON，并且是
-  docker 按容器**自己的 HostConfig 现算**的 —— 跟 create 时被我们剪过的那份
-  spec 无关，实测 exec 进程的 `CapEff` 仍是全量。所以 `exec` 子命令上单独剪
-  同一位。exec 的 Process 里没有 user namespace 信息（那是容器级属性），这里
+- Ascend 能力位守卫也管 **`exec`**：`docker exec` 那份 capability 不在 bundle
+  里，而是 containerd 交给 `runc exec --process <file>` 的一份 Process JSON，
+  并且是 docker 按容器**自己的 HostConfig 现算**的 —— 跟 create 时被我们剪过的
+  那份 spec 无关，实测 exec 进程的 `CapEff` 仍是全量。所以 `exec` 子命令上单独
+  剪同一位。exec 的 Process 里没有 user namespace 信息（那是容器级属性），这里
   不做 userns 判断 —— 多剪一位本来无害。
 
 ## neu-box-hook
 
-由 runc 在 **`createRuntime`** 阶段调用（`NEU_BOX_HOOK_PHASE` 可切回 `prestart`）。
+默认由 runc 在 **`createRuntime`** 阶段调用（`NEU_BOX_HOOK_PHASE` 可切回
+`prestart`）；NVIDIA handler 会把它排在 `prestart` 的选择与官方注入 hook 之前。
 
 - **从 stdin 读 OCI state**（`{"ociVersion","id","pid","bundle","annotations"}`），
   不从 argv 读。
@@ -164,7 +199,12 @@ runc 杀掉 hook 时连错误信息都拿不到。
 | `NEU_BOX_HOOK` | `/usr/libexec/neu-box/neu-box-hook` | 注入进 config.json 的 hook 路径 |
 | `NEU_BOX_HOOK_PHASE` | `createRuntime` | 注入到哪个 OCI hook 阶段（`prestart` 可切回，见下面「phase 验证记录」） |
 | `NEU_BOX_REAL_RUNC` | `/usr/local/bin/runc` | wrapper 后面真正接的 runtime |
-| `NEU_BOX_CAP_GUARD` | `drop` | 对请求全套 capability 的容器执行 `drop`、`deny` 或 `off`，详见上文「能力位守卫」 |
+| `NEU_BOX_DRIVER_HANDLER` | `/usr/libexec/neu-box/neu-box-ascend-guard` | 厂商驱动处理程序：绝对路径、`none`（显式停用）或留空（用默认值） |
+| `NEU_BOX_DRIVER_TIMEOUT` | `10` | 单次 handler 调用的超时（秒，1..300） |
+| `NEU_BOX_CAP_GUARD` | `drop` | **Ascend handler** 的守卫策略：`drop`、`deny` 或 `off`，详见上文「Ascend 能力位守卫」 |
+| `NEU_BOX_NVIDIA_HOOK` | `/usr/bin/nvidia-container-runtime-hook` | **NVIDIA handler** 用的官方 prestart hook |
+| `NEU_BOX_NVIDIA_PROC_ROOT` | `/proc/driver/nvidia` | NVIDIA 驱动 procfs（读 `Device Minor` 与 `GPU UUID`） |
+| `NEU_BOX_NVIDIA_DEV_ROOT` | `/dev` | 只用来核对 `/dev/nvidiaN` 的真实 major/minor |
 
 文件里另有一个 `NEU_BOX_CONFIG_VERSION`，标记配置文件格式，与软件版本分开。
 `neubox node setup` 接受当前的版本 1，也接受未标版本的文件（视为版本 0），补齐
@@ -218,9 +258,9 @@ runc 摘掉。
 
 ## 边界与本轮不做
 
-- **wrapper 在这台机器所有容器的启动路径上**（它是 default-runtime）。它对看不懂
-  的输入一律原样转发，只有"已经确认是沙盒容器（annotation 就在 config.json 里）
-  但注入没做成"才拒绝启动。日志只写 stderr，不碰 stdout。
+- **wrapper 在这台机器所有容器的启动路径上**（它是 default-runtime）。受管容器
+  登记 hook 注入失败、handler 失败或拒绝都会阻止启动；不认识的子命令原样转发。
+  日志只写 stderr，不碰 stdout。
 - **注入的 phase 默认 `createRuntime`**，`prestart` 可以切回去。别把 `prestart`
   删掉 —— 它是退路，理由见上面「phase 验证记录」。
 - **hook 只发契约里的三个必填字段**，理由见「neu-box-hook」一节。

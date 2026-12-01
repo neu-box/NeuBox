@@ -32,9 +32,17 @@ def _executable(path: Path) -> Path:
 def _runtime_paths(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> tuple[Path, Path]:
     wrapper = _executable(tmp_path / "neu-box-runtime")
     hook = _executable(tmp_path / "neu-box-hook")
+    # 打包的 handler 在这个 fixture 里也做成真实可执行文件：setup 会校验启用中的
+    # handler 存在且可执行（与 hook/runc 同一口径），所以不能靠"机器上恰好装了"
+    # 或者干脆跳过校验。
+    for handler in ("neu-box-ascend-guard", "neu-box-nvidia-guard"):
+        _executable(tmp_path / handler)
     monkeypatch.setattr(setup, "_RUNTIME_WRAPPER", wrapper)
     monkeypatch.setattr(setup, "RUNTIME_CONFIG_PATH", tmp_path / "runtime.env")
     monkeypatch.setattr(runtime_config, "_DEFAULT_HOOK", str(hook))
+    monkeypatch.setattr(
+        runtime_config, "_DEFAULT_DRIVER_HANDLER", str(tmp_path / "neu-box-ascend-guard"),
+    )
     monkeypatch.setattr(runtime_config, "_RUNC_PATHS", ())
     monkeypatch.setattr(runtime_config, "_DOCKER_PATHS", ())
     return wrapper, hook
@@ -369,6 +377,8 @@ def _healthy_setup(
     monkeypatch.setattr(setup, "initialize_runtime_config", lambda *a, **k: SimpleNamespace(
         path=tmp_path / "runtime.env", worker_url="http://127.0.0.1:59075",
         hook=tmp_path / "hook", real_runc=tmp_path / "runc", cap_guard="drop",
+        driver_handler=runtime_config._DEFAULT_DRIVER_HANDLER,
+        driver_timeout=runtime_config._DEFAULT_DRIVER_TIMEOUT,
     ))
     monkeypatch.setattr(setup, "prepare_docker_config", lambda: None)
     monkeypatch.setattr(setup, "activate_docker_config", lambda *_a, **_k: calls.__setattr__(
@@ -443,3 +453,198 @@ def test_setup_rejects_incompatible_health(
     # 校验失败必须保持暂停：不恢复调度、不写 Docker 配置。
     assert calls.resume == 0
     assert calls.activate == 0
+
+
+# ── 驱动处理程序解耦后的 runtime.env 维护 ────────────────────────
+
+
+def test_fresh_setup_writes_the_packaged_ascend_handler(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    """新装机器写入打包的 Ascend helper（行为与解耦前一致）。"""
+    _runtime_paths(monkeypatch, tmp_path)
+    monkeypatch.setattr(runtime_config.shutil, "which", _which())
+
+    result = setup.initialize_runtime_config(59075)
+
+    content = (tmp_path / "runtime.env").read_text(encoding="utf-8")
+    handler = str(tmp_path / "neu-box-ascend-guard")
+    assert f"NEU_BOX_DRIVER_HANDLER={handler}\n" in content
+    assert "NEU_BOX_DRIVER_TIMEOUT=10\n" in content
+    assert result.driver_handler == handler
+    assert result.driver_timeout == "10"
+
+
+def test_old_runtime_env_without_driver_keys_gains_them(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    """升级现场：旧文件里没有新键，setup 必须补上**并保持保护开启**。"""
+    _runtime_paths(monkeypatch, tmp_path)
+    config = tmp_path / "runtime.env"
+    config.write_text(
+        "NEU_BOX_CONFIG_VERSION=1\n"
+        "NEU_BOX_WORKER_URL=http://127.0.0.1:59075\n"
+        "NEU_BOX_CAP_GUARD=drop\n"
+        "# operator note\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(runtime_config.shutil, "which", _which())
+
+    result = setup.initialize_runtime_config(59075)
+
+    content = config.read_text(encoding="utf-8")
+    handler = str(tmp_path / "neu-box-ascend-guard")
+    assert f"NEU_BOX_DRIVER_HANDLER={handler}\n" in content
+    # 原有内容与注释不能丢。
+    assert "# operator note\n" in content
+    assert "NEU_BOX_CAP_GUARD=drop\n" in content
+    assert result.driver_handler.endswith("neu-box-ascend-guard")
+
+
+def test_existing_driver_handler_is_preserved(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    """站点自己换过 handler（例如 NVIDIA 机器）：setup 不能把它改回 Ascend。"""
+    _runtime_paths(monkeypatch, tmp_path)
+    handler = str(tmp_path / "neu-box-nvidia-guard")
+    config = tmp_path / "runtime.env"
+    config.write_text(
+        f"NEU_BOX_DRIVER_HANDLER={handler}\n"
+        "NEU_BOX_DRIVER_TIMEOUT=20\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(runtime_config.shutil, "which", _which())
+
+    result = setup.initialize_runtime_config(59075)
+
+    content = config.read_text(encoding="utf-8")
+    assert f"NEU_BOX_DRIVER_HANDLER={handler}\n" in content
+    assert "NEU_BOX_DRIVER_TIMEOUT=20\n" in content
+    assert result.driver_handler.endswith("neu-box-nvidia-guard")
+
+
+def test_explicit_none_stays_none(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    _runtime_paths(monkeypatch, tmp_path)
+    config = tmp_path / "runtime.env"
+    config.write_text("NEU_BOX_DRIVER_HANDLER=none\n", encoding="utf-8")
+    monkeypatch.setattr(runtime_config.shutil, "which", _which())
+
+    setup.initialize_runtime_config(59075)
+
+    assert "NEU_BOX_DRIVER_HANDLER=none\n" in config.read_text(encoding="utf-8")
+
+
+def test_empty_driver_handler_falls_back_to_packaged_ascend(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    """留空不能被当成"关掉保护"：那会让升级上来的机器悄悄失去 Ascend 守卫。"""
+    _runtime_paths(monkeypatch, tmp_path)
+    config = tmp_path / "runtime.env"
+    config.write_text("NEU_BOX_DRIVER_HANDLER=\n", encoding="utf-8")
+    monkeypatch.setattr(runtime_config.shutil, "which", _which())
+
+    setup.initialize_runtime_config(59075)
+
+    handler = str(tmp_path / "neu-box-ascend-guard")
+    assert f"NEU_BOX_DRIVER_HANDLER={handler}\n" in config.read_text(encoding="utf-8")
+
+
+@pytest.mark.parametrize("configured", [None, "", "explicit"])
+@pytest.mark.parametrize("broken", ["missing", "not-executable"])
+def test_unusable_driver_handler_fails_before_writing(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, configured: str | None, broken: str,
+) -> None:
+    _runtime_paths(monkeypatch, tmp_path)
+    handler = tmp_path / "neu-box-ascend-guard"
+    if broken == "missing":
+        handler.unlink()
+    else:
+        handler.chmod(0o644)
+    config = tmp_path / "runtime.env"
+    original = "# preserve configuration\n"
+    if configured is not None:
+        value = str(handler) if configured == "explicit" else configured
+        original += f"NEU_BOX_DRIVER_HANDLER={value}\n"
+    config.write_text(original, encoding="utf-8")
+    monkeypatch.setattr(runtime_config.shutil, "which", _which())
+
+    with pytest.raises(RuntimeError, match="驱动处理程序"):
+        setup.initialize_runtime_config(59075)
+
+    assert config.read_text(encoding="utf-8") == original
+
+
+@pytest.mark.parametrize("value", ["relative/guard", "helpers/ascend", "./guard"])
+def test_relative_driver_handler_is_rejected_before_writing(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, value: str,
+) -> None:
+    """相对路径在 dockerd 拉起的进程里解析不可预期：拒绝写配置。"""
+    _runtime_paths(monkeypatch, tmp_path)
+    config = tmp_path / "runtime.env"
+    original = f"NEU_BOX_DRIVER_HANDLER={value}\n"
+    config.write_text(original, encoding="utf-8")
+    monkeypatch.setattr(runtime_config.shutil, "which", _which())
+
+    with pytest.raises(RuntimeError, match="NEU_BOX_DRIVER_HANDLER"):
+        setup.initialize_runtime_config(59075)
+
+    assert config.read_text(encoding="utf-8") == original
+
+
+@pytest.mark.parametrize("value", ["0", "-1", "301", "10s", "later"])
+def test_invalid_driver_timeout_is_rejected_before_writing(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, value: str,
+) -> None:
+    _runtime_paths(monkeypatch, tmp_path)
+    config = tmp_path / "runtime.env"
+    original = f"NEU_BOX_DRIVER_TIMEOUT={value}\n"
+    config.write_text(original, encoding="utf-8")
+    monkeypatch.setattr(runtime_config.shutil, "which", _which())
+
+    with pytest.raises(RuntimeError, match="NEU_BOX_DRIVER_TIMEOUT"):
+        setup.initialize_runtime_config(59075)
+
+    assert config.read_text(encoding="utf-8") == original
+
+
+def test_setup_reports_the_handler(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str],
+) -> None:
+    """`neubox node setup` 的输出要让人看见用的是哪个 handler。"""
+    monkeypatch.setattr(setup, "require_root", lambda: None)
+    monkeypatch.setattr(
+        setup.subprocess, "run",
+        lambda command, **_kwargs: SimpleNamespace(returncode=3),
+    )
+    monkeypatch.setattr(setup, "migrate_config", lambda _config: None)
+    monkeypatch.setattr(setup, "env_int", lambda _name, _default: 59075)
+    monkeypatch.setattr(
+        setup, "initialize_runtime_config",
+        lambda _port, _runc: runtime_config.RuntimeConfig(
+            tmp_path / "runtime.env", "http://127.0.0.1:59075", "/opt/hook",
+            "createRuntime", "/opt/runc", "drop",
+            driver_handler="/usr/libexec/neu-box/neu-box-nvidia-guard",
+            driver_timeout="20",
+        ),
+    )
+    monkeypatch.setattr(setup, "database_path", lambda: tmp_path / "worker.db")
+    monkeypatch.setattr(setup, "migrate_database", lambda *_a: SimpleNamespace(current=1))
+    monkeypatch.setattr(setup, "check_database", lambda *_a: SimpleNamespace(current=1))
+    monkeypatch.setattr(setup, "mark_paused", lambda: None)
+    monkeypatch.setattr(setup, "clear_pause_marker", lambda: None)
+    monkeypatch.setattr(setup, "control_worker", lambda *_a: None)
+    monkeypatch.setattr(setup, "prepare_docker_config", lambda: None)
+    monkeypatch.setattr(
+        setup, "request_worker",
+        lambda *_a, **_k: {
+            "status": "ok", "role": "worker", "api_version": setup.API_VERSION,
+            "schema_version": 1,
+        },
+    )
+
+    setup.setup(None, 5)
+
+    output = capsys.readouterr().out
+    assert "驱动处理程序: /usr/libexec/neu-box/neu-box-nvidia-guard（超时 20s）" in output

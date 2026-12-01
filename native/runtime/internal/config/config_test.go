@@ -10,7 +10,10 @@ import (
 // cleanEnv 清掉这台机器上可能存在的同名环境变量，免得测试结果跟着机器变。
 func cleanEnv(t *testing.T) {
 	t.Helper()
-	for _, key := range []string{EnvWorkerURL, EnvHookPath, EnvHookPhase, EnvRealRunc, EnvConfigPath} {
+	for _, key := range []string{
+		EnvWorkerURL, EnvHookPath, EnvHookPhase, EnvRealRunc, EnvConfigPath,
+		EnvDriverHandler, EnvDriverTimeout,
+	} {
 		t.Setenv(key, "")
 	}
 }
@@ -32,6 +35,9 @@ func TestDefaults(t *testing.T) {
 		HookPhase: "createRuntime",
 		RealRunc:  "/usr/local/bin/runc",
 		CapGuard:  "drop",
+
+		DriverHandler: DefaultDriverHandler,
+		DriverTimeout: DefaultDriverTimeout,
 	}
 	if got != want {
 		t.Fatalf("默认值 = %+v，想要 %+v", got, want)
@@ -43,7 +49,12 @@ func TestDefaults(t *testing.T) {
 	}
 	// 默认必须是 drop：容器请求全套能力位时驱动会把它判成 admin，隔离会失效。
 	if DefaultCapGuard != "drop" {
-		t.Fatalf("默认 cap guard = %q，必须是 drop（理由见 cmd/neu-runtime/capguard.go）", DefaultCapGuard)
+		t.Fatalf("默认 cap guard = %q，必须是 drop（理由见 internal/ascendguard）", DefaultCapGuard)
+	}
+	// 默认 handler 必须是打包的 Ascend helper：老 runtime.env 里没有
+	// NEU_BOX_DRIVER_HANDLER 这个键，升级上来的机器必须继续受保护。
+	if DefaultDriverHandler != "/usr/libexec/neu-box/neu-box-ascend-guard" {
+		t.Fatalf("默认驱动处理程序 = %q，必须是打包的 Ascend helper（兼容既有部署）", DefaultDriverHandler)
 	}
 }
 
@@ -198,5 +209,132 @@ func TestLoadExplicitPathWinsOverEnv(t *testing.T) {
 	}
 	if cfg.WorkerURL != "http://explicit:1" {
 		t.Fatalf("显式路径参数该赢：%q", cfg.WorkerURL)
+	}
+}
+
+// ── 驱动处理程序解耦后的配置 ──────────────────────────────────────
+
+func TestOldConfigWithoutDriverKeyKeepsAscendGuard(t *testing.T) {
+	// 升级现场：runtime.env 是旧版写的，没有 NEU_BOX_DRIVER_HANDLER。
+	cleanEnv(t)
+	cfg, warn := Load(writeEnvFile(t, `
+NEU_BOX_CONFIG_VERSION=1
+NEU_BOX_WORKER_URL=http://127.0.0.1:59075
+NEU_BOX_HOOK=/usr/libexec/neu-box/neu-box-hook
+NEU_BOX_HOOK_PHASE=createRuntime
+NEU_BOX_REAL_RUNC=/usr/local/bin/runc
+NEU_BOX_CAP_GUARD=drop
+`))
+	if warn != nil {
+		t.Fatalf("旧配置不该有警告：%v", warn)
+	}
+	if cfg.DriverHandler != DefaultDriverHandler {
+		t.Fatalf("旧配置必须继续启用 Ascend 保护，实际 %q", cfg.DriverHandler)
+	}
+	if cfg.CapGuard != "drop" {
+		t.Fatalf("旧配置的守卫模式该保留：%q", cfg.CapGuard)
+	}
+}
+
+func TestDriverHandlerNoneDisablesExplicitly(t *testing.T) {
+	cleanEnv(t)
+	cfg, warn := Load(writeEnvFile(t, "NEU_BOX_DRIVER_HANDLER=none\n"))
+	if warn != nil {
+		t.Fatalf("显式 none 是合法配置：%v", warn)
+	}
+	if cfg.DriverHandler != "none" {
+		t.Fatalf("none 该原样保留：%q", cfg.DriverHandler)
+	}
+}
+
+func TestRelativeDriverHandlerIsRejectedWithWarning(t *testing.T) {
+	cleanEnv(t)
+	// 相对路径在 dockerd 拉起的进程里解析不可预期，不能当成合法配置。
+	cfg, warn := Load(writeEnvFile(t, "NEU_BOX_DRIVER_HANDLER=helpers/guard\n"))
+	if warn == nil {
+		t.Fatal("相对路径必须有警告")
+	}
+	if cfg.DriverHandler != DefaultDriverHandler {
+		t.Fatalf("非法值该退回默认 handler，实际 %q", cfg.DriverHandler)
+	}
+}
+
+func TestDriverTimeoutParsing(t *testing.T) {
+	cleanEnv(t)
+	for _, tc := range []struct {
+		value   string
+		want    int
+		wantErr bool
+	}{
+		{"", 10, false},
+		{"5", 5, false},
+		{"300", 300, false},
+		{"0", 10, true},
+		{"-1", 10, true},
+		{"301", 10, true},
+		{"10s", 10, true},
+	} {
+		cfg := Default()
+		cfg.DriverTimeout = tc.value
+		got, err := cfg.DriverTimeoutDuration()
+		if (err != nil) != tc.wantErr {
+			t.Fatalf("%q：err = %v，想要 wantErr = %v", tc.value, err, tc.wantErr)
+		}
+		if int(got.Seconds()) != tc.want {
+			t.Fatalf("%q：超时 = %v，想要 %d 秒", tc.value, got, tc.want)
+		}
+	}
+}
+
+func TestInvalidDriverTimeoutWarnsAndFallsBack(t *testing.T) {
+	cleanEnv(t)
+	cfg, warn := Load(writeEnvFile(t, "NEU_BOX_DRIVER_TIMEOUT=later\n"))
+	if warn == nil {
+		t.Fatal("写错的超时该有警告（否则会静默用默认值）")
+	}
+	if cfg.DriverTimeout != DefaultDriverTimeout {
+		t.Fatalf("该退回默认超时：%q", cfg.DriverTimeout)
+	}
+}
+
+// Values 是给厂商 handler 用的通用读取入口：同一套 dotenv 解析、同样的
+// "环境变量覆盖文件"优先级，但不扩通用 Config 结构。
+func TestValuesExposesVendorKeysWithDotenvRules(t *testing.T) {
+	for _, key := range []string{"NEU_BOX_VENDOR_KEY", "NEU_BOX_OTHER_KEY"} {
+		t.Setenv(key, "")
+		os.Unsetenv(key)
+	}
+	t.Setenv("NEU_BOX_OTHER_KEY", "from-env")
+	values, warn := Values(writeEnvFile(t, `
+NEU_BOX_VENDOR_KEY="/opt/vendor/hook"   # 带引号和注释
+NEU_BOX_OTHER_KEY=from-file
+`))
+	if warn != nil {
+		t.Fatalf("不该有警告：%v", warn)
+	}
+	if values["NEU_BOX_VENDOR_KEY"] != "/opt/vendor/hook" {
+		t.Fatalf("厂商键该按 dotenv 规则解析：%q", values["NEU_BOX_VENDOR_KEY"])
+	}
+	if values["NEU_BOX_OTHER_KEY"] != "from-env" {
+		t.Fatalf("环境变量该覆盖文件：%q", values["NEU_BOX_OTHER_KEY"])
+	}
+}
+
+func TestValuesMissingFileIsAWarning(t *testing.T) {
+	values, warn := Values(filepath.Join(t.TempDir(), "absent.env"))
+	if warn == nil {
+		t.Fatal("文件不存在必须给警告")
+	}
+	if values == nil {
+		t.Fatal("返回的表不能是 nil（调用方会直接取值）")
+	}
+}
+
+func TestEnvironmentStillWinsForDriverHandler(t *testing.T) {
+	cleanEnv(t)
+	t.Setenv(EnvDriverHandler, "none")
+	cfg, _ := Load(writeEnvFile(t, "NEU_BOX_DRIVER_HANDLER=/opt/from-file\n"))
+	if cfg.DriverHandler != "none" {
+		t.Fatalf("环境变量该覆盖文件：%q", cfg.DriverHandler)
 	}
 }

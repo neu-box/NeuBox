@@ -216,3 +216,85 @@ def test_container_host_config_receives_the_auxiliary_nodes(monkeypatch, tmp_pat
 
     assert captured['devices'] == devices.node_paths()
     assert '/dev/davinci_manager' in captured['devices']
+
+
+# ── 辅助节点清单可配（NEU_BOX_AUXILIARY_DEVICES） ────────────────
+
+
+def _fake_dev_with_env(monkeypatch, filter_pattern, auxiliary=None, extra=None, absent=()):
+    """``_fake_dev`` 的扩展版：还能设 ``NEU_BOX_AUXILIARY_DEVICES``。"""
+    entries = {name: _char(*spec) for name, spec in _CARDS.items()}
+    entries.update({name: _char(*spec) for name, spec in _AUXILIARY.items()})
+    entries.update(dict(extra or {}))
+    for name in absent:
+        entries.pop(name, None)
+    monkeypatch.setattr(devices, 'os', _FakeOS(entries))
+    values = {'NEU_BOX_DEVICE_FILTER': filter_pattern}
+    if auxiliary is not None:
+        values['NEU_BOX_AUXILIARY_DEVICES'] = auxiliary
+    monkeypatch.setattr(
+        devices, 'env_text',
+        lambda key: filter_pattern if key == 'NEU_BOX_DEVICE_FILTER' else '',
+    )
+    for key, value in values.items():
+        monkeypatch.setenv(key, value)
+
+
+def test_default_auxiliary_list_is_the_ascend_three(monkeypatch):
+    """不配新键时行为不变：默认还是昇腾那三个节点（兼容既有部署）。"""
+    monkeypatch.delenv('NEU_BOX_AUXILIARY_DEVICES', raising=False)
+
+    assert devices.auxiliary_device_names() == devices.AUXILIARY_DEVICE_NAMES
+    assert devices.AUXILIARY_DEVICE_NAMES == (
+        'davinci_manager', 'devmm_svm', 'hisi_hdc',
+    )
+
+
+def test_auxiliary_list_can_be_replaced(monkeypatch):
+    """换成别的厂商的节点：挂载口径跟着变。"""
+    monkeypatch.setenv('NEU_BOX_AUXILIARY_DEVICES', 'nvidiactl,nvidia-uvm')
+    _fake_dev_with_env(
+        monkeypatch, 'nvidia[0-9]+',
+        extra={
+            'nvidia0': _char(195, 0),
+            'nvidiactl': _char(195, 255),
+            'nvidia-uvm': _char(511, 0),
+        },
+    )
+
+    assert devices.auxiliary_device_names() == ('nvidiactl', 'nvidia-uvm')
+    paths = devices.node_paths()
+    assert '/dev/nvidiactl' in paths
+    assert '/dev/nvidia-uvm' in paths
+    # 昇腾那三个即使存在也不该再被挂进去。
+    assert '/dev/davinci_manager' not in paths
+
+
+def test_empty_auxiliary_list_means_none(monkeypatch):
+    """显式空串 = 这台机器没有辅助节点（NVIDIA 的常见配置）。"""
+    monkeypatch.setenv('NEU_BOX_AUXILIARY_DEVICES', '')
+    _fake_dev_with_env(monkeypatch, 'davinci[0-9]+')
+
+    assert devices.auxiliary_device_names() == ()
+    assert devices.auxiliary_node_paths() == []
+
+
+def test_auxiliary_list_supports_commas_and_spaces(monkeypatch):
+    for raw in ('a,b,c', 'a, b  c', ' a ,b ,,c '):
+        monkeypatch.setenv('NEU_BOX_AUXILIARY_DEVICES', raw)
+        assert devices.auxiliary_device_names() == ('a', 'b', 'c'), raw
+
+
+def test_auxiliary_nodes_never_count_as_cards(monkeypatch):
+    """不管清单怎么配，分配口径只认 filter 匹配到的卡。
+
+    变异：让 ``scan_nodes`` 也看辅助清单 —— 这张表会多出节点，资源账跟着错。
+    """
+    monkeypatch.setenv('NEU_BOX_AUXILIARY_DEVICES', 'davinci0,davinci_manager')
+    _fake_dev_with_env(monkeypatch, 'davinci[0-9]+')
+
+    # 分配口径：仍然只有三张卡，且 major 还是单一那个。
+    assert devices.discover_nodes() == ['234:0', '234:1', '234:2']
+    # 挂载口径：清单里出现过的节点都在（受管卡本来就在）。
+    paths = devices.node_paths()
+    assert paths.count('/dev/davinci0') == 1

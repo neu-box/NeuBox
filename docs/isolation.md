@@ -101,12 +101,19 @@ uda_cur_is_admin()  = uda_cur_is_host() || uda_current_is_admin()
   并且跳过"占用"这一步：`docker run --privileged` / `--cap-add=ALL` 就是这个坑，
   真机复现过申请 2 张卡的容器里 `device_count() == 8`。
 
-对策在 runtime 侧：`neu-box-runtime` 的能力位守卫（默认
-`NEU_BOX_CAP_GUARD=drop`）从 bounding/permitted/effective/ambient 里剪掉
+对策在 runtime 侧：`neu-box-ascend-guard`（runtime 按
+`NEU_BOX_DRIVER_HANDLER` 调用的外部驱动处理程序）的能力位守卫，默认
+`NEU_BOX_CAP_GUARD=drop`，从 bounding/permitted/effective/ambient 里剪掉
 `CAP_AUDIT_READ`，容器就掉出 admin 超集，其余能力位一个不动。这条对**所有**
 经过 wrapper 的容器生效（不只是沙盒容器），create 和 `docker exec` 两条路径
 各自剪一次 —— exec 的能力位是 docker 按容器 HostConfig 现算的，跟被我们改过的
 bundle 无关。
+
+这条守卫是**昇腾专有知识**，所以它不在 runtime 主路径里，而在独立的
+`neu-box-ascend-guard` 可执行文件里（见 [`native/runtime/docs/runtime-hook.md`](../native/runtime/docs/runtime-hook.md)）。
+NVIDIA 节点用另一份 handler（`neu-box-nvidia-guard`），**不照搬这个掩码**：
+GPU 的隔离靠官方 Container Toolkit 按 Worker 租约注入设备，见
+[`gpu-nvidia.md`](gpu-nvidia.md)。
 
 ### 非 admin 分支：表 = "占到的卡"
 
@@ -147,7 +154,7 @@ bundle 无关。
 | 其它任何登记失败（连不上 Worker / 超时 / 5xx / 身份冲突 409） | hook 退非 0 → `runc create` 失败 | 不降级放行：维护窗口里 BPF 可能已拆除，放行可能暴露设备 |
 | annotation 指向不存在的沙盒 | hook 404 → 退非 0 → `runc create` 失败 | 容器起不来 |
 | worker 重启（崩溃后拉起） | 排队任务重新入队；**running 任务标 failed，任务沙盒连 cgroup 一起清**；acquire 沙盒保留；**名下还活着的容器一律停掉（不删）+ 撤绑定** | 重启不续授权：容器要 `docker start` 重新登记，任务要重新提交 |
-| `--cap-add=ALL` / `--privileged` | runtime 剪掉 `CAP_AUDIT_READ` → 非 admin → 走"占到的卡" | 表 = 沙盒预留的卡 |
+| `--cap-add=ALL` / `--privileged` | Ascend handler 剪掉 `CAP_AUDIT_READ` → 非 admin → 走"占到的卡" | 表 = 沙盒预留的卡 |
 
 ## 不变量（改代码时要守住的）
 

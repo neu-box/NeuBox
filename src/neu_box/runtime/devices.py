@@ -10,6 +10,7 @@ from __future__ import annotations
 import json
 import logging
 import os
+from os import environ as _process_environ
 import re
 import stat
 import subprocess
@@ -60,7 +61,7 @@ def scan_nodes(root: str = '/dev') -> List[tuple]:
     return nodes
 
 
-# 容器要挂、但**不是卡**的辅助设备节点: 昇腾驱动的"管理设备"。
+# 容器要挂、但**不是卡**的辅助设备节点。默认值是昇腾驱动的"管理设备"。
 #
 # 清单来源是驱动对容器的默认设备集 —— Ascend Docker Runtime 和官方容器示例
 # 都是把这三个和 davinciN 一起 ``--device`` / ``devices:`` 挂进去: 驱动初始化
@@ -68,9 +69,36 @@ def scan_nodes(root: str = '/dev') -> List[tuple]:
 # host-device 通道要 ``hisi_hdc``。缺了它们，容器里的第一次 NPU 初始化就失败
 # （``execution/docker.py`` 模块注释里说的"驱动本身又必须拿到 manager / hdc"）。
 #
+# 换厂商时用 ``NEU_BOX_AUXILIARY_DEVICES`` 覆盖（逗号或空白分隔的节点名），
+# 例如 NVIDIA 机器上通常留空 —— 官方 Container Toolkit 自己注入 /dev/nvidia*
+# 与驱动库，不需要额外挂节点（见 docs/gpu-nvidia.md）。
+#
 # 它们**不能**进 ``NEU_BOX_DEVICE_FILTER``: 那个 filter 同时是分配口径，
 # ``davinci_manager`` 会被记成多出来的一张卡。
 AUXILIARY_DEVICE_NAMES = ('davinci_manager', 'devmm_svm', 'hisi_hdc')
+
+
+def auxiliary_device_names() -> tuple:
+    """返回生效的辅助节点名清单。
+
+    ``NEU_BOX_AUXILIARY_DEVICES`` 是**可替换机制**: 不设时用上面那三个默认值
+    （兼容既有部署）；设成空串表示"这台机器不需要辅助节点"（NVIDIA 的常见
+    配置）；否则按逗号/空白分隔解析。
+
+    这里的值只影响**挂载口径**（容器 ``--device`` 挂哪些节点），不影响分配口径
+    （``scan_nodes`` / ``discover_nodes`` 只认 filter 匹配到的卡）。辅助节点永远
+    不会因为出现在这个清单里而被记成一张卡。
+    """
+    # 直接读进程环境，不走本模块的 ``os``：测试会把这个模块的 ``os`` 换成只实现
+    # listdir/stat 的替身，而"配没配这个键"是真实环境的事。
+    raw = _process_environ.get('NEU_BOX_AUXILIARY_DEVICES')
+    if raw is None:
+        return AUXILIARY_DEVICE_NAMES
+    raw = raw.strip().strip('"').strip("'")
+    # 显式空串 = 这台机器没有辅助节点。
+    return tuple(
+        name for name in re.split(r'[,\s]+', raw.strip()) if name
+    )
 
 
 def auxiliary_node_paths(root: str = '/dev') -> List[str]:
@@ -81,7 +109,7 @@ def auxiliary_node_paths(root: str = '/dev') -> List[str]:
     驱动没装管理设备）就跳过，不影响受管卡。
     """
     paths = []
-    for name in AUXILIARY_DEVICE_NAMES:
+    for name in auxiliary_device_names():
         path = os.path.join(root, name)
         try:
             status = os.stat(path)
@@ -114,7 +142,13 @@ def node_paths(root: str = '/dev') -> List[str]:
     nodes = [path for path, _device in scan_nodes(root)]
     if not nodes:
         return []
-    return nodes + auxiliary_node_paths(root)
+    # 去重：``NEU_BOX_AUXILIARY_DEVICES`` 是运维手写的，把一张卡的名字也放进去
+    # 是很容易犯的错 —— 重复的 ``--device`` 没有意义，也不该让 Docker 那边看到。
+    merged = list(nodes)
+    for path in auxiliary_node_paths(root):
+        if path not in merged:
+            merged.append(path)
+    return merged
 
 
 def external_busy() -> set[str] | None:

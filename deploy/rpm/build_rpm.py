@@ -21,6 +21,18 @@ ROOT = Path(__file__).resolve().parents[2]
 RPM_DIR = Path(__file__).resolve().parent
 DEFAULT_BUILD = ROOT / "build" / "release"
 
+# 打包的 OCI runtime 组件。前两个是 wrapper 与登记 hook，后两个是独立的驱动
+# 处理程序（driver handler）——加厂商只要往这里和 build_release.py 的同一份清单
+# 里加名字，不用动 runtime 主路径。
+RUNTIME_BINARIES = (
+    "neu-box-runtime",
+    "neu-box-hook",
+)
+DRIVER_HANDLERS = (
+    "neu-box-ascend-guard",
+    "neu-box-nvidia-guard",
+)
+
 # RPM 的 Version/Release 必须路径安全且不含 '-'（版本分隔符）。
 _RELEASE_PATTERN = re.compile(r"[A-Za-z0-9][A-Za-z0-9._+~]*")
 
@@ -385,6 +397,47 @@ def _record_component_version(observed: str, expected: str, description: str) ->
         )
 
 
+def _validate_handler(path: Path, name: str) -> None:
+    """驱动处理程序自检：能跑起来，并且**坏请求必须退非 0**。
+
+    为什么只验这一条：handler 在真机上能不能判对，取决于那台机器装了什么驱动
+    与工具链（Ascend 的能力位、NVIDIA 的 procfs 与 toolkit）。打包机能验的是
+    "这个文件确实是我们的 handler"：给它一个不合协议的输入，它必须失败，而不是
+    把坏请求当成"ok"静默放行。
+
+    用空环境变量把配置指到一个不存在的文件：handler 读不到配置会用默认值，正好
+    验证"配置读不动也不崩"。
+    """
+    result = subprocess.run(
+        [str(path)],
+        input=b"not-a-protocol-request",
+        capture_output=True,
+        env={**os.environ, "PATH": "/usr/bin:/bin",
+             "NEU_BOX_CONFIG": "/nonexistent/neu-box/runtime.env"},
+        timeout=30,
+    )
+    if result.returncode == 0:
+        raise SystemExit(
+            f"{name} accepted a malformed request (exit 0); it is not a valid "
+            "driver handler"
+        )
+    if result.stdout:
+        raise SystemExit(
+            f"{name} wrote to stdout while failing: {result.stdout[:200]!r}"
+        )
+
+
+def _validate_runtime_binaries(directory: Path) -> None:
+    for name in RUNTIME_BINARIES + DRIVER_HANDLERS:
+        binary = directory / name
+        _require_file(binary, name, executable=True)
+        headers = _elf_headers(binary, name)
+        if headers.get("Machine") != _expected_elf_machine():
+            raise SystemExit(f"{name} architecture does not match the RPM")
+        if name in DRIVER_HANDLERS:
+            _validate_handler(binary, name)
+
+
 def _validate_bpf_object(path: Path) -> None:
     observed_headers = _elf_headers(path, "BPF")
     expected_headers = {
@@ -480,7 +533,10 @@ def _parser() -> argparse.ArgumentParser:
         "--runtime-bin-dir",
         type=_path,
         default=DEFAULT_BUILD / "runtime",
-        help="prebuilt Go OCI runtime and hook binaries",
+        help=(
+            "prebuilt Go OCI runtime binaries: "
+            + ", ".join(RUNTIME_BINARIES + DRIVER_HANDLERS)
+        ),
     )
     parser.add_argument(
         "--info-dir",
@@ -613,12 +669,7 @@ def _validate_args(args: argparse.Namespace) -> None:
     )
     args.client_version = str(client_version)
     _require_dir(args.runtime_bin_dir, "OCI runtime binary directory")
-    for name in ("neu-box-runtime", "neu-box-hook"):
-        binary = args.runtime_bin_dir / name
-        _require_file(binary, name, executable=True)
-        headers = _elf_headers(binary, name)
-        if headers.get("Machine") != _expected_elf_machine():
-            raise SystemExit(f"{name} architecture does not match the RPM")
+    _validate_runtime_binaries(args.runtime_bin_dir)
     _require_dir(args.info_dir, "device info script directory")
     info_scripts = list(args.info_dir.glob("*_info.sh"))
     if not info_scripts:
@@ -671,7 +722,7 @@ def _compose_source(args: argparse.Namespace, topdir: Path) -> tuple[Path, Path]
     )
     client = rootfs / "usr" / "local" / "bin" / "neubox"
     _copy_file(args.client_executable, client, 0o755)
-    for runtime_name in ("neu-box-runtime", "neu-box-hook"):
+    for runtime_name in RUNTIME_BINARIES + DRIVER_HANDLERS:
         _copy_file(
             args.runtime_bin_dir / runtime_name,
             rootfs / "usr" / "libexec" / "neu-box" / runtime_name,
@@ -745,9 +796,17 @@ def _compose_source(args: argparse.Namespace, topdir: Path) -> tuple[Path, Path]
                 "sandbox-v2",
                 "containers-v2",
                 "node-local-maintenance",
+                "driver-handler",
             ],
             "runtime_abi": {"oci_runtime_spec": "1.0",
-                            "hook_phase": "createRuntime"},
+                            "hook_phase": "createRuntime",
+                            # 驱动处理程序协议（internal/driver）：外部可执行文件
+                            # 通过 stdin/stdout 的 JSON 契约参与 OCI 上下文处理。
+                            "driver_handler_protocol": 1},
+        },
+        "driver_handlers": {
+            name: f"/usr/libexec/neu-box/{name}"
+            for name in DRIVER_HANDLERS
         },
         "entrypoints": {
             "client": "/usr/local/bin/neubox",

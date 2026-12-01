@@ -16,6 +16,7 @@ Worker 从 `/etc/neu-box/worker.env` 读取配置，读取 `NEU_BOX_*` 变量和
 | `NEU_BOX_BACKUP_DIR` | `/var/backups/neu-box` | 数据库及维护时的配置备份目录 |
 | `NEU_BOX_SANDBOX_EXECUTABLE` | `/usr/libexec/neu-box/neu-box-sandbox` | 沙盒管理 CLI |
 | `NEU_BOX_DEVICE_INFO_SCRIPT` | `/usr/share/neu-box/info/npu_info.sh` | 设备状态脚本；GPU 节点改为 `gpu_info.sh` |
+| `NEU_BOX_AUXILIARY_DEVICES` | `davinci_manager,devmm_svm,hisi_hdc` | 容器要额外挂载、但**不算卡**的辅助设备节点名（逗号/空白分隔）。换厂商时替换它，设成空值表示没有辅助节点。它只影响挂载口径，分配口径永远只认 `NEU_BOX_DEVICE_FILTER` |
 | `NEU_BOX_SANDBOX_REAPER_INTERVAL` | `30` | Reaper 扫描间隔（秒） |
 | `NEU_BOX_COMMAND_TIMEOUT` | `0` | 命令超时（秒），`0` 表示不限制 |
 | `NEU_BOX_COMMAND_MAX_COMPLETED` | `200` | 已完成任务保留上限 |
@@ -23,6 +24,13 @@ Worker 从 `/etc/neu-box/worker.env` 读取配置，读取 `NEU_BOX_*` 变量和
 | `LOG_LEVEL` | `INFO` | 日志级别 |
 
 RPM 默认配置模板见 `deploy/config/worker.env.example`。
+
+## GPU 节点
+
+NVIDIA 机器需要改几个键（`NEU_BOX_DEVICE_FILTER=nvidia[0-9]+`、设备脚本换成
+`gpu_info.sh`、`NEU_BOX_AUXILIARY_DEVICES=` 留空），并在 `runtime.env` 里把
+`NEU_BOX_DRIVER_HANDLER` 指向 `neu-box-nvidia-guard`。完整步骤与边界见
+[`gpu-nvidia.md`](gpu-nvidia.md)。
 
 ## 旧配置迁移
 

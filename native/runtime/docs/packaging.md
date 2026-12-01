@@ -8,11 +8,14 @@ runtime 的单个 `neuboxd` RPM。
 
 ## 构建
 
-两个 runtime 二进制都是静态的（`CGO_ENABLED=0`），标准库够用、没有第三方依赖：
+wrapper、登记 hook 与两个驱动处理程序都是静态的（`CGO_ENABLED=0`），
+只使用 Go 标准库：
 
 ```bash
 CGO_ENABLED=0 go build -trimpath -ldflags '-s -w' -o dist/neu-box-runtime ./cmd/neu-runtime
 CGO_ENABLED=0 go build -trimpath -ldflags '-s -w' -o dist/neu-box-hook    ./cmd/neu-hook
+CGO_ENABLED=0 go build -trimpath -ldflags '-s -w' -o dist/neu-box-ascend-guard ./cmd/neu-ascend-guard
+CGO_ENABLED=0 go build -trimpath -ldflags '-s -w' -o dist/neu-box-nvidia-guard ./cmd/neu-nvidia-guard
 ```
 
 ### 版本号
@@ -47,6 +50,9 @@ gofmt -l .
 - **hook**：`httptest` 冒充 Worker，断言请求体只有契约里那三个必填字段、2xx 退 0、
   4xx 和连不上退非零。
 - **config**：临时 env 文件 + `t.Setenv`，不读这台机器上的真配置。
+- **驱动处理程序**：Ascend 覆盖 create/exec 能力位处理；NVIDIA 使用假 Worker、
+  假 procfs 和指向现有字符设备的链接验证租约映射与 hook 排序，不需要 GPU。
+  这些测试不能代替 [GPU 实机验收](../../../docs/gpu-nvidia.md)。
 
 ## 打包
 
@@ -56,8 +62,8 @@ gofmt -l .
 uv run --frozen --group build deploy/build_release.py
 ```
 
-它构建一个 `neuboxd` RPM，其中包含 Worker、client 和本目录的两个 runtime
-二进制。
+它构建一个 `neuboxd` RPM，其中包含 Worker、client、OCI wrapper、登记 hook
+与两个驱动处理程序。
 
 正式发布的 RPM 文件清单见 [`../../../deploy/rpm/neuboxd.spec`](../../../deploy/rpm/neuboxd.spec)；
 本目录中 runtime 的主要安装路径为：
@@ -67,6 +73,8 @@ uv run --frozen --group build deploy/build_release.py
 | `/etc/neu-box` | 0750 root:root | `worker.env` 归包；`runtime.env` 由 `neubox node setup` 生成 |
 | `/usr/libexec/neu-box/neu-box-runtime` | 0755 | wrapper |
 | `/usr/libexec/neu-box/neu-box-hook` | 0755 | OCI hook |
+| `/usr/libexec/neu-box/neu-box-ascend-guard` | 0755 | 默认 Ascend 驱动处理程序 |
+| `/usr/libexec/neu-box/neu-box-nvidia-guard` | 0755 | NVIDIA 驱动处理程序 |
 
 包里**没有** `runtime.env`：执行 `neubox node setup` 时生成或迁移它。
 键的说明模板安装在 `/usr/share/neu-box/runtime.env.example`。
@@ -80,13 +88,15 @@ Docker runtime 路径；手工指定的 hook 路径保留。`NEU_BOX_REAL_RUNC` 
 
 ### 为什么不声明 Docker 和 runc 依赖
 
-两个 runtime 二进制都是静态的（`CGO_ENABLED=0`），自身没有动态库依赖。
+四个 runtime 私有程序都是静态的（`CGO_ENABLED=0`），自身没有动态库依赖。
 合并 RPM 仍声明 Worker 需要的 systemd 等依赖。
 
 runc 和 Docker **故意不写**：装 Docker 的机器上 runc 往往是它自带的普通文件
 （本机是 `/usr/local/bin/runc`，`rpm -qf` 说不属于任何软件包），`Requires: runc` /
 `Requires: docker` 只会让包装不上。`setup` 在修改 `daemon.json` 前会确认
-`NEU_BOX_REAL_RUNC` 和 `NEU_BOX_HOOK` 指向的程序确实存在且可执行。
+`NEU_BOX_REAL_RUNC`、`NEU_BOX_HOOK` 与启用的 `NEU_BOX_DRIVER_HANDLER` 指向的程序
+确实存在且可执行。NVIDIA handler 另外依赖宿主机安装的 NVIDIA 驱动与官方
+Container Toolkit；仅在该节点需要 GPU 容器时由管理员配置。
 
 ### 包脚本做了什么（很少）
 

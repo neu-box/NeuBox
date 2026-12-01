@@ -10,6 +10,7 @@ import (
 	"reflect"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/neu-box/NeuBox/native/runtime/internal/config"
 )
@@ -38,10 +39,39 @@ func TestMain(m *testing.M) {
 	os.Exit(m.Run())
 }
 
-func testConfig() config.Config {
+// fakeHandler 造一个假的驱动处理程序，返回它的路径。
+//
+// 默认答复 skip（"这个容器与我无关"）：绝大多数 wrapper 用例关心的是 argv 转发
+// 与 hook 注入，不该被 handler 的行为干扰。需要别的答复时传 body。
+func fakeHandler(t *testing.T, body string) string {
+	t.Helper()
+	path := filepath.Join(t.TempDir(), "fake-handler")
+	if err := os.WriteFile(path, []byte("#!/bin/sh\ncat >/dev/null\n"+body+"\n"), 0o755); err != nil {
+		t.Fatalf("写假 handler：%v", err)
+	}
+	return path
+}
+
+func skipHandler(t *testing.T) string {
+	t.Helper()
+	return fakeHandler(t, `printf '{"version":1,"status":"skip"}'`)
+}
+
+// failingHandler 是一个"启用了但根本不工作"的 handler。
+func failingHandler(t *testing.T, body string) string {
+	t.Helper()
+	return fakeHandler(t, body)
+}
+
+func testConfig(t *testing.T) config.Config {
+	t.Helper()
 	cfg := config.Default()
 	cfg.RealRunc = "/bin/true"
 	cfg.HookPath = "/usr/libexec/neu-box/neu-box-hook"
+	// 默认指向一个能正常答复的假 handler：真机上这里是打包的 Ascend helper，
+	// 测试里不能依赖装机路径存在。
+	cfg.DriverHandler = skipHandler(t)
+	cfg.DriverTimeout = "5"
 	return cfg
 }
 
@@ -99,7 +129,7 @@ func TestPrepareForwardsEveryOtherSubcommand(t *testing.T) {
 		args = append(args, "--bundle", bundle)
 		before, _ := os.ReadFile(filepath.Join(bundle, configFileName))
 
-		argv, err := prepare(args, testConfig(), io.Discard)
+		argv, err := prepare(args, testConfig(t), io.Discard)
 		if err != nil {
 			t.Fatalf("%s：不该报错：%v", sub, err)
 		}
@@ -191,7 +221,7 @@ func TestPrepareForwardsBadInputUntouched(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			args := tc.args(t)
-			cfg := testConfig()
+			cfg := testConfig(t)
 			if tc.phase != "" {
 				cfg.HookPhase = tc.phase
 			}
@@ -226,7 +256,7 @@ func TestPrepareInjectsHookWhenAnnotated(t *testing.T) {
   "annotations": {"sandbox_cgroup": "sbx_yuxd_123.slice"},
   "process": {"args": ["/bin/sleep", "30"]}
 }`)
-				cfg := testConfig()
+				cfg := testConfig(t)
 				cfg.HookPhase = phase
 				args := []string{sub, "--bundle", bundle, "abc123"}
 
@@ -271,7 +301,7 @@ func TestPrepareBundleFlagForms(t *testing.T) {
 	// --bundle DIR / --bundle=DIR / -b DIR（-b 是 runc 自己的短别名，本机
 	// `runc run -b <bundle>` 就是这个写法）。
 	bundle := writeBundle(t, `{"annotations":{"sandbox_cgroup":"sbx_a"}}`)
-	cfg := testConfig()
+	cfg := testConfig(t)
 	for _, args := range [][]string{
 		{"create", "--bundle", bundle, "abc123"},
 		{"create", "--bundle=" + bundle, "abc123"},
@@ -293,7 +323,7 @@ func TestPrepareBundleFlagForms(t *testing.T) {
 
 func TestPrepareIsIdempotent(t *testing.T) {
 	bundle := writeBundle(t, `{"annotations":{"sandbox_cgroup":"sbx_a"}}`)
-	cfg := testConfig()
+	cfg := testConfig(t)
 	args := []string{"create", "--bundle", bundle, "abc123"}
 
 	for i := 0; i < 3; i++ {
@@ -318,7 +348,7 @@ func TestPrepareKeepsOtherHooksAndPhases(t *testing.T) {
     "poststop": [{"path": "/usr/local/bin/cleanup-hook"}]
   }
 }`)
-	cfg := testConfig()
+	cfg := testConfig(t)
 	cfg.HookPhase = "prestart"
 
 	if _, err := prepare([]string{"create", "--bundle", bundle, "abc123"}, cfg, io.Discard); err != nil {
@@ -344,7 +374,7 @@ func TestPrepareKeepsOtherHooksAndPhases(t *testing.T) {
 func TestPrepareWithholdsContainerWhenInjectionImpossible(t *testing.T) {
 	// 已经确认是沙盒容器（annotation 在手里）但注入做不成：宁可创建失败。
 	// 放过去的话容器起得来、设备全被拒，现场极难查。
-	cfg := testConfig()
+	cfg := testConfig(t)
 	cfg.HookPhase = "not-a-phase"
 	bundle := writeBundle(t, `{"annotations":{"sandbox_cgroup":"sbx_a"}}`)
 	if _, err := prepare([]string{"create", "--bundle", bundle, "abc123"}, cfg, io.Discard); err == nil {
@@ -360,7 +390,7 @@ func TestPrepareWithholdsContainerWhenInjectionImpossible(t *testing.T) {
 		t.Fatalf("chmod：%v", err)
 	}
 	defer os.Chmod(readonly, 0o700)
-	if _, err := prepare([]string{"create", "--bundle", readonly, "abc123"}, testConfig(), io.Discard); err == nil {
+	if _, err := prepare([]string{"create", "--bundle", readonly, "abc123"}, testConfig(t), io.Discard); err == nil {
 		t.Fatal("写不回 config.json：必须报错，不能放行")
 	}
 }
@@ -371,7 +401,7 @@ func TestPreparePreservesFileMode(t *testing.T) {
 	if err := os.Chmod(path, 0o600); err != nil {
 		t.Fatalf("chmod：%v", err)
 	}
-	if _, err := prepare([]string{"create", "--bundle", bundle, "abc123"}, testConfig(), io.Discard); err != nil {
+	if _, err := prepare([]string{"create", "--bundle", bundle, "abc123"}, testConfig(t), io.Discard); err != nil {
 		t.Fatalf("prepare：%v", err)
 	}
 	info, err := os.Stat(path)
@@ -507,6 +537,7 @@ func TestEndToEndForwardsToRealRuntime(t *testing.T) {
 		t.Fatalf("写假 runc：%v", err)
 	}
 	argvOut := filepath.Join(dir, "argv.txt")
+	handler := fakeHandler(t, `printf '{"version":1,"status":"skip"}'`)
 
 	// 沙盒容器走两种 argv 形状：containerd 用的 create --bundle，以及本机验证用的
 	// run -b。两边都要注入，而且转发给真 runc 的都必须是收到的那一份。
@@ -534,6 +565,7 @@ func TestEndToEndForwardsToRealRuntime(t *testing.T) {
 				configEnv+"="+filepath.Join(dir, "absent.env"),
 				"NEU_BOX_REAL_RUNC="+fakeRunc,
 				"NEU_BOX_HOOK="+filepath.Join(dir, "neu-box-hook"),
+				"NEU_BOX_DRIVER_HANDLER="+handler,
 				// 故意不设 NEU_BOX_HOOK_PHASE：走的是默认值那条路，
 				// 断言也用 config.DefaultHookPhase 跟着默认值走。
 				argvOutEnv+"="+argvOut,
@@ -563,6 +595,7 @@ func TestEndToEndForwardsToRealRuntime(t *testing.T) {
 			childModeEnv+"=1",
 			configEnv+"="+filepath.Join(dir, "absent.env"),
 			"NEU_BOX_REAL_RUNC="+filepath.Join(dir, "no-such-runc"),
+			"NEU_BOX_DRIVER_HANDLER="+handler,
 		)
 		if out, err := cmd.CombinedOutput(); err == nil {
 			t.Fatalf("真 runtime 不存在时该退非零\n%s", out)
@@ -575,6 +608,7 @@ func TestEndToEndForwardsToRealRuntime(t *testing.T) {
 			childModeEnv+"=1",
 			configEnv+"="+filepath.Join(dir, "absent.env"),
 			"NEU_BOX_REAL_RUNC="+fakeRunc,
+			"NEU_BOX_DRIVER_HANDLER="+handler,
 			argvOutEnv+"="+argvOut,
 		)
 		if out, err := cmd.CombinedOutput(); err != nil {
@@ -588,4 +622,212 @@ func TestEndToEndForwardsToRealRuntime(t *testing.T) {
 			t.Fatalf("转发 = %q，想要 %q", got, "--help")
 		}
 	})
+}
+
+// ── 驱动处理程序：失败必须挡住，不能静默绕过 ─────────────────────
+
+func TestPrepareFailsWhenHandlerIsMissing(t *testing.T) {
+	// 部署现场最常见的一种：配置指向的 helper 被删了 / 没打包进去。
+	cfg := testConfig(t)
+	cfg.DriverHandler = filepath.Join(t.TempDir(), "no-such-guard")
+	bundle := writeBundle(t, `{"process":{"args":["true"]}}`)
+	_, err := prepare([]string{"create", "--bundle", bundle, "abc123"}, cfg, io.Discard)
+	if err == nil {
+		t.Fatal("handler 不存在时必须拒绝，不能放行")
+	}
+}
+
+func TestPrepareFailsWhenHandlerIsRelative(t *testing.T) {
+	cfg := testConfig(t)
+	cfg.DriverHandler = "helpers/guard"
+	bundle := writeBundle(t, `{"process":{"args":["true"]}}`)
+	if _, err := prepare([]string{"create", "--bundle", bundle, "abc123"}, cfg, io.Discard); err == nil {
+		t.Fatal("相对路径必须被拒绝")
+	}
+}
+
+func TestPrepareFailsWhenHandlerExitsNonZero(t *testing.T) {
+	cfg := testConfig(t)
+	cfg.DriverHandler = failingHandler(t, "echo '我坏了' >&2\nexit 4")
+	bundle := writeBundle(t, `{"process":{"args":["true"]}}`)
+	_, err := prepare([]string{"create", "--bundle", bundle, "abc123"}, cfg, io.Discard)
+	if err == nil {
+		t.Fatal("handler 退非 0 必须拒绝")
+	}
+}
+
+func TestPrepareFailsWhenHandlerTimesOut(t *testing.T) {
+	cfg := testConfig(t)
+	cfg.DriverHandler = failingHandler(t, "sleep 10 &\nwait")
+	cfg.DriverTimeout = "1"
+	bundle := writeBundle(t, `{"process":{"args":["true"]}}`)
+	start := time.Now()
+	_, err := prepare([]string{"create", "--bundle", bundle, "abc123"}, cfg, io.Discard)
+	if err == nil {
+		t.Fatal("超时必须拒绝")
+	}
+	if elapsed := time.Since(start); elapsed > 8*time.Second {
+		t.Fatalf("超时没有界：%v", elapsed)
+	}
+}
+
+func TestPrepareFailsWhenHandlerDenies(t *testing.T) {
+	cfg := testConfig(t)
+	cfg.DriverHandler = failingHandler(t, `printf '{"version":1,"status":"deny","reason":"我不允许"}'`)
+	bundle := writeBundle(t, `{"annotations":{"sandbox_cgroup":"sbx_a"}}`)
+	_, err := prepare([]string{"create", "--bundle", bundle, "abc123"}, cfg, io.Discard)
+	if err == nil || !strings.Contains(err.Error(), "我不允许") {
+		t.Fatalf("handler 的拒绝理由要原样带上来：%v", err)
+	}
+}
+
+// 显式 none：确实不做厂商相关处理，也不再因为 handler 挡住容器。
+func TestPrepareWithNoneHandlerForwardsEverything(t *testing.T) {
+	cfg := testConfig(t)
+	cfg.DriverHandler = "none"
+	bundle := writeBundle(t, `{"process":{"args":["true"]}}`)
+	args := []string{"create", "--bundle", bundle, "abc123"}
+	argv, err := prepare(args, cfg, io.Discard)
+	if err != nil {
+		t.Fatalf("none 不该报错：%v", err)
+	}
+	if !reflect.DeepEqual(argv, args) {
+		t.Fatalf("argv 被改了：%v", argv)
+	}
+}
+
+// exec 路径同样走 handler：它失败就不能让 docker exec 过去。
+func TestExecFailsWhenHandlerFails(t *testing.T) {
+	cfg := testConfig(t)
+	cfg.DriverHandler = failingHandler(t, "exit 9")
+	processPath := filepath.Join(t.TempDir(), "process.json")
+	if err := os.WriteFile(processPath, []byte(`{"cwd":"/","args":["true"]}`), 0o644); err != nil {
+		t.Fatalf("写 process.json：%v", err)
+	}
+	args := []string{"exec", "--process", processPath, "cid", "true"}
+	if _, err := prepare(args, cfg, io.Discard); err == nil {
+		t.Fatal("exec 阶段 handler 失败必须拒绝")
+	}
+}
+
+// exec 的协议请求必须是 exec 阶段（那份 Process JSON），不是 prepare。
+func TestExecHandlerReceivesExecPhase(t *testing.T) {
+	out := filepath.Join(t.TempDir(), "request.json")
+	cfg := testConfig(t)
+	// 这个脚本自己不写 #!/bin/sh：failingHandler 已经拼好了。它的第一件事必须
+	// 是读 stdin，否则请求体会丢。
+	path := filepath.Join(t.TempDir(), "handler")
+	script := "#!/bin/sh\ntee " + out + " >/dev/null\nprintf '{\"version\":1,\"status\":\"skip\"}\\n'\n"
+	if err := os.WriteFile(path, []byte(script), 0o755); err != nil {
+		t.Fatalf("写假 handler：%v", err)
+	}
+	cfg.DriverHandler = path
+	processPath := filepath.Join(t.TempDir(), "process.json")
+	if err := os.WriteFile(processPath, []byte(`{"cwd":"/","args":["true"]}`), 0o644); err != nil {
+		t.Fatalf("写 process.json：%v", err)
+	}
+	args := []string{"exec", "--process", processPath, "cid", "true"}
+	if _, err := prepare(args, cfg, io.Discard); err != nil {
+		t.Fatalf("prepare：%v", err)
+	}
+	raw, err := os.ReadFile(out)
+	if err != nil {
+		t.Fatalf("读请求体：%v", err)
+	}
+	var request struct {
+		Phase   string `json:"phase"`
+		Process string `json:"process"`
+	}
+	if err := json.Unmarshal(raw, &request); err != nil {
+		t.Fatalf("请求体不是 JSON：%v", err)
+	}
+	if request.Phase != "exec" || request.Process != processPath {
+		t.Fatalf("请求阶段/路径不对：%+v", request)
+	}
+}
+
+// 默认配置（老 runtime.env 没有新键）必须仍然启用打包的 Ascend helper ——
+// 这是"升级不丢保护"的落地点。
+func TestPrepareUsesDefaultAscendHandlerWhenUnset(t *testing.T) {
+	cfg := config.Default()
+	cfg.RealRunc = "/bin/true"
+	if cfg.DriverHandler != "/usr/libexec/neu-box/neu-box-ascend-guard" {
+		t.Fatalf("默认 handler = %q", cfg.DriverHandler)
+	}
+	// 老配置文件（一个键都没有）走 Load 之后仍然指向它，且带默认超时。
+	path := filepath.Join(t.TempDir(), "runtime.env")
+	if err := os.WriteFile(path, []byte("NEU_BOX_CONFIG_VERSION=1\nNEU_BOX_CAP_GUARD=drop\n"), 0o640); err != nil {
+		t.Fatalf("写 runtime.env：%v", err)
+	}
+	t.Setenv("NEU_BOX_DRIVER_HANDLER", "")
+	t.Setenv("NEU_BOX_DRIVER_TIMEOUT", "")
+	loaded, warn := config.Load(path)
+	if warn != nil {
+		t.Fatalf("老配置不该有警告：%v", warn)
+	}
+	if loaded.DriverHandler != "/usr/libexec/neu-box/neu-box-ascend-guard" {
+		t.Fatalf("老配置必须继续启用 Ascend 保护，实际 %q", loaded.DriverHandler)
+	}
+	if loaded.DriverTimeout != "10" {
+		t.Fatalf("默认超时 = %q", loaded.DriverTimeout)
+	}
+}
+
+// handler 把登记 hook 弄丢了：必须失败（否则容器起得来但设备全被拒）。
+func TestPrepareFailsWhenHandlerDropsRegistrationHook(t *testing.T) {
+	// 这个假 handler 会"重写" spec，把 hooks 整块删掉，模拟一个写错的 helper。
+	handler := failingHandler(t, `cat >/dev/null
+printf '{"ociVersion":"1.0.2","process":{"args":["true"]}}' > "$NEU_BOX_TEST_BUNDLE/config.json"
+printf '{"version":1,"status":"ok","changed":true}'`)
+	bundle := writeBundle(t, `{"annotations":{"sandbox_cgroup":"sbx_a"},"process":{"args":["true"]}}`)
+	cfg := testConfig(t)
+	cfg.DriverHandler = handler
+	t.Setenv("NEU_BOX_TEST_BUNDLE", bundle)
+
+	if _, err := prepare([]string{"create", "--bundle", bundle, "abc123"}, cfg, io.Discard); err == nil {
+		t.Fatal("handler 把登记 hook 弄丢了必须拒绝启动")
+	}
+}
+
+// handler 把登记 hook 挪到 ENTRYPOINT 之后的阶段：必须失败。
+func TestPrepareFailsWhenHandlerMovesHookTooLate(t *testing.T) {
+	bundle := writeBundle(t, `{"annotations":{"sandbox_cgroup":"sbx_a"},"process":{"args":["true"]}}`)
+	cfg := testConfig(t)
+	// 假 handler 把 spec 整份重写，只留一条 poststop 的登记 hook。
+	script := `cat >/dev/null
+cat > ` + bundle + `/config.json <<'JSON'
+{"annotations":{"sandbox_cgroup":"sbx_a"},"process":{"args":["true"]},
+ "hooks":{"poststop":[{"path":"` + cfg.HookPath + `"}]}}
+JSON
+printf '{"version":1,"status":"ok","changed":true}'
+`
+	cfg.DriverHandler = failingHandler(t, script)
+	t.Setenv("NEU_BOX_TEST_BUNDLE", bundle)
+
+	if _, err := prepare([]string{"create", "--bundle", bundle, "abc123"}, cfg, io.Discard); err == nil {
+		t.Fatal("登记 hook 落在 poststop 必须拒绝启动")
+	}
+}
+
+// handler 把登记 hook 挪到 prestart（NVIDIA 的做法）：允许。
+func TestPrepareAcceptsHandlerMovingHookToPrestart(t *testing.T) {
+	bundle := writeBundle(t, `{"annotations":{"sandbox_cgroup":"sbx_a"},"process":{"args":["true"]}}`)
+	cfg := testConfig(t)
+	script := `cat >/dev/null
+cat > ` + bundle + `/config.json <<'JSON'
+{"annotations":{"sandbox_cgroup":"sbx_a"},"process":{"args":["true"]},
+ "hooks":{"prestart":[{"path":"` + cfg.HookPath + `","args":["neu-box-hook"],"timeout":10}]}}
+JSON
+printf '{"version":1,"status":"ok","changed":true}'
+`
+	cfg.DriverHandler = failingHandler(t, script)
+	t.Setenv("NEU_BOX_TEST_BUNDLE", bundle)
+
+	args := []string{"create", "--bundle", bundle, "abc123"}
+	if _, err := prepare(args, cfg, io.Discard); err != nil {
+		t.Fatalf("prestart 是允许的落地位置：%v", err)
+	}
+	if got := hookPaths(t, readConfig(t, bundle), "prestart"); !reflect.DeepEqual(got, []string{cfg.HookPath}) {
+		t.Fatalf("hook 没落在 prestart：%v", got)
+	}
 }

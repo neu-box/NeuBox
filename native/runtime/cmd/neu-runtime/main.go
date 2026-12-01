@@ -9,19 +9,24 @@
 //	}
 //
 // 也就是说这台机器上所有容器（包括跟我们完全无关的业务容器）的启动都从这条路
-// 走。行为分两半：
+// 走。wrapper 自己只做与厂商无关的三件事：
 //
-//	认识的容器   create 或 run 且 bundle 里 annotations.sandbox_cgroup 非空时
-//	             才动 config.json —— 往 hooks[<phase>] 追加一条 neu-box-hook
-//	             记录；然后 argv 原样交给真 runc。
-//	能力位守卫   所有 create/run 的容器都过（与 annotation 无关）：容器请求了
-//	             全套 capabilities（--privileged / --cap-add=ALL）时，Ascend
-//	             驱动会把它判成 admin 并给它的 mount namespace 建出全量 UDA
-//	             设备表，我们的 eBPF 在那条路径上不在场 —— 隔离会静默失效。
-//	             默认（NEU_BOX_CAP_GUARD=drop）从四个能力集合里剪掉
-//	             CAP_AUDIT_READ，让它掉出 admin；详见 capguard.go。
-//	其余一切     （别的子命令、没 --bundle、config.json 读不了、JSON 坏了、
-//	             没有 annotation…）一律原样转发，一个字节都不动。
+//  1. 认识 runc 的 argv（子命令、--bundle、--process）；
+//  2. 认得出来的容器就注入 Neu Box 自己的登记 hook（见下）；
+//  3. 把 OCI 上下文交给**配置选中的外部驱动处理程序**（driver handler），
+//     由它决定要对这个容器做什么厂商相关的事。
+//
+// 厂商知识一律不在这个包里：Ascend 的能力位守卫和 NVIDIA 的设备注入是两个独立
+// 可执行文件，按 NEU_BOX_DRIVER_HANDLER 选（见 internal/driver 的协议说明）。
+// 加一个厂商等于加一个 handler，不用改 runtime 主路径。
+//
+// ── 哪条路径做什么 ────────────────────────────────────────────────
+//
+//	create / run   注入登记 hook（bundle 有 sandbox_cgroup annotation 时），
+//	               然后调用 handler 的 prepare 阶段；
+//	exec           把 --process 的那份 Process JSON 交给 handler 的 exec 阶段；
+//	其余一切       （别的子命令、没 --bundle、config.json 读不了、JSON 坏了…）
+//	               一个字节都不动，argv 逐字转发。
 //
 // 这条界线的依据是"我们到底知不知道这是什么容器"：
 //
@@ -29,6 +34,9 @@
 //	          如果是沙盒容器，它会在 BPF 那里被拒（fail-closed，设计如此）。
 //	看明白了（annotation 就在眼前）→ 答应登记就必须做到，做不到就挡住，
 //	          宁可创建失败也不要放一个"起得来但设备全被拒"的容器过去。
+//	handler 失败 → **一律挡住**。handler 是被配置显式启用的（默认打包 Ascend
+//	          helper），它说不了话就等于我们不知道这个容器会不会破坏隔离，
+//	          静默放行是最坏的结果。
 //
 // 注入到哪个 phase 由 NEU_BOX_HOOK_PHASE 决定，默认 createRuntime。
 //
@@ -50,6 +58,12 @@
 //
 // 没验过的是"整条 Docker 链路上跑 createRuntime"，不是 createRuntime 本身。
 //
+// 个别 handler 会把登记 hook 挪到 prestart：NVIDIA 的租约选择要在 runc 解析完
+// spec、容器 namespace 已经建好之后才能查（它问 Worker "这个容器最终绑在哪个
+// 沙盒"，答案由我们自己的登记 hook 写下来），而 NVIDIA 官方 hook 又必须在
+// prestart 里跑。那套排序由 NVIDIA handler 自己在它的代码里完成，runtime 这里
+// 只负责把"我想要的 phase"告诉它、并把最后落地的 hook 位置再看一遍。
+//
 // 它是 containerd/dockerd 拉起来的，不是交互终端：日志一律走 stderr，不碰 stdout。
 package main
 
@@ -64,6 +78,8 @@ import (
 	"syscall"
 
 	"github.com/neu-box/NeuBox/native/runtime/internal/config"
+	"github.com/neu-box/NeuBox/native/runtime/internal/driver"
+	"github.com/neu-box/NeuBox/native/runtime/internal/ocispec"
 )
 
 const (
@@ -206,35 +222,40 @@ func guardSelfExec(binary string) error {
 	return nil
 }
 
-// prepare 检查 runc 的 argv，必要时改写 <bundle>/config.json，返回要转发给真
-// runc 的 argv（永远是收到的那一份，逐字）。
+// prepare 检查 runc 的 argv，必要时改写 OCI 上下文，返回要转发给真 runc 的
+// argv（永远是收到的那一份，逐字）。
 //
-// 返回 error 只有一种情况：已经确认这是沙盒容器（annotation 就在 config.json
-// 里），但注入没做成。这时调用方失败退出 —— 放过去的话容器照常起来、然后在
-// BPF 那里被拒，用户看到的是一个没头没尾的"设备不可用"，比创建失败难查得多。
+// 返回 error 只有一种情况：已经确认这个容器跟我们有关（annotation 就在
+// config.json 里，或者 handler 说得上话），但改写没做成 / handler 失败。这时
+// 调用方失败退出 —— 放过去的话容器照常起来、然后在 BPF 那里被拒，用户看到的
+// 是一个没头没尾的"设备不可用"，比创建失败难查得多。
 // 其余所有看不懂的输入都走原样转发，不返回 error。
 func prepare(args []string, cfg config.Config, stderr io.Writer) ([]string, error) {
 	sub := subcommand(args)
+	log := func(format string, values ...any) { logf(stderr, format, values...) }
+
 	if sub == "exec" {
-		// `docker exec` 的能力位不在 bundle 里，而在 containerd 交给
-		// `runc exec --process <file>` 的那份 Process JSON 里 —— 容器 init 的 spec
-		// 我们在 create 时剪过，但 exec 出来的是 docker 按容器自己的 HostConfig
-		// 现算的，所以这条也要单独剪（实测 exec 进程的 CapEff 仍是全量）。
+		// `docker exec` 的能力位和进程 spec 不在 bundle 里，而在 containerd 交给
+		// `runc exec --process <file>` 的那份 Process JSON 里。这条路同样交给
+		// handler（它的 exec 阶段），因为"exec 出来的进程不能比容器 init 权限更
+		// 大"是厂商相关的事（Ascend：能力位；NVIDIA：不重新注入设备）。
 		processPath := execProcessFile(args)
 		if processPath == "" {
-			// 找不到就剪不了，原样转发（和"看不明白就转发"一个口径）。但要说一声：
-			// 这条路径静默失效的后果是 exec 出来的进程可能仍是 admin。
-			logf(stderr, "容器进程缺少 --process 参数，无法检查执行权限")
+			// 找不到就没法交给 handler。要出声：这条路静默失效的后果是 exec
+			// 出来的进程可能仍是 admin（Ascend 那边实测过 CapEff 全开）。
+			log("容器进程缺少 --process 参数，无法检查执行权限")
 		}
-		changed, err := applyCapGuardToExecProcess(
-			processPath, cfg.CapGuard,
-			func(format string, args ...any) { logf(stderr, format, args...) },
-		)
+		decision, err := callHandler(cfg, driver.Spec{
+			Subcommand: sub,
+			Process:    processPath,
+			Hook:       cfg.HookPath,
+			HookPhase:  cfg.HookPhase,
+		}, stderr)
 		if err != nil {
 			return nil, err
 		}
-		if changed {
-			logf(stderr, "为保持设备隔离，已限制容器进程的 %s 权限", capGuardDropCapability)
+		if decision.Changed {
+			log("驱动处理程序调整了容器进程的 OCI 上下文")
 		}
 		return args, nil
 	}
@@ -245,50 +266,167 @@ func prepare(args []string, cfg config.Config, stderr io.Writer) ([]string, erro
 	bundle, ok := bundleFlag(args)
 	if !ok || bundle == "" {
 		// 没给 --bundle（runc 会当成当前目录）。找不到 bundle 就找不到
-		// config.json，判断不了该不该注入。
-		logf(stderr, "%s 缺少 --bundle 参数，无法检查容器设备授权", sub)
+		// config.json，既没法注入 hook，也没法把上下文交给 handler。
+		log("%s 缺少 --bundle 参数，无法检查容器设备授权", sub)
 		return args, nil
 	}
 
 	configPath := filepath.Join(bundle, configFileName)
 
-	// 能力位守卫：**所有**容器都过这一关，不只是沙盒容器。容器带着全套
-	// capabilities（--privileged / --cap-add=ALL）时 Ascend 驱动会把它判成
-	// admin，给这个 mount namespace 建出一张全量 UDA 设备表，而我们 worker 的
-	// eBPF 在那条路径上不在场 —— 沙盒隔离会静默失效。详见 capguard.go 文件头。
-	changed, err := applyCapGuard(configPath, cfg.CapGuard, func(format string, args ...any) {
-		logf(stderr, format, args...)
-	})
-	if err != nil {
-		return nil, err
-	}
-	if changed {
-		logf(stderr, "为保持设备隔离，已限制容器的 %s 权限", capGuardDropCapability)
-	}
-
-	annotation, err := scanBundle(configPath)
-	if err != nil {
-		// 读不了 / 不是合法 JSON：同样判断不了。这台机器上所有容器都从这条路
-		// 走，wrapper 自己的问题不能挡住别人。
-		logf(stderr, "无法检查容器配置：%v", err)
-		return args, nil
-	}
-	if annotation == "" {
+	annotation, scanErr := scanBundle(configPath)
+	if scanErr != nil {
+		// 读不了 / 不是合法 JSON：同样判断不了有没有 annotation。这台机器上所有
+		// 容器都从这条路走，wrapper 自己的问题不能挡住别人。
+		//
+		// 注意这不等于"跳过 handler"：handler 有自己的判断，比如 Ascend 的能力位
+		// 守卫不看 annotation。要不要处理由 handler 决定，我们只决定"注不注入
+		// 自己的登记 hook"。
+		log("无法检查容器配置：%v", scanErr)
+	} else if annotation == "" {
 		// 契约规定的 fail-closed 路径：容器照常起来，然后在 BPF 那里被拒。
-		return args, nil
+		// 这里刻意不留日志：这台机器上所有容器都走 wrapper，绝大多数跟沙盒无关，
+		// 每个容器一行会把 dockerd 的日志淹掉。
+	} else {
+		// 到这儿 annotation 已经在手里了，这是我们的容器，只能成功不能将就。
+		if !hookPhases[cfg.HookPhase] {
+			return nil, fmt.Errorf("NEU_BOX_HOOK_PHASE=%q 不是 OCI 的 hook 阶段（可选：prestart/createRuntime/createContainer/startContainer/poststart/poststop）", cfg.HookPhase)
+		}
+		if _, err := injectHook(configPath, cfg.HookPhase, cfg.HookPath); err != nil {
+			return nil, err
+		}
 	}
 
-	// 到这儿 annotation 已经在手里了，这是我们的容器，只能成功不能将就。
-	if !hookPhases[cfg.HookPhase] {
-		return nil, fmt.Errorf("NEU_BOX_HOOK_PHASE=%q 不是 OCI 的 hook 阶段（可选：prestart/createRuntime/createContainer/startContainer/poststart/poststop）", cfg.HookPhase)
-	}
-	// 这里会把 config.json 再读一遍：多读一个 2KB 的文件换两个函数各自独立、
-	// 各自可测，划算。
-	_, err = injectHook(configPath, cfg.HookPhase, cfg.HookPath)
+	decision, err := callHandler(cfg, driver.Spec{
+		Subcommand: sub,
+		Bundle:     bundle,
+		Hook:       cfg.HookPath,
+		HookPhase:  cfg.HookPhase,
+	}, stderr)
 	if err != nil {
 		return nil, err
+	}
+	if decision.Changed {
+		log("驱动处理程序调整了容器的 OCI 上下文")
+	}
+	// handler 可能把登记 hook 挪到别的 phase（NVIDIA 需要 prestart 与官方 hook
+	// 排序）。这是允许的，但落地之后必须是 OCI 认识、且在 ENTRYPOINT 之前跑过的
+	// 阶段 —— 否则容器会"起得来但没登记"，正是我们最想避免的那种静默失效。
+	if annotation != "" && scanErr == nil {
+		if err := verifyRegistrationHook(configPath, cfg.HookPath, log); err != nil {
+			return nil, err
+		}
 	}
 	return args, nil
+}
+
+// callHandler 按配置调用外部驱动处理程序。
+//
+// 三个"必须失败"的分支都在这里：handler 没配置成可用的东西、handler 启动或运行
+// 失败（含超时、非 0）、handler 答复看不懂。只有 NEU_BOX_DRIVER_HANDLER 被显式
+// 写成 none 才是"确实不做厂商相关处理"。
+func callHandler(cfg config.Config, spec driver.Spec, stderr io.Writer) (driver.Decision, error) {
+	if !driver.Enabled(cfg.DriverHandler) {
+		// 显式停用：不调、不猜、也不假装做过。
+		return driver.Decision{Skipped: true}, nil
+	}
+	timeout, err := cfg.DriverTimeoutDuration()
+	if err != nil {
+		return driver.Decision{}, err
+	}
+	executor := driver.Executor{
+		Path:    cfg.DriverHandler,
+		Timeout: timeout,
+		// handler 自己的日志原样流到 wrapper 的 stderr：格式由 handler 决定，
+		// 我们只保证它不会跑到 stdout（那是协议通道）。
+		Stderr: stderr,
+	}
+	// handler 自己的判断理由由它自己写 stderr（已经在 executor.Stderr 里），
+	// wrapper 不再复述一遍：这里同样不能给每个无关容器加日志。
+	return executor.Call(spec)
+}
+
+// execProcessFile 从 `runc exec` 的 argv 里取 `--process <file>` 的路径。
+//
+// docker exec 的进程 spec 在这份 Process JSON 里：containerd 把 OCI Process 写到
+// 文件，再用 `runc exec --process <file>` 交给 runtime。取不到就返回空串，调用方
+// 记一行日志后原样转发（与"看不明白就转发"同一个口径）。
+func execProcessFile(args []string) string {
+	for index, arg := range args {
+		if arg == "--process" {
+			if index+1 < len(args) {
+				return args[index+1]
+			}
+			return ""
+		}
+		if value, ok := strings.CutPrefix(arg, "--process="); ok {
+			return value
+		}
+	}
+	return ""
+}
+
+// verifyRegistrationHook 确认登记 hook 最终落在哪个 phase。
+//
+// handler 被允许移动它（见 driver.Spec.HookPhase 的说明），但不允许把它弄丢。
+// 丢了就意味着容器会起来然后被 BPF 全拒 —— 与其让用户看到一堆"设备不可用"，
+// 不如在这里失败并说清楚。
+func verifyRegistrationHook(configPath, hookPath string, log func(string, ...any)) error {
+	phases, err := hookPhasesOf(configPath, hookPath)
+	if err != nil {
+		return err
+	}
+	if len(phases) == 0 {
+		return fmt.Errorf("登记 hook %s 不在 %s 的任何 OCI hook 阶段里（驱动处理程序把它弄丢了），拒绝启动", hookPath, configPath)
+	}
+	if len(phases) > 1 {
+		return fmt.Errorf("登记 hook %s 出现在多个阶段 %v，拒绝启动以免登记两次", hookPath, phases)
+	}
+	if phases[0] != "prestart" && phases[0] != "createRuntime" && phases[0] != "createContainer" {
+		return fmt.Errorf("登记 hook %s 落在 %s 阶段：它必须在容器 ENTRYPOINT 之前跑（prestart/createRuntime/createContainer），拒绝启动", hookPath, phases[0])
+	}
+	log("登记 hook %s 落在 %s 阶段", hookPath, phases[0])
+	return nil
+}
+
+// hookPhasesOf 找出某个 path 出现在哪些 hook 阶段，按 OCI 的顺序返回。
+func hookPhasesOf(configPath, hookPath string) ([]string, error) {
+	raw, err := os.ReadFile(configPath)
+	if err != nil {
+		return nil, fmt.Errorf("读 %s：%w", configPath, err)
+	}
+	var top map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &top); err != nil {
+		return nil, fmt.Errorf("解析 %s：%w", configPath, err)
+	}
+	rawHooks, ok := top["hooks"]
+	if !ok {
+		return nil, nil
+	}
+	var hooks map[string]json.RawMessage
+	if err := json.Unmarshal(rawHooks, &hooks); err != nil {
+		return nil, fmt.Errorf("解析 %s 的 hooks：%w", configPath, err)
+	}
+	var found []string
+	for _, phase := range []string{"prestart", "createRuntime", "createContainer", "startContainer", "poststart", "poststop"} {
+		rawPhase, ok := hooks[phase]
+		if !ok {
+			continue
+		}
+		var entries []json.RawMessage
+		if err := json.Unmarshal(rawPhase, &entries); err != nil {
+			return nil, fmt.Errorf("解析 %s 的 hooks.%s：%w", configPath, phase, err)
+		}
+		for _, entry := range entries {
+			var record struct {
+				Path string `json:"path"`
+			}
+			if json.Unmarshal(entry, &record) == nil && record.Path == hookPath {
+				found = append(found, phase)
+				break
+			}
+		}
+	}
+	return found, nil
 }
 
 // scanBundle 读 <bundle>/config.json，返回 annotations.sandbox_cgroup。
@@ -437,31 +575,9 @@ func injectHook(configPath, phase, hookPath string) (bool, error) {
 
 // writeFileAtomic 先写同目录的临时文件再 rename：runc 紧接着就要读这个文件，
 // 半截的 config.json 会让它报一个和真实原因八竿子打不着的语法错。
-// 权限沿用原文件的。
+// 权限沿用原文件的。实现与 handler 那边共用一份（internal/ocispec）。
 func writeFileAtomic(path string, data []byte) error {
-	perm := os.FileMode(0o644)
-	if info, err := os.Stat(path); err == nil {
-		perm = info.Mode().Perm()
-	}
-	temp, err := os.CreateTemp(filepath.Dir(path), "."+configFileName+".neu-box-*")
-	if err != nil {
-		return err
-	}
-	tempName := temp.Name()
-	defer os.Remove(tempName) // rename 成功后这里什么也不做
-
-	if _, err := temp.Write(data); err != nil {
-		temp.Close()
-		return err
-	}
-	if err := temp.Chmod(perm); err != nil {
-		temp.Close()
-		return err
-	}
-	if err := temp.Close(); err != nil {
-		return err
-	}
-	return os.Rename(tempName, path)
+	return ocispec.WriteAtomic(path, data)
 }
 
 // logf 写 stderr。容器创建路径上的日志都从这里走，绝不碰 stdout。

@@ -292,3 +292,40 @@ def test_docs_do_not_use_a_glob_that_expands_to_many_packages():
         text = path.read_text(encoding="utf-8")
         assert "node update ./dist/rpm/*.rpm" not in text, path
         assert "node update dist/rpm/*.rpm" not in text, path
+
+
+# ── 驱动处理程序（driver handler）打包契约 ──────────────────────
+
+
+def test_rpm_packages_and_verifies_both_handlers():
+    spec = (DEPLOY / "rpm" / "neuboxd.spec").read_text(encoding="utf-8")
+    files = spec[spec.index("%files"):]
+    for name in ("neu-box-ascend-guard", "neu-box-nvidia-guard"):
+        assert f"%attr(0755,root,root) %{{_libexecdir}}/neu-box/{name}" in files, name
+        # 安装期自检：文件必须真的存在且可执行。
+        assert f"test -x %{{buildroot}}%{{_libexecdir}}/neu-box/{name}" in spec, name
+        # 私有目录之外不能出现（它们是内部组件，不是用户命令）。
+        assert f"test ! -e %{{buildroot}}/usr/local/bin/{name}" in spec, name
+
+
+@pytest.mark.parametrize("handler", ["neu-box-ascend-guard", "neu-box-nvidia-guard"])
+@pytest.mark.parametrize("broken", ["missing", "not-executable", "bad-protocol", "wrong-architecture"])
+def test_runtime_validation_rejects_unusable_handlers(monkeypatch, tmp_path, handler, broken):
+    for name in ("neu-box-runtime", "neu-box-hook", "neu-box-ascend-guard", "neu-box-nvidia-guard"):
+        binary = tmp_path / name
+        binary.write_text("#!/bin/sh\nexit 1\n", encoding="utf-8")
+        binary.chmod(0o755)
+    target = tmp_path / handler
+    machine = build_rpm._expected_elf_machine()
+    monkeypatch.setattr(build_rpm, "_elf_headers", lambda path, _label: {
+        "Machine": "wrong" if broken == "wrong-architecture" and path == target else machine,
+    })
+    if broken == "missing":
+        target.unlink()
+    elif broken == "not-executable":
+        target.chmod(0o644)
+    elif broken == "bad-protocol":
+        target.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+
+    with pytest.raises(SystemExit, match=handler):
+        build_rpm._validate_runtime_binaries(tmp_path)

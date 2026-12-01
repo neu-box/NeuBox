@@ -1,6 +1,7 @@
 // Package config 读 neu-box runtime 的运行时配置。
 //
-// 两个二进制共用同一份配置和同一套读取规则：环境变量优先，其次是配置文件
+// wrapper、hook 和外部驱动处理程序（handler）共用同一份配置和同一套读取规则：
+// 环境变量优先，其次是配置文件
 // （默认 /etc/neu-box/runtime.env，可用 NEU_BOX_CONFIG 指到别处），最后是内置
 // 默认值。这个"环境变量覆盖文件"的顺序和 Worker 的 load_role_environment
 // （src/neu_box/config.py:19，load_dotenv(override=False)）一致。
@@ -18,7 +19,9 @@ import (
 	"fmt"
 	"io/fs"
 	"os"
+	"strconv"
 	"strings"
+	"time"
 )
 
 // 环境变量名 = 配置文件里的键名，两边共用一套名字（项目约定：NEU_BOX_* 前缀）。
@@ -29,6 +32,14 @@ const (
 	EnvRealRunc   = "NEU_BOX_REAL_RUNC"
 	EnvCapGuard   = "NEU_BOX_CAP_GUARD"
 	EnvConfigPath = "NEU_BOX_CONFIG"
+
+	// 驱动处理程序（driver handler）的通用键。
+	//
+	// EnvDriverHandler 决定 wrapper 把哪个外部可执行文件当作厂商适配层：
+	// 绝对路径 = 启用；"none" = 显式不启用；空 = 用打包的默认值（Ascend helper，
+	// 兼容既有部署）。键名和取值都在 docs/runtime-hook.md 里写死。
+	EnvDriverHandler = "NEU_BOX_DRIVER_HANDLER"
+	EnvDriverTimeout = "NEU_BOX_DRIVER_TIMEOUT"
 )
 
 // DefaultPath 是 runtime 这个 role 的配置文件位置。
@@ -52,20 +63,32 @@ const (
 	DefaultHookPath  = "/usr/libexec/neu-box/neu-box-hook"
 	DefaultHookPhase = "createRuntime"
 	DefaultRealRunc  = "/usr/local/bin/runc"
-	// DefaultCapGuard 让 wrapper 剪掉 CAP_AUDIT_READ：容器请求全套能力位
+	// DefaultCapGuard 供 Ascend handler 剪掉 CAP_AUDIT_READ：容器请求全套能力位
 	// （--privileged / --cap-add=ALL）时 Ascend 驱动会把它判成 admin，建出
 	// 全量 UDA 设备表，沙盒隔离失效。可选值 drop（默认）/ deny / off，
-	// 详见 cmd/neu-runtime/capguard.go 的文件头。
+	// 详见 internal/ascendguard。保留原配置键以兼容现有部署。
 	DefaultCapGuard = "drop"
+
+	// DefaultDriverHandler 是打包的 Ascend 能力位守卫。默认指到它而不是
+	// "none"，是为了让升级上来的机器保持现有行为：老 runtime.env 里没有
+	// NEU_BOX_DRIVER_HANDLER 这个键时，Ascend 保护必须还在。
+	DefaultDriverHandler = "/usr/libexec/neu-box/neu-box-ascend-guard"
+	// DefaultDriverTimeout 是单次 handler 调用的秒数。见 internal/driver。
+	DefaultDriverTimeout = "10"
 )
 
-// Config 是两个二进制共用的运行配置。
+// Config 是 wrapper、登记 hook 与 handler 共用的运行配置。
 type Config struct {
 	WorkerURL string // neu-box-hook 上报的 Worker 地址
 	HookPath  string // neu-box-runtime 写进 OCI hook 记录的 hook 可执行文件
 	HookPhase string // 注入到哪个 OCI hook 阶段
 	RealRunc  string // wrapper 后面真正接的 runtime
-	CapGuard  string // drop（默认）/ deny / off，见 capguard.go
+	CapGuard  string // drop（默认）/ deny / off，见 cmd/neu-ascend-guard
+	// DriverHandler 是外部驱动处理程序的绝对路径，或 "none"（显式不启用），
+	// 或空串（用 DefaultDriverHandler）。见 internal/driver。
+	DriverHandler string
+	// DriverTimeout 是单次 handler 调用的超时（秒的字符串形式，解析失败按默认）。
+	DriverTimeout string
 }
 
 // Default 返回全默认值的配置。
@@ -76,6 +99,9 @@ func Default() Config {
 		HookPhase: DefaultHookPhase,
 		RealRunc:  DefaultRealRunc,
 		CapGuard:  DefaultCapGuard,
+
+		DriverHandler: DefaultDriverHandler,
+		DriverTimeout: DefaultDriverTimeout,
 	}
 }
 
@@ -111,12 +137,26 @@ func Load(path string) (Config, error) {
 		EnvHookPhase: os.Getenv(EnvHookPhase),
 		EnvRealRunc:  os.Getenv(EnvRealRunc),
 		EnvCapGuard:  os.Getenv(EnvCapGuard),
+
+		EnvDriverHandler: os.Getenv(EnvDriverHandler),
+		EnvDriverTimeout: os.Getenv(EnvDriverTimeout),
 	})
 	if !ValidCapGuard(cfg.CapGuard) {
 		warnings = append(warnings, fmt.Errorf(
 			"%s=%q 不是 drop/deny/off，用默认值 %s",
 			EnvCapGuard, cfg.CapGuard, DefaultCapGuard))
 		cfg.CapGuard = DefaultCapGuard
+	}
+	if !ValidDriverHandler(cfg.DriverHandler) {
+		warnings = append(warnings, fmt.Errorf(
+			"%s=%q 既不是绝对路径也不是 %q，用默认值 %s",
+			EnvDriverHandler, cfg.DriverHandler, driver_Disabled,
+			DefaultDriverHandler))
+		cfg.DriverHandler = DefaultDriverHandler
+	}
+	if _, err := cfg.DriverTimeoutDuration(); err != nil {
+		warnings = append(warnings, err)
+		cfg.DriverTimeout = DefaultDriverTimeout
 	}
 	return cfg, errors.Join(warnings...)
 }
@@ -128,6 +168,80 @@ func ValidCapGuard(mode string) bool {
 		return true
 	}
 	return false
+}
+
+// driver_Disabled 复述 driver 包的常量，避免 config 依赖 driver 包（driver 包
+// 是调用方，反过来依赖会成环）。
+const driver_Disabled = "none"
+
+// DriverTimeoutDuration 把 DriverTimeout 解析成 time.Duration。
+//
+// 解析不出来就是 error（调用方会退回默认值并打警告）：一个写错成 "10s" 的值
+// 悄悄变成默认值还好，写错成 "0" 或负数就不该被当成"用默认值"。
+func (c Config) DriverTimeoutDuration() (time.Duration, error) {
+	raw := strings.TrimSpace(c.DriverTimeout)
+	if raw == "" {
+		raw = DefaultDriverTimeout
+	}
+	seconds, err := strconv.Atoi(raw)
+	if err != nil || seconds <= 0 || seconds > 300 {
+		return driverTimeoutFallback, fmt.Errorf(
+			"%s=%q 必须是 1..300 之间的整数秒，用默认值 %s",
+			EnvDriverTimeout, c.DriverTimeout, DefaultDriverTimeout)
+	}
+	return time.Duration(seconds) * time.Second, nil
+}
+
+// driverTimeoutFallback 让解析失败时调用方手上有个能用的东西。
+const driverTimeoutFallback = 10 * time.Second
+
+// ValidDriverHandler 判断 handler 配置值是否可用：空串（用默认值）、"none"
+// （显式停用）或绝对路径。
+func ValidDriverHandler(value string) bool {
+	value = strings.TrimSpace(value)
+	return value == "" || value == driver_Disabled || strings.HasPrefix(value, "/")
+}
+
+// Values 返回"配置文件 + 环境变量（环境变量优先）"合并后的原始键值表，
+// 外加非致命的读取警告。
+//
+// 它存在的理由：厂商适配层（驱动 handler）有自己的配置键，不该为了多一个键就
+// 扩通用 Config 结构 —— 那样每加一个厂商都要动 runtime 核心。handler 用这个
+// 函数拿到同一套 dotenv 解析与优先级规则，然后按自己的键名取值。
+//
+// 提醒：返回的是**已经解析过的值**（去引号、去行尾注释），与 Config 各字段
+// 看到的是同一份。空值不会从这张表里消失 —— 想区分"没配"和"配成空"的调用方
+// 用 ok 判断即可。
+func Values(path string) (map[string]string, error) {
+	values := map[string]string{}
+	var warnings []error
+
+	resolved, err := resolvePath(path)
+	if err != nil {
+		warnings = append(warnings, err)
+	} else {
+		fromFile, err := readEnvFile(resolved)
+		if err != nil {
+			if errors.Is(err, fs.ErrNotExist) {
+				warnings = append(warnings, fmt.Errorf("配置文件 %s 不存在，使用内置默认值", resolved))
+			} else {
+				warnings = append(warnings, fmt.Errorf("读取 %s 失败（%v），能认的键照用", resolved, err))
+			}
+		}
+		for key, value := range fromFile {
+			values[key] = value
+		}
+	}
+	// 环境变量层：只认本进程环境里真实存在的键。这里不能枚举全部键，否则
+	// "文件里有、环境里没有"的键会被空串覆盖掉。
+	for _, entry := range os.Environ() {
+		key, value, ok := strings.Cut(entry, "=")
+		if !ok || !strings.HasPrefix(key, "NEU_BOX_") {
+			continue
+		}
+		values[key] = value
+	}
+	return values, errors.Join(warnings...)
 }
 
 // resolvePath 决定读哪个文件。显式给了路径（参数或 NEU_BOX_CONFIG）就用它，
@@ -162,6 +276,14 @@ func apply(cfg *Config, values map[string]string) {
 	}
 	if v := values[EnvCapGuard]; v != "" {
 		cfg.CapGuard = strings.ToLower(strings.TrimSpace(v))
+	}
+	if v := strings.TrimSpace(values[EnvDriverHandler]); v != "" {
+		// 空值不覆盖（与其它键一致："没配就是没配"）。想显式停用就写 none，
+		// 不能靠留空 —— 留空会让升级上来的机器在无声无息中失去 Ascend 保护。
+		cfg.DriverHandler = v
+	}
+	if v := values[EnvDriverTimeout]; v != "" {
+		cfg.DriverTimeout = strings.TrimSpace(v)
 	}
 }
 

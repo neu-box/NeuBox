@@ -21,6 +21,11 @@ Worker，同时提供 WebUI、命令行客户端和面向 Agent 的标准 HTTP �
 
 本仓库同时维护 Worker、Go 客户端和 OCI runtime；WebUI 独立维护。
 
+OCI runtime 通过 `NEU_BOX_DRIVER_HANDLER` 调用独立的驱动处理程序：默认使用
+Ascend 能力位守卫，NVIDIA 节点选择 `neu-box-nvidia-guard`。两者随同一个 RPM
+安装。NVIDIA 容器目前支持 Container Toolkit **legacy 模式的整卡分配**，配置与
+实机验收步骤见 [NVIDIA 节点说明](docs/gpu-nvidia.md)。
+
 ## 核心能力
 
 | 能力 | 说明 |
@@ -273,7 +278,7 @@ uv run --frozen python tests/deployment/run.py --url http://127.0.0.1:59075
 ```text
 src/neu_box/          Worker 应用、任务执行、沙盒与设备管理
 native/client/        Go 命令行客户端
-native/runtime/       Go OCI runtime 与 hook
+native/runtime/       Go OCI runtime、登记 hook 与厂商驱动处理程序
 native/sandbox/       C++17 沙盒 CLI、libbpf 用户态实现与 BPF 源码
 deploy/               RPM 构建、配置和 systemd unit
 docs/                 API、部署、配置、测试与数据库迁移文档
@@ -291,6 +296,7 @@ thirds/webui/         WebUI submodule
 | [Worker HTTP API](docs/worker-api.md) | API v2 契约、任务、日志和终端沙盒 |
 | [容器归属登记](docs/container-registration.md) | `/container/register` 的 Worker 侧流程、锁序与失败语义；runtime 侧见 [runtime hook](native/runtime/docs/runtime-hook.md) |
 | [设备隔离原理](docs/isolation.md) | 预留表 / mnt ns 委托 / 驱动 UDA 表三层怎么合起来保证隔离，以及 release、exec、stop→start 各条路径的结论 |
+| [NVIDIA 节点](docs/gpu-nvidia.md) | 驱动处理程序配置、Toolkit legacy 注入、整卡支持范围与实机验收 |
 | [数据库迁移手册](docs/database-migrations.md) | Schema 版本、迁移开发与部署检查 |
 
 ## 版本与发布

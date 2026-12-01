@@ -30,7 +30,16 @@ _KEYS = (
     "NEU_BOX_HOOK_PHASE",
     "NEU_BOX_REAL_RUNC",
     "NEU_BOX_CAP_GUARD",
+    "NEU_BOX_DRIVER_HANDLER",
+    "NEU_BOX_DRIVER_TIMEOUT",
 )
+
+# 驱动处理程序（driver handler）的取值契约，必须与 Go 侧
+# native/runtime/internal/config 一致：
+#   绝对路径 = 启用；"none" = 显式停用；空 = 用打包的默认值（Ascend helper）。
+_DEFAULT_DRIVER_HANDLER = str(Path("/usr/libexec/neu-box/neu-box-ascend-guard"))
+_DISABLED_DRIVER_HANDLER = "none"
+_DEFAULT_DRIVER_TIMEOUT = "10"
 _HEADER = (
     "# Neu Box Runtime configuration (managed by neubox node setup)\n"
     "# Custom values and comments are preserved when setup runs again.\n"
@@ -45,6 +54,8 @@ class RuntimeConfig:
     hook_phase: str
     real_runc: str
     cap_guard: str
+    driver_handler: str = _DEFAULT_DRIVER_HANDLER
+    driver_timeout: str = _DEFAULT_DRIVER_TIMEOUT
 
 
 def _assignment(line: str) -> tuple[str, str] | None:
@@ -167,6 +178,51 @@ def _render(lines: list[str], updates: dict[str, str]) -> str:
     return "".join(output)
 
 
+def _driver_settings(values: dict[str, str]) -> tuple[str, str]:
+    """解析 ``NEU_BOX_DRIVER_HANDLER`` / ``NEU_BOX_DRIVER_TIMEOUT``。
+
+    规则与 Go 侧一致，并且**老配置必须继续受保护**：
+
+      - 键不存在（升级现场）→ 写入打包的 Ascend helper；行为不变；
+      - 空串 → 同上（"没配就是没配"，不能因为留空就悄悄关掉保护）；
+      - "none" → 显式停用，原样保留；
+      - 绝对路径 → 原样保留（站点自定义的 helper 不能被我们改掉）；
+      - 其它值 → 拒绝写配置（和 REAL_RUNC 一样：写进去等于埋一个必然失败的
+        容器创建路径）。
+    """
+    raw_handler = values.get("NEU_BOX_DRIVER_HANDLER")
+    if raw_handler is None or not raw_handler.strip():
+        handler = _DEFAULT_DRIVER_HANDLER
+    else:
+        handler = raw_handler.strip()
+        if handler != _DISABLED_DRIVER_HANDLER and not os.path.isabs(handler):
+            raise RuntimeError(
+                f"无效的 NEU_BOX_DRIVER_HANDLER: {raw_handler!r}"
+                f"（必须是绝对路径或 {_DISABLED_DRIVER_HANDLER!r}；"
+                f"留空表示使用打包的 {_DEFAULT_DRIVER_HANDLER}）",
+            )
+    # 默认值和自定义路径都需要校验，在写入配置前发现缺失或不可执行的文件。
+    if handler != _DISABLED_DRIVER_HANDLER:
+        _binary(handler, "驱动处理程序")
+
+    raw_timeout = (values.get("NEU_BOX_DRIVER_TIMEOUT") or "").strip()
+    if not raw_timeout:
+        timeout = _DEFAULT_DRIVER_TIMEOUT
+    else:
+        try:
+            seconds = int(raw_timeout)
+        except ValueError as exc:
+            raise RuntimeError(
+                f"无效的 NEU_BOX_DRIVER_TIMEOUT: {raw_timeout!r}（必须是整数秒）",
+            ) from exc
+        if not 1 <= seconds <= 300:
+            raise RuntimeError(
+                f"无效的 NEU_BOX_DRIVER_TIMEOUT: {raw_timeout!r}（必须在 1..300 之间）",
+            )
+        timeout = str(seconds)
+    return handler, timeout
+
+
 def ensure_runtime_config(
     path: Path,
     port: int,
@@ -233,6 +289,8 @@ def ensure_runtime_config(
     cap_guard = values.get("NEU_BOX_CAP_GUARD") or "drop"
     if cap_guard.strip().lower() not in {"drop", "deny", "off"}:
         raise RuntimeError(f"无效的 NEU_BOX_CAP_GUARD: {cap_guard!r}")
+
+    effective_handler, driver_timeout = _driver_settings(values)
     config = RuntimeConfig(
         path=path,
         worker_url=f"http://127.0.0.1:{port}",
@@ -240,6 +298,8 @@ def ensure_runtime_config(
         hook_phase=values.get("NEU_BOX_HOOK_PHASE") or _DEFAULT_PHASE,
         real_runc=effective_runc,
         cap_guard=cap_guard,
+        driver_handler=effective_handler,
+        driver_timeout=driver_timeout,
     )
     updates = {
         "NEU_BOX_CONFIG_VERSION": _VERSION,
@@ -248,6 +308,8 @@ def ensure_runtime_config(
         "NEU_BOX_HOOK_PHASE": config.hook_phase,
         "NEU_BOX_REAL_RUNC": config.real_runc,
         "NEU_BOX_CAP_GUARD": config.cap_guard,
+        "NEU_BOX_DRIVER_HANDLER": config.driver_handler,
+        "NEU_BOX_DRIVER_TIMEOUT": config.driver_timeout,
     }
     rendered = _render(lines, updates)
     if rendered != source or not path.is_file() or path.stat().st_mode & 0o777 != 0o640:

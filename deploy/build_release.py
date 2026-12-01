@@ -71,6 +71,15 @@ def _build_client(build_dir: Path, version: str) -> Path:
     return binary
 
 
+# 打包的驱动处理程序（driver handler）：(go 包目录, 产物名)。
+#
+# runtime.env、RPM 文件清单与 setup 引用产物名，Go 构建引用源码目录名。
+DRIVER_HANDLERS = (
+    ("neu-ascend-guard", "neu-box-ascend-guard"),
+    ("neu-nvidia-guard", "neu-box-nvidia-guard"),
+)
+
+
 def _build_runtime(build_dir: Path) -> Path:
     source = ROOT / "native" / "runtime"
     if not (source / "go.mod").is_file():
@@ -92,6 +101,7 @@ def _build_runtime(build_dir: Path) -> Path:
         "GOTOOLCHAIN": "local",
         "GOCACHE": str(build_dir / "go-cache"),
     })
+    # wrapper / hook 是一组；两个驱动 handler 各是独立可执行文件（cmd/neu-*-guard）。
     for component in ("runtime", "hook"):
         _run([
             go, "build", "-trimpath", "-buildvcs=false",
@@ -99,7 +109,37 @@ def _build_runtime(build_dir: Path) -> Path:
             "-o", str(build_dir / f"neu-box-{component}"),
             f"./cmd/neu-{component}",
         ], cwd=source, env=environment)
+    for package, name in DRIVER_HANDLERS:
+        _run([
+            go, "build", "-trimpath", "-buildvcs=false",
+            "-ldflags", "-s -w",
+            "-o", str(build_dir / name),
+            f"./cmd/{package}",
+        ], cwd=source, env=environment)
+        # 打包期自检：handler 必须能按协议应答。**不**假设这台机器装了任何厂商
+        # 工具链：一次坏请求退非 0 就证明它是能跑起来的 handler，而不是一个被
+        # 错当成 handler 的空文件。
+        _check_handler(build_dir / name, name)
     return build_dir
+
+
+def _check_handler(binary: Path, name: str) -> None:
+    """handler 自检：喂一个坏请求，必须退非 0 且不写 stdout。
+
+    失败语义是协议的一部分（"看不懂 = 不许起"），所以自检也按这个口径验：
+    退出码为 0 说明它把坏请求当成成功了，那是不合格的 handler。
+    """
+    result = subprocess.run(
+        [str(binary)],
+        input=b"this is not a request",
+        capture_output=True,
+        env={**os.environ, "PATH": "/usr/bin:/bin", "NEU_BOX_CONFIG": "/nonexistent/runtime.env"},
+        timeout=30,
+    )
+    if result.returncode == 0:
+        raise SystemExit(f"{name} 接受了坏请求（退出码 0），不是合格的驱动处理程序")
+    if result.stdout:
+        raise SystemExit(f"{name} 在失败时往 stdout 写了东西：{result.stdout[:200]!r}")
 
 
 def _require_pidfd_open() -> None:

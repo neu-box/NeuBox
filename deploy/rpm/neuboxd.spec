@@ -30,8 +30,9 @@ Requires:       systemd
 %description
 Neu Box runs accelerator jobs and enforces their device isolation. This RPM
 ships two user-facing programs, the Worker daemon (neuboxd) and the client
-(neubox), together with the OCI runtime wrapper, hook, native sandbox, BPF
-object, deployment tests, and systemd unit.
+(neubox), together with the OCI runtime wrapper, hook, vendor driver handlers
+(Ascend capability guard, NVIDIA GPU guard), native sandbox, BPF object,
+deployment tests, and systemd unit.
 
 neuboxd serves the Worker HTTP API. The same binary also carries a hidden,
 single-shot local maintenance mode (__node_maintenance__) that neubox node ...
@@ -52,6 +53,8 @@ test -x %{buildroot}%{_libexecdir}/neu-box/neuboxd/neuboxd
 test -x %{buildroot}/usr/local/bin/neubox
 test -x %{buildroot}%{_libexecdir}/neu-box/neu-box-runtime
 test -x %{buildroot}%{_libexecdir}/neu-box/neu-box-hook
+test -x %{buildroot}%{_libexecdir}/neu-box/neu-box-ascend-guard
+test -x %{buildroot}%{_libexecdir}/neu-box/neu-box-nvidia-guard
 test -x %{buildroot}%{_libexecdir}/neu-box/neu-box-sandbox
 test -f %{buildroot}%{_libexecdir}/neu-box/device_block.o
 test -x %{buildroot}%{_libexecdir}/neu-box/tests/neu-box-deployment-tests
@@ -65,6 +68,8 @@ test ! -e %{buildroot}%{_libexecdir}/neu-box/neuboxctl
 test ! -e %{buildroot}%{_sbindir}/neuboxd
 test ! -e %{buildroot}/usr/local/bin/neu-box-runtime
 test ! -e %{buildroot}/usr/local/bin/neu-box-hook
+test ! -e %{buildroot}/usr/local/bin/neu-box-ascend-guard
+test ! -e %{buildroot}/usr/local/bin/neu-box-nvidia-guard
 test -f %{buildroot}%{_unitdir}/neuboxd.service
 test -f %{buildroot}%{_sysconfdir}/neu-box/worker.env
 test -f %{buildroot}%{_datadir}/neu-box/runtime.env.example
@@ -131,6 +136,8 @@ fi
 %dir %{_libexecdir}/neu-box
 %attr(0755,root,root) %{_libexecdir}/neu-box/neu-box-runtime
 %attr(0755,root,root) %{_libexecdir}/neu-box/neu-box-hook
+%attr(0755,root,root) %{_libexecdir}/neu-box/neu-box-ascend-guard
+%attr(0755,root,root) %{_libexecdir}/neu-box/neu-box-nvidia-guard
 %{_libexecdir}/neu-box/neuboxd
 %attr(0755,root,root) %{_libexecdir}/neu-box/neu-box-sandbox
 %attr(0644,root,root) %{_libexecdir}/neu-box/device_block.o

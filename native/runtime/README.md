@@ -4,12 +4,18 @@
 `deploy/build_release.py`；它在同一次发布中构建 Worker、client 和本目录的 runtime，
 由 `neuboxd` RPM 一起安装。
 
-容器接入 neu-box 沙盒的 **runtime 侧**。合包安装两个 runtime 二进制：
+容器接入 neu-box 沙盒的 **runtime 侧**。合包安装以下四个私有程序：
 
 | 二进制 | 干什么 |
 |---|---|
-| `neu-box-runtime` | runc wrapper，占 Docker `default-runtime` 的位置：给带 annotation 的容器注入 hook，其余 argv 原样转发给真 runc |
+| `neu-box-runtime` | runc wrapper，占 Docker `default-runtime` 的位置：给带 annotation 的容器注入 hook、调用配置的厂商 handler，其余 argv 原样转发给真 runc |
 | `neu-box-hook` | OCI hook：在容器 ENTRYPOINT 之前向 Worker 登记；登记失败或 Worker 不可达时拒绝受管容器启动 |
+| `neu-box-ascend-guard` | 驱动处理程序（默认）：昇腾能力位守卫，剪 `CAP_AUDIT_READ` |
+| `neu-box-nvidia-guard` | 驱动处理程序：按 Worker 租约收敛 `NVIDIA_VISIBLE_DEVICES` 并排好官方 NVIDIA prestart hook（[`../../docs/gpu-nvidia.md`](../../docs/gpu-nvidia.md)） |
+
+厂商相关的 OCI 处理一律在独立的 handler 里，runtime 主路径只按
+`NEU_BOX_DRIVER_HANDLER` 调用它们（协议见 `internal/driver`）。加一个厂商等于加
+一个 handler，不用改 wrapper。
 
 行为契约、hook phase 验证记录、边界 → [`docs/runtime-hook.md`](docs/runtime-hook.md)
 构建与打包细节 → [`docs/packaging.md`](docs/packaging.md)
@@ -28,7 +34,7 @@ docker info --format '{{.DefaultRuntime}}'   # 应当输出 neu-box-runtime
 单个 RPM 用仓库根的 `deploy/build_release.py` 构建。`setup` 会自动合并
 `daemon.json`，需要重启时询问 `y/N`；选择 N 后按提示手动重启 Docker 并运行
 `sudo neubox node resume`。详见 [部署手册](../../docs/deployment.md)。
-`setup` 会打印实际使用的 Worker URL、hook 路径和 runc 路径；配置文件位于
+`setup` 会打印实际使用的 Worker URL、hook、runc 和驱动处理程序路径；配置文件位于
 `/etc/neu-box/runtime.env`。
 
 ## 升级
@@ -69,7 +75,9 @@ sudo dnf remove neuboxd
 | `NEU_BOX_HOOK` | `/usr/libexec/neu-box/neu-box-hook` | 注入进 config.json 的 hook 路径 |
 | `NEU_BOX_HOOK_PHASE` | `createRuntime` | 注入到哪个 OCI 阶段（`prestart` 是退路） |
 | `NEU_BOX_REAL_RUNC` | `/usr/local/bin/runc` | wrapper 后面真正接的 runtime |
-| `NEU_BOX_CAP_GUARD` | `drop` | 全套 capability 容器的守卫策略：`drop`、`deny` 或 `off` |
+| `NEU_BOX_DRIVER_HANDLER` | `/usr/libexec/neu-box/neu-box-ascend-guard` | 厂商驱动处理程序（绝对路径 / `none` / 留空用默认值） |
+| `NEU_BOX_DRIVER_TIMEOUT` | `10` | 单次 handler 调用超时（秒） |
+| `NEU_BOX_CAP_GUARD` | `drop` | **Ascend handler** 的守卫策略：`drop`、`deny` 或 `off` |
 
 两个值需要和这台机器对上：
 
@@ -77,6 +85,10 @@ sudo dnf remove neuboxd
   每次同步它。
 - `NEU_BOX_REAL_RUNC` 指向本机真正的 runc。`setup` 自动查找；若 Docker
   已安装但找不到 runc，执行 `sudo neubox node setup --real-runc /实际路径`。
+
+NVIDIA 节点还需要选择 `neu-box-nvidia-guard`，并配置 Worker 的设备过滤器、
+状态脚本与辅助设备清单；官方 Container Toolkit 必须使用 legacy 模式。
+完整配置与支持范围见 [NVIDIA 节点说明](../../docs/gpu-nvidia.md)。
 
 ## 安装检查和调试
 

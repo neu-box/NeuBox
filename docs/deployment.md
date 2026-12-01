@@ -70,9 +70,14 @@ runtime 配置备份以 `.runtime.env` 结尾。
 或需要显式选择另一个 runtime，使用
 `sudo neubox node setup --real-runc /实际路径`。没有 Docker 的宿主机任务节点可以直接
 运行 `setup`。`setup` 每次都会同步 Worker 地址；runtime 的其他手工配置保持不变。
-`setup` 会打印实际使用的 Worker URL、hook 和 runc 路径；需要检查文件内容时，
+`setup` 会打印实际使用的 Worker URL、hook、runc 和驱动处理程序路径；需要检查文件内容时，
 查看 `/etc/neu-box/runtime.env`。RPM 安装脚本不编辑 Docker 配置、不启动 Worker、
 不重启 dockerd；这些动作由显式的 `neubox node setup` 完成。
+
+旧配置缺少 `NEU_BOX_DRIVER_HANDLER` 时，setup 会补上默认 Ascend handler，
+并验证启用的 handler 存在且可执行。NVIDIA 节点需要显式切换为
+`/usr/libexec/neu-box/neu-box-nvidia-guard`，同时调整 Worker 的设备配置并安装官方
+Toolkit（legacy 模式），见 [NVIDIA 节点说明](gpu-nvidia.md)。
 
 `setup` 自动将下面两个键合并进 `/etc/docker/daemon.json`，保留其他键和值。
 写入前调用 `dockerd --validate`，并备份旧文件。没有 Docker 的节点跳过这一步。
@@ -127,7 +132,7 @@ sudo neubox node test
 | 权限 | root 或可用的 sudo | 必选 |
 | 必需工具 | `/bin/bash` | 必选 |
 | 设备工具 | 对应厂商的驱动和状态工具，例如 `npu-smi` 或 `nvidia-smi` | 必选 |
-| 容器场景 | Docker、`neu-box-runtime` 与 `neu-box-hook` | 可选 |
+| 容器场景 | Docker、OCI wrapper、登记 hook 与选中的驱动处理程序；NVIDIA 还需官方 Toolkit legacy 模式 | 可选 |
 
 检查系统依赖：
 
@@ -221,7 +226,7 @@ ls -l dist/rpm/neuboxd-*.rpm          # 带构建号的产物
 ls -l dist/rpm/neuboxd-latest.*.rpm   # 稳定别名副本（内容相同）
 
 rpm -qpi dist/rpm/neuboxd-latest.*.rpm
-rpm -qpl dist/rpm/neuboxd-latest.*.rpm | grep -E 'neubox|neu-box-(runtime|hook|deployment-tests)'
+rpm -qpl dist/rpm/neuboxd-latest.*.rpm | grep -E 'neubox|neu-box-(runtime|hook|ascend-guard|nvidia-guard|deployment-tests)'
 # 新包不应再包含任何独立的管理 CLI 程序
 rpm -qpl dist/rpm/neuboxd-latest.*.rpm | grep -c neuboxctl   # 期望 0
 rpm -qpR dist/rpm/neuboxd-latest.*.rpm
@@ -245,6 +250,8 @@ build/release/pyinstaller-dist/neu-box-deployment-tests/neu-box-deployment-tests
 /usr/local/bin/neubox                            Go client，唯一公开命令
 /usr/libexec/neu-box/neu-box-runtime             OCI runtime wrapper
 /usr/libexec/neu-box/neu-box-hook                OCI hook
+/usr/libexec/neu-box/neu-box-ascend-guard        Ascend 驱动处理程序（默认）
+/usr/libexec/neu-box/neu-box-nvidia-guard        NVIDIA 驱动处理程序
 /usr/lib/systemd/system/neuboxd.service         systemd unit
 
 # 配置：setup 迁移旧键；runtime 的 Worker URL 跟随 NEU_BOX_PORT
