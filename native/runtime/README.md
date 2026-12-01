@@ -77,7 +77,12 @@ sudo dnf remove neuboxd
 | `NEU_BOX_REAL_RUNC` | `/usr/local/bin/runc` | wrapper 后面真正接的 runtime |
 | `NEU_BOX_DRIVER_HANDLER` | `/usr/libexec/neu-box/neu-box-ascend-guard` | 厂商驱动处理程序（绝对路径 / `none` / 留空用默认值） |
 | `NEU_BOX_DRIVER_TIMEOUT` | `10` | 单次 handler 调用超时（秒） |
-| `NEU_BOX_CAP_GUARD` | `drop` | **Ascend handler** 的守卫策略：`drop`、`deny` 或 `off` |
+
+`NEU_BOX_CAP_GUARD` 不再是通用 runtime 配置：它是 **Ascend handler 自己**的键
+（由 `native/runtime/internal/ascendguard` 通过同一套 dotenv 规则读取，默认
+`drop`）。`neubox node setup` 不读、不校验、不写它；选 NVIDIA handler 的机器上
+文件里残留的旧值不会拦住 setup，也不会被改写。Ascend 模式下需要 `deny`/`off`
+时在 `runtime.env` 里自己加这个键，setup 会把它当站点配置原样保留。
 
 两个值需要和这台机器对上：
 

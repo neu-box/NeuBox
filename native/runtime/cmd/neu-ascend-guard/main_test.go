@@ -128,8 +128,11 @@ func TestPrepareSkipsOrdinaryContainer(t *testing.T) {
 }
 
 // deny 模式：拒绝而且在协议里带上原因，文件不动。
+//
+// 这里直接用进程环境变量（环境变量优先于文件）：走的是 handler 自己的
+// Settings 读取路径，不是通用 config 包。
 func TestPrepareDenyModeReportsReason(t *testing.T) {
-	t.Setenv("NEU_BOX_CAP_GUARD", "deny")
+	t.Setenv(ascendguard.EnvCapGuard, "deny")
 	bundle := privilegedBundle(t)
 	path := filepath.Join(bundle, ocispec.ConfigFileName)
 	before, _ := os.ReadFile(path)
@@ -149,11 +152,39 @@ func TestPrepareDenyModeReportsReason(t *testing.T) {
 
 // off 模式：跳过，文件不动。
 func TestPrepareOffModeSkips(t *testing.T) {
-	t.Setenv("NEU_BOX_CAP_GUARD", "off")
+	t.Setenv(ascendguard.EnvCapGuard, "off")
 	bundle := privilegedBundle(t)
 	response := runPrepare(t, prepareRequest(t, bundle))
 	if response.Status != driver.StatusSkip {
 		t.Fatalf("status = %q，想要 skip", response.Status)
+	}
+}
+
+// 非法模式值：不阻断协议，按 drop 处理并往 stderr 留一条警告。
+//
+// 这条回归锁的是"校验跟着 handler 走"：通用 config 已经不认识这个键，
+// 要是 handler 也不校验，写错的值就会被当成默认值而没人发现。
+func TestInvalidModeWarnsAndStillDrops(t *testing.T) {
+	t.Setenv(ascendguard.EnvCapGuard, "paranoid")
+	bundle := privilegedBundle(t)
+
+	var stdout, stderr strings.Builder
+	code := run(strings.NewReader(prepareRequest(t, bundle)), &stdout, &stderr)
+	if code != 0 {
+		t.Fatalf("非法模式值不该让 handler 退非 0：%d（stderr：%s）", code, stderr.String())
+	}
+	if !strings.Contains(stderr.String(), ascendguard.EnvCapGuard) {
+		t.Fatalf("stderr 里该点名键名：%s", stderr.String())
+	}
+	if !strings.Contains(stderr.String(), "paranoid") {
+		t.Fatalf("stderr 里该带上原值：%s", stderr.String())
+	}
+	var response driver.Response
+	if err := json.Unmarshal([]byte(stdout.String()), &response); err != nil {
+		t.Fatalf("stdout 不是协议答复：%v", err)
+	}
+	if response.Status != driver.StatusOK || !response.Changed {
+		t.Fatalf("回退 drop 后应当真的剪位：%+v", response)
 	}
 }
 

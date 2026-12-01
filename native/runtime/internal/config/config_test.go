@@ -34,7 +34,6 @@ func TestDefaults(t *testing.T) {
 		HookPath:  "/usr/libexec/neu-box/neu-box-hook",
 		HookPhase: "createRuntime",
 		RealRunc:  "/usr/local/bin/runc",
-		CapGuard:  "drop",
 
 		DriverHandler: DefaultDriverHandler,
 		DriverTimeout: DefaultDriverTimeout,
@@ -47,10 +46,8 @@ func TestDefaults(t *testing.T) {
 	if DefaultHookPhase != "createRuntime" {
 		t.Fatalf("默认 phase = %q：createRuntime 是直连 runc 验过才当默认值的，别乱改", DefaultHookPhase)
 	}
-	// 默认必须是 drop：容器请求全套能力位时驱动会把它判成 admin，隔离会失效。
-	if DefaultCapGuard != "drop" {
-		t.Fatalf("默认 cap guard = %q，必须是 drop（理由见 internal/ascendguard）", DefaultCapGuard)
-	}
+	// 通用 Config 不认识厂咠专属的键（例如 Ascend 的 NEU_BOX_CAP_GUARD）：
+	// 那些键由各自的 handler 通过 Values 自己读，见 internal/ascendguard。
 	// 默认 handler 必须是打包的 Ascend helper：老 runtime.env 里没有
 	// NEU_BOX_DRIVER_HANDLER 这个键，升级上来的机器必须继续受保护。
 	if DefaultDriverHandler != "/usr/libexec/neu-box/neu-box-ascend-guard" {
@@ -231,8 +228,18 @@ NEU_BOX_CAP_GUARD=drop
 	if cfg.DriverHandler != DefaultDriverHandler {
 		t.Fatalf("旧配置必须继续启用 Ascend 保护，实际 %q", cfg.DriverHandler)
 	}
-	if cfg.CapGuard != "drop" {
-		t.Fatalf("旧配置的守卫模式该保留：%q", cfg.CapGuard)
+}
+
+// 旧配置里的 Ascend 键不再影响通用配置：wrapper/hook 读不读它都不该被拦下。
+// 该键由 Ascend handler 自己读（见 internal/ascendguard 的 Settings 测试）。
+func TestVendorKeyInRuntimeEnvIsIgnoredByGenericConfig(t *testing.T) {
+	cleanEnv(t)
+	cfg, warn := Load(writeEnvFile(t, "NEU_BOX_CAP_GUARD=not-a-mode\n"))
+	if warn != nil {
+		t.Fatalf("通用配置不认识厂商专属键，不该报错：%v", warn)
+	}
+	if cfg != Default() {
+		t.Fatalf("该出默认值：%+v", cfg)
 	}
 }
 
@@ -322,6 +329,40 @@ NEU_BOX_OTHER_KEY=from-file
 
 func TestValuesMissingFileIsAWarning(t *testing.T) {
 	values, warn := Values(filepath.Join(t.TempDir(), "absent.env"))
+	if warn == nil {
+		t.Fatal("文件不存在必须给警告")
+	}
+	if values == nil {
+		t.Fatal("返回的表不能是 nil（调用方会直接取值）")
+	}
+}
+
+// FileValues 只给文件层：环境变量里有、但为空串的键不得覆盖文件值。
+//
+// 这是旧 config.Load 的合并规则（`if v := values[key]; v != ""`）。Ascend
+// handler 靠这个入口自己合并环境变量，所以这一层的行为必须稳定 ——
+// Values 会把空串也覆盖进来（NVIDIA handler 依赖那个语义）。
+func TestFileValuesIgnoresEnvironmentEntirely(t *testing.T) {
+	cleanEnv(t)
+	t.Setenv("NEU_BOX_VENDOR_KEY", "from-env")
+	values, warn := FileValues(writeEnvFile(t, "NEU_BOX_VENDOR_KEY=from-file\n"))
+	if warn != nil {
+		t.Fatalf("不该有警告：%v", warn)
+	}
+	if values["NEU_BOX_VENDOR_KEY"] != "from-file" {
+		t.Fatalf("FileValues 不该被环境变量影响：%q", values["NEU_BOX_VENDOR_KEY"])
+	}
+
+	// 对照：Values 把环境变量合并进来（含空串覆盖）。
+	t.Setenv("NEU_BOX_VENDOR_KEY", "")
+	merged, _ := Values(writeEnvFile(t, "NEU_BOX_VENDOR_KEY=from-file\n"))
+	if merged["NEU_BOX_VENDOR_KEY"] != "" {
+		t.Fatalf("Values 的既有语义是把空串也覆盖进来：%q", merged["NEU_BOX_VENDOR_KEY"])
+	}
+}
+
+func TestFileValuesMissingFileIsAWarning(t *testing.T) {
+	values, warn := FileValues(filepath.Join(t.TempDir(), "absent.env"))
 	if warn == nil {
 		t.Fatal("文件不存在必须给警告")
 	}

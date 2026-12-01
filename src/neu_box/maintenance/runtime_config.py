@@ -29,7 +29,6 @@ _KEYS = (
     "NEU_BOX_HOOK",
     "NEU_BOX_HOOK_PHASE",
     "NEU_BOX_REAL_RUNC",
-    "NEU_BOX_CAP_GUARD",
     "NEU_BOX_DRIVER_HANDLER",
     "NEU_BOX_DRIVER_TIMEOUT",
 )
@@ -53,7 +52,6 @@ class RuntimeConfig:
     hook: str
     hook_phase: str
     real_runc: str
-    cap_guard: str
     driver_handler: str = _DEFAULT_DRIVER_HANDLER
     driver_timeout: str = _DEFAULT_DRIVER_TIMEOUT
 
@@ -286,10 +284,10 @@ def ensure_runtime_config(
         _binary(effective_runc, "真实 runc", wrapper)
         _binary(effective_hook, "OCI hook")
 
-    cap_guard = values.get("NEU_BOX_CAP_GUARD") or "drop"
-    if cap_guard.strip().lower() not in {"drop", "deny", "off"}:
-        raise RuntimeError(f"无效的 NEU_BOX_CAP_GUARD: {cap_guard!r}")
-
+    # NEU_BOX_CAP_GUARD 是 Ascend handler 自己的键（由 internal/ascendguard 读），
+    # setup 不读、不校验、不写它：选 NVIDIA handler 的机器上它没有意义，写错
+    # 也不该拦住 setup。文件里已经存在的该键（含原值与注释）按**未知站点配置**
+    # 原样保留 —— 它不在 owned keys 里，_render 不会碰它。
     effective_handler, driver_timeout = _driver_settings(values)
     config = RuntimeConfig(
         path=path,
@@ -297,7 +295,6 @@ def ensure_runtime_config(
         hook=effective_hook,
         hook_phase=values.get("NEU_BOX_HOOK_PHASE") or _DEFAULT_PHASE,
         real_runc=effective_runc,
-        cap_guard=cap_guard,
         driver_handler=effective_handler,
         driver_timeout=driver_timeout,
     )
@@ -307,7 +304,6 @@ def ensure_runtime_config(
         "NEU_BOX_HOOK": config.hook,
         "NEU_BOX_HOOK_PHASE": config.hook_phase,
         "NEU_BOX_REAL_RUNC": config.real_runc,
-        "NEU_BOX_CAP_GUARD": config.cap_guard,
         "NEU_BOX_DRIVER_HANDLER": config.driver_handler,
         "NEU_BOX_DRIVER_TIMEOUT": config.driver_timeout,
     }

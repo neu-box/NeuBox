@@ -64,7 +64,6 @@ def setup(
         f"Worker 地址: {runtime.worker_url}\n"
         f"OCI Hook:    {runtime.hook}\n"
         f"runc:        {runtime.real_runc}\n"
-        f"权限保护:    {runtime.cap_guard}\n"
         f"驱动处理程序: {runtime.driver_handler}（超时 {runtime.driver_timeout}s）",
         flush=True,
     )

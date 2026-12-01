@@ -68,7 +68,7 @@ def test_fresh_setup_discovers_runc_and_writes_runtime_env(
     assert f"NEU_BOX_HOOK={hook}\n" in content
     assert "NEU_BOX_CONFIG_VERSION=1\n" in content
     assert "NEU_BOX_HOOK_PHASE=createRuntime\n" in content
-    assert "NEU_BOX_CAP_GUARD=drop\n" in content
+    assert "NEU_BOX_CAP_GUARD" not in content
     assert (tmp_path / "runtime.env").stat().st_mode & 0o777 == 0o640
 
 
@@ -99,7 +99,7 @@ def test_existing_custom_values_and_comments_survive_worker_url_sync(
         "NEU_BOX_HOOK=/opt/site/hook\n"
         "NEU_BOX_HOOK_PHASE=prestart\n"
         "NEU_BOX_REAL_RUNC=/opt/site/runc\n"
-        "NEU_BOX_CAP_GUARD=deny\n"
+        "NEU_BOX_CAP_GUARD=deny # site tuning\n"
         "SITE_SETTING=keep-this\n",
         encoding="utf-8",
     )
@@ -113,7 +113,9 @@ def test_existing_custom_values_and_comments_survive_worker_url_sync(
     assert "NEU_BOX_HOOK=/opt/site/hook\n" in content
     assert "NEU_BOX_HOOK_PHASE=prestart\n" in content
     assert "NEU_BOX_REAL_RUNC=/opt/site/runc\n" in content
-    assert "NEU_BOX_CAP_GUARD=deny\n" in content
+    # 站点自己的 Ascend 键（含原值与注释）按未知配置原样保留：setup 不读、
+    # 不校验、不重写它。
+    assert "NEU_BOX_CAP_GUARD=deny # site tuning\n" in content
     assert "SITE_SETTING=keep-this\n" in content
     assert result.real_runc == "/opt/site/runc"
     assert config.stat().st_mode & 0o777 == 0o640
@@ -305,7 +307,7 @@ def test_setup_reports_effective_runtime_config(
         setup, "initialize_runtime_config",
         lambda _port, _runc: runtime_config.RuntimeConfig(
             tmp_path / "runtime.env", "http://127.0.0.1:59075", "/opt/hook",
-            "createRuntime", "/opt/runc", "drop",
+            "createRuntime", "/opt/runc",
         ),
     )
     monkeypatch.setattr(setup, "database_path", lambda: tmp_path / "worker.db")
@@ -332,7 +334,8 @@ def test_setup_reports_effective_runtime_config(
     assert "Worker 地址: http://127.0.0.1:59075" in output
     assert "OCI Hook:    /opt/hook" in output
     assert "runc:        /opt/runc" in output
-    assert "权限保护:    drop" in output
+    # 权限保护不再是 setup 的输出/职责：它只是 Ascend handler 自己的键。
+    assert "权限保护" not in output
 
 
 def test_pause_backs_up_runtime_config(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
@@ -495,7 +498,7 @@ def test_old_runtime_env_without_driver_keys_gains_them(
     content = config.read_text(encoding="utf-8")
     handler = str(tmp_path / "neu-box-ascend-guard")
     assert f"NEU_BOX_DRIVER_HANDLER={handler}\n" in content
-    # 原有内容与注释不能丢。
+    # 原有内容与注释不能丢；旧的 Ascend 键也按未知配置原样留着。
     assert "# operator note\n" in content
     assert "NEU_BOX_CAP_GUARD=drop\n" in content
     assert result.driver_handler.endswith("neu-box-ascend-guard")
@@ -624,7 +627,7 @@ def test_setup_reports_the_handler(
         setup, "initialize_runtime_config",
         lambda _port, _runc: runtime_config.RuntimeConfig(
             tmp_path / "runtime.env", "http://127.0.0.1:59075", "/opt/hook",
-            "createRuntime", "/opt/runc", "drop",
+            "createRuntime", "/opt/runc",
             driver_handler="/usr/libexec/neu-box/neu-box-nvidia-guard",
             driver_timeout="20",
         ),
@@ -648,3 +651,76 @@ def test_setup_reports_the_handler(
 
     output = capsys.readouterr().out
     assert "驱动处理程序: /usr/libexec/neu-box/neu-box-nvidia-guard（超时 20s）" in output
+
+
+# ── Ascend 的 NEU_BOX_CAP_GUARD 不再是 setup 的职责 ──────────────
+
+
+def test_invalid_cap_guard_does_not_block_setup_with_nvidia_handler(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    """NVIDIA 机器上的无效 CAP_GUARD 不能拦住 setup。
+
+    这个键只属于 Ascend handler（由 internal/ascendguard 读）。站点把 handler
+    换成 NVIDIA 之后，文件里残留的旧值不管写成什么都没人读，setup 不该因此
+    拒绝写配置 —— 否则换 GPU 厂商会被一条无关的旧配置卡死。
+    """
+    _runtime_paths(monkeypatch, tmp_path)
+    handler = str(tmp_path / "neu-box-nvidia-guard")
+    config = tmp_path / "runtime.env"
+    original = (
+        f"NEU_BOX_DRIVER_HANDLER={handler}\n"
+        "NEU_BOX_CAP_GUARD=paranoid # leftover from the ascend node\n"
+    )
+    config.write_text(original, encoding="utf-8")
+    monkeypatch.setattr(runtime_config.shutil, "which", _which())
+
+    result = setup.initialize_runtime_config(59123)
+
+    content = config.read_text(encoding="utf-8")
+    assert result.driver_handler == handler
+    # 原值与注释都原样保留（它不在 setup 拥有的键里）。
+    assert "NEU_BOX_CAP_GUARD=paranoid # leftover from the ascend node\n" in content
+    # 且 setup 不会因为这条配置去校验/补写它。
+    assert content.count("NEU_BOX_CAP_GUARD") == 1
+
+
+def test_fresh_setup_does_not_write_cap_guard(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    """新配置不带这个键：Ascend handler 自己默认 drop。"""
+    _runtime_paths(monkeypatch, tmp_path)
+    monkeypatch.setattr(runtime_config.shutil, "which", _which())
+
+    result = setup.initialize_runtime_config(59075)
+
+    content = (tmp_path / "runtime.env").read_text(encoding="utf-8")
+    assert "NEU_BOX_CAP_GUARD" not in content
+    # 与厂商无关的键照旧写全。
+    assert "NEU_BOX_DRIVER_HANDLER=" in content
+    assert "NEU_BOX_DRIVER_TIMEOUT=10\n" in content
+    assert not hasattr(result, "cap_guard")
+
+
+def test_unknown_vendor_keys_are_preserved_verbatim(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    """任何厂商的未知键都不该被 setup 重写（NVIDIA 的那几个也一样）。"""
+    _runtime_paths(monkeypatch, tmp_path)
+    config = tmp_path / "runtime.env"
+    config.write_text(
+        "NEU_BOX_NVIDIA_HOOK=/opt/site/nvidia-hook # custom\n"
+        "NEU_BOX_NVIDIA_PROC_ROOT=\"/proc/driver/nvidia\"\n"
+        "NEU_BOX_CAP_GUARD=deny\n"
+        "NEU_BOX_FUTURE_VENDOR_KEY=whatever\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(runtime_config.shutil, "which", _which())
+
+    setup.initialize_runtime_config(59075)
+
+    content = config.read_text(encoding="utf-8")
+    assert "NEU_BOX_NVIDIA_HOOK=/opt/site/nvidia-hook # custom\n" in content
+    assert 'NEU_BOX_NVIDIA_PROC_ROOT="/proc/driver/nvidia"\n' in content
+    assert "NEU_BOX_CAP_GUARD=deny\n" in content
+    assert "NEU_BOX_FUTURE_VENDOR_KEY=whatever\n" in content

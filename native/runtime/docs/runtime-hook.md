@@ -147,7 +147,8 @@ runtime 不按厂商名称分支。
   表（按 mnt ns 缓存），而 worker 那套 eBPF 只拦 `open("/dev/davinciN")`，驱动
   这条路径不看它 —— 沙盒隔离静默失效（真机实测：申请 2 张卡的容器里
   `torch.npu.device_count() == 8`）。
-  默认 `NEU_BOX_CAP_GUARD=drop`：从 bounding/permitted/effective/ambient 四个
+  默认 `NEU_BOX_CAP_GUARD=drop`（键由本 handler 自己读，通用配置不认识它）：
+  从 bounding/permitted/effective/ambient 四个
   集合里剪掉 `CAP_AUDIT_READ`（掩码覆盖得到的最后一位，容器几乎不可能用到），
   容器即掉出 admin 超集，其余能力位不动。于是受管容器只看到沙盒那几张卡、
   未登记容器一张都看不到（fail-closed）。`deny` 改成拒绝创建，`off` 关闭
@@ -201,10 +202,22 @@ runc 杀掉 hook 时连错误信息都拿不到。
 | `NEU_BOX_REAL_RUNC` | `/usr/local/bin/runc` | wrapper 后面真正接的 runtime |
 | `NEU_BOX_DRIVER_HANDLER` | `/usr/libexec/neu-box/neu-box-ascend-guard` | 厂商驱动处理程序：绝对路径、`none`（显式停用）或留空（用默认值） |
 | `NEU_BOX_DRIVER_TIMEOUT` | `10` | 单次 handler 调用的超时（秒，1..300） |
-| `NEU_BOX_CAP_GUARD` | `drop` | **Ascend handler** 的守卫策略：`drop`、`deny` 或 `off`，详见上文「Ascend 能力位守卫」 |
 | `NEU_BOX_NVIDIA_HOOK` | `/usr/bin/nvidia-container-runtime-hook` | **NVIDIA handler** 用的官方 prestart hook |
 | `NEU_BOX_NVIDIA_PROC_ROOT` | `/proc/driver/nvidia` | NVIDIA 驱动 procfs（读 `Device Minor` 与 `GPU UUID`） |
 | `NEU_BOX_NVIDIA_DEV_ROOT` | `/dev` | 只用来核对 `/dev/nvidiaN` 的真实 major/minor |
+
+上面这张表是**通用**配置（wrapper、hook 与所有 handler 共用同一套读取规则）。
+厂商专属的键不在里面，也不在 `internal/config.Config` 里：
+
+| 键 | 属于 | 默认 | 说明 |
+|---|---|---|---|
+| `NEU_BOX_CAP_GUARD` | Ascend handler | `drop` | `drop`/`deny`/`off`，见上文「Ascend 能力位守卫」 |
+| `NEU_BOX_NVIDIA_HOOK` 等 | NVIDIA handler | 见 `docs/gpu-nvidia.md` | 官方 hook 与 procfs 位置 |
+
+这些键都由各自的 handler 用 `config.Values` 自己读（`internal/ascendguard`、
+`internal/nvidiaguard` 的 `Settings`）。`neubox node setup` 不读、不校验、
+不重写它们：文件里已有的值（含注释）按站点配置原样保留，新配置不会补上它们；
+Ascend handler 没配时自己默认 `drop`。
 
 文件里另有一个 `NEU_BOX_CONFIG_VERSION`，标记配置文件格式，与软件版本分开。
 `neubox node setup` 接受当前的版本 1，也接受未标版本的文件（视为版本 0），补齐

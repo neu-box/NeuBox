@@ -30,7 +30,6 @@ const (
 	EnvHookPath   = "NEU_BOX_HOOK"
 	EnvHookPhase  = "NEU_BOX_HOOK_PHASE"
 	EnvRealRunc   = "NEU_BOX_REAL_RUNC"
-	EnvCapGuard   = "NEU_BOX_CAP_GUARD"
 	EnvConfigPath = "NEU_BOX_CONFIG"
 
 	// 驱动处理程序（driver handler）的通用键。
@@ -63,11 +62,6 @@ const (
 	DefaultHookPath  = "/usr/libexec/neu-box/neu-box-hook"
 	DefaultHookPhase = "createRuntime"
 	DefaultRealRunc  = "/usr/local/bin/runc"
-	// DefaultCapGuard 供 Ascend handler 剪掉 CAP_AUDIT_READ：容器请求全套能力位
-	// （--privileged / --cap-add=ALL）时 Ascend 驱动会把它判成 admin，建出
-	// 全量 UDA 设备表，沙盒隔离失效。可选值 drop（默认）/ deny / off，
-	// 详见 internal/ascendguard。保留原配置键以兼容现有部署。
-	DefaultCapGuard = "drop"
 
 	// DefaultDriverHandler 是打包的 Ascend 能力位守卫。默认指到它而不是
 	// "none"，是为了让升级上来的机器保持现有行为：老 runtime.env 里没有
@@ -83,7 +77,6 @@ type Config struct {
 	HookPath  string // neu-box-runtime 写进 OCI hook 记录的 hook 可执行文件
 	HookPhase string // 注入到哪个 OCI hook 阶段
 	RealRunc  string // wrapper 后面真正接的 runtime
-	CapGuard  string // drop（默认）/ deny / off，见 cmd/neu-ascend-guard
 	// DriverHandler 是外部驱动处理程序的绝对路径，或 "none"（显式不启用），
 	// 或空串（用 DefaultDriverHandler）。见 internal/driver。
 	DriverHandler string
@@ -98,7 +91,6 @@ func Default() Config {
 		HookPath:  DefaultHookPath,
 		HookPhase: DefaultHookPhase,
 		RealRunc:  DefaultRealRunc,
-		CapGuard:  DefaultCapGuard,
 
 		DriverHandler: DefaultDriverHandler,
 		DriverTimeout: DefaultDriverTimeout,
@@ -136,17 +128,10 @@ func Load(path string) (Config, error) {
 		EnvHookPath:  os.Getenv(EnvHookPath),
 		EnvHookPhase: os.Getenv(EnvHookPhase),
 		EnvRealRunc:  os.Getenv(EnvRealRunc),
-		EnvCapGuard:  os.Getenv(EnvCapGuard),
 
 		EnvDriverHandler: os.Getenv(EnvDriverHandler),
 		EnvDriverTimeout: os.Getenv(EnvDriverTimeout),
 	})
-	if !ValidCapGuard(cfg.CapGuard) {
-		warnings = append(warnings, fmt.Errorf(
-			"%s=%q 不是 drop/deny/off，用默认值 %s",
-			EnvCapGuard, cfg.CapGuard, DefaultCapGuard))
-		cfg.CapGuard = DefaultCapGuard
-	}
 	if !ValidDriverHandler(cfg.DriverHandler) {
 		warnings = append(warnings, fmt.Errorf(
 			"%s=%q 既不是绝对路径也不是 %q，用默认值 %s",
@@ -159,15 +144,6 @@ func Load(path string) (Config, error) {
 		cfg.DriverTimeout = DefaultDriverTimeout
 	}
 	return cfg, errors.Join(warnings...)
-}
-
-// ValidCapGuard 判断能力位守卫的模式是否认识。
-func ValidCapGuard(mode string) bool {
-	switch strings.ToLower(strings.TrimSpace(mode)) {
-	case "drop", "deny", "off":
-		return true
-	}
-	return false
 }
 
 // driver_Disabled 复述 driver 包的常量，避免 config 依赖 driver 包（driver 包
@@ -202,6 +178,34 @@ func ValidDriverHandler(value string) bool {
 	return value == "" || value == driver_Disabled || strings.HasPrefix(value, "/")
 }
 
+// FileValues 只返回**配置文件那一层**的键值（不做环境变量覆盖）。
+//
+// 它给调用方自己合并环境变量的余地：有的键需要保留旧版 config.Load 的规则 ——
+// 环境变量优先，但**空串不覆盖文件**；而 Values 会把"环境里存在但为空"的键也
+// 合并进来。两层入口并存，调用方按自己的语义选，通用层不加任何厂商键的特例。
+func FileValues(path string) (map[string]string, error) {
+	values := map[string]string{}
+	var warnings []error
+
+	resolved, err := resolvePath(path)
+	if err != nil {
+		warnings = append(warnings, err)
+		return values, errors.Join(warnings...)
+	}
+	fromFile, err := readEnvFile(resolved)
+	if err != nil {
+		if errors.Is(err, fs.ErrNotExist) {
+			warnings = append(warnings, fmt.Errorf("配置文件 %s 不存在，使用内置默认值", resolved))
+		} else {
+			warnings = append(warnings, fmt.Errorf("读取 %s 失败（%v），能认的键照用", resolved, err))
+		}
+	}
+	for key, value := range fromFile {
+		values[key] = value
+	}
+	return values, errors.Join(warnings...)
+}
+
 // Values 返回"配置文件 + 环境变量（环境变量优先）"合并后的原始键值表，
 // 外加非致命的读取警告。
 //
@@ -213,25 +217,7 @@ func ValidDriverHandler(value string) bool {
 // 看到的是同一份。空值不会从这张表里消失 —— 想区分"没配"和"配成空"的调用方
 // 用 ok 判断即可。
 func Values(path string) (map[string]string, error) {
-	values := map[string]string{}
-	var warnings []error
-
-	resolved, err := resolvePath(path)
-	if err != nil {
-		warnings = append(warnings, err)
-	} else {
-		fromFile, err := readEnvFile(resolved)
-		if err != nil {
-			if errors.Is(err, fs.ErrNotExist) {
-				warnings = append(warnings, fmt.Errorf("配置文件 %s 不存在，使用内置默认值", resolved))
-			} else {
-				warnings = append(warnings, fmt.Errorf("读取 %s 失败（%v），能认的键照用", resolved, err))
-			}
-		}
-		for key, value := range fromFile {
-			values[key] = value
-		}
-	}
+	values, warn := FileValues(path)
 	// 环境变量层：只认本进程环境里真实存在的键。这里不能枚举全部键，否则
 	// "文件里有、环境里没有"的键会被空串覆盖掉。
 	for _, entry := range os.Environ() {
@@ -241,7 +227,7 @@ func Values(path string) (map[string]string, error) {
 		}
 		values[key] = value
 	}
-	return values, errors.Join(warnings...)
+	return values, warn
 }
 
 // resolvePath 决定读哪个文件。显式给了路径（参数或 NEU_BOX_CONFIG）就用它，
@@ -273,9 +259,6 @@ func apply(cfg *Config, values map[string]string) {
 	}
 	if v := values[EnvRealRunc]; v != "" {
 		cfg.RealRunc = v
-	}
-	if v := values[EnvCapGuard]; v != "" {
-		cfg.CapGuard = strings.ToLower(strings.TrimSpace(v))
 	}
 	if v := strings.TrimSpace(values[EnvDriverHandler]); v != "" {
 		// 空值不覆盖（与其它键一致："没配就是没配"）。想显式停用就写 none，

@@ -8,6 +8,9 @@
 //
 // 协议：stdin 读一个 JSON 请求，stdout 写一个 JSON 答复，日志一律走 stderr。
 // 见 internal/driver。
+//
+// 配置也只有它自己读：模式键 NEU_BOX_CAP_GUARD 的解析、默认值与校验在
+// internal/ascendguard 的 Settings 里，通用 config 包不认识这个键。
 package main
 
 import (
@@ -17,7 +20,6 @@ import (
 	"os"
 
 	"github.com/neu-box/NeuBox/native/runtime/internal/ascendguard"
-	"github.com/neu-box/NeuBox/native/runtime/internal/config"
 	"github.com/neu-box/NeuBox/native/runtime/internal/driver"
 )
 
@@ -35,14 +37,13 @@ func run(stdin io.Reader, stdout, stderr io.Writer) int {
 		logf(stderr, "无法读取请求：%v", err)
 		return 1
 	}
-	cfg, warn := config.Load("")
-	if warn != nil {
-		logf(stderr, "%v", warn)
+	// 能力位守卫的模式沿用既有键 NEU_BOX_CAP_GUARD（drop/deny/off），但读它的是
+	// 本 handler 自己：认不出来的值已经由 LoadSettings 退回 drop 并给了警告。
+	settings := ascendguard.LoadSettings("")
+	for _, warning := range settings.Warnings {
+		logf(stderr, "%v", warning)
 	}
-
-	// 能力位守卫的模式沿用既有键 NEU_BOX_CAP_GUARD（drop/deny/off）。config.Load
-	// 已经把认不出来的值退回 drop 并给了警告，这里不再重复判断。
-	mode := cfg.CapGuard
+	mode := settings.Mode
 
 	var outcome ascendguard.Outcome
 	switch request.Phase {

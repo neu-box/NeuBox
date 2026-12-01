@@ -103,7 +103,9 @@ uda_cur_is_admin()  = uda_cur_is_host() || uda_current_is_admin()
 
 对策在 runtime 侧：`neu-box-ascend-guard`（runtime 按
 `NEU_BOX_DRIVER_HANDLER` 调用的外部驱动处理程序）的能力位守卫，默认
-`NEU_BOX_CAP_GUARD=drop`，从 bounding/permitted/effective/ambient 里剪掉
+`NEU_BOX_CAP_GUARD=drop`（这个键由该 handler 自己读，不在通用 runtime 配置里，
+`neubox node setup` 也不读、不校验、不重写它），从
+bounding/permitted/effective/ambient 里剪掉
 `CAP_AUDIT_READ`，容器就掉出 admin 超集，其余能力位一个不动。这条对**所有**
 经过 wrapper 的容器生效（不只是沙盒容器），create 和 `docker exec` 两条路径
 各自剪一次 —— exec 的能力位是 docker 按容器 HostConfig 现算的，跟被我们改过的
