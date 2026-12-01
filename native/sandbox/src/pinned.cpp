@@ -196,9 +196,9 @@ auto read_associated_rodata_config(BpfInspection& inspection, int program_fd) ->
                               std::to_string(info.value_size) +
                               " != " + std::to_string(sizeof(BpfConfig)));
     }
-    // .rodata 必须是只读的（BPF_F_RDONLY_PROG 限制的是**BPF 程序**不能写
-    // 这个 map，不涉及容器进程的权限）。它证明这份配置来自加载期的初始化，
-    // 而不是后来被某个程序改过。
+    // 要求只读程序属性。该标志限制 BPF 程序写入这个 map；
+    // 它不能证明用户态的历史；实际配置仍需读取并与期望策略比较。
+    // 下面的 key 0 读取与 describe_config_mismatch 就是那道比对。
     if ((info.map_flags & BPF_F_RDONLY_PROG) == 0) {
         throw_reload_required("BPF .rodata map 缺少只读属性");
     }
