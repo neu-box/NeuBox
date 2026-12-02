@@ -181,6 +181,22 @@ python3 /tmp/neubox-migrate-gpu.py --deb ./neubox-nvidia_<version>_amd64.deb
 sudo python3 /tmp/neubox-migrate-gpu.py --apply --deb ./neubox-nvidia_<version>_amd64.deb
 ```
 
+如果旧 `/status` 的 `idle_devices` 因利用率采样抖动没有报满 4 张，但四张卡
+`memory.used` 都 <=200 MiB、`nvidia-smi --query-compute-apps=pid` 为空、且没有
+任务/沙盒/acquire/cgroup，可显式放宽**仅空闲卡计数**：
+
+```bash
+python3 /tmp/neubox-migrate-gpu.py \
+    --allow-busy-devices --deb ./neubox-nvidia_<version>_amd64.deb
+sudo python3 /tmp/neubox-migrate-gpu.py --apply --allow-busy-devices \
+    --deb ./neubox-nvidia_<version>_amd64.deb
+```
+
+该开关仍要求 `total_devices==4`、至少 1 张空闲卡，并额外检查所有 GPU 当前
+`memory.used <=200 MiB`、无 GPU 计算进程；`--allow-busy-devices` 下还会只读检查
+现有 5 个业务容器没有 Docker GPU device request、没有 privileged、没有显式
+`/dev/nvidia*` 挂载。任务/acquire/沙盒/cgroup 检查不会放宽。
+
 `--apply` 只在 root 下执行，顺序固定：
 
 1. 校验 Ubuntu 20.04/amd64/glibc 2.31、kernel/cgroup v2/BTF、包名/架构、旧部署

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import importlib.util
+import types
 from pathlib import Path
 
 import pytest
@@ -96,6 +97,79 @@ def test_restore_config_preserves_site_values_and_existing_runtime_env(
     assert config.stat().st_mode & 0o777 == 0o640
 
 
+def test_allow_busy_relaxes_only_the_idle_count():
+    migration.require_device_baseline(4, 4, 4, False)
+    with pytest.raises(migration.MigrationError, match="idle GPU count"):
+        migration.require_device_baseline(4, 2, 4, False)
+
+    migration.require_device_baseline(4, 2, 4, True)
+    with pytest.raises(migration.MigrationError, match="no idle GPU"):
+        migration.require_device_baseline(4, 0, 4, True)
+    with pytest.raises(migration.MigrationError, match="GPU total"):
+        migration.require_device_baseline(3, 1, 4, True)
+
+
+def _fake_smi(monkeypatch, *, memory="0\n0\n0\n0\n", apps="", inventory="0\n1\n2\n3\n"):
+    calls = []
+
+    def fake_run(argv, **kwargs):
+        calls.append(list(argv))
+        joined = " ".join(argv)
+        if "--query-gpu=index" in joined:
+            return types.SimpleNamespace(returncode=0, stdout=inventory, stderr="")
+        if "--query-gpu=memory.used" in joined:
+            return types.SimpleNamespace(returncode=0, stdout=memory, stderr="")
+        if "--query-compute-apps=pid" in joined:
+            return types.SimpleNamespace(returncode=0, stdout=apps, stderr="")
+        raise AssertionError(joined)
+
+    monkeypatch.setattr(migration, "run", fake_run)
+    return calls
+
+
+def test_busy_device_safety_accepts_low_memory_and_no_compute_processes(monkeypatch):
+    calls = _fake_smi(monkeypatch)
+    migration.check_gpu_safety(4, True)
+    assert any("memory.used" in " ".join(call) for call in calls)
+    assert any("compute-apps" in " ".join(call) for call in calls)
+
+
+def test_busy_device_safety_rejects_high_memory_or_compute_processes(monkeypatch):
+    _fake_smi(monkeypatch, memory="0\n0\n250\n0\n")
+    with pytest.raises(migration.MigrationError, match="memory.used"):
+        migration.check_gpu_safety(4, True)
+
+    _fake_smi(monkeypatch, apps="12345\n")
+    with pytest.raises(migration.MigrationError, match="compute processes"):
+        migration.check_gpu_safety(4, False)
+
+
+def test_business_container_guard_rejects_gpu_requests_and_privileged(monkeypatch):
+    def fake_run(argv, **kwargs):
+        return types.SimpleNamespace(
+            returncode=0,
+            stdout="id1\tnull\tfalse\t[]\n",
+            stderr="",
+        )
+
+    monkeypatch.setattr(migration, "run", fake_run)
+    migration.check_business_containers_do_not_request_gpus(["id1"])
+
+    for line, message in (
+        ('id1\t[{"Count":1}]\tfalse\t[]', "device request"),
+        ('id1\tnull\ttrue\t[]', "privileged"),
+        ('id1\tnull\tfalse\t[{"PathOnHost":"/dev/nvidia3"}]', "mounts an NVIDIA"),
+    ):
+        monkeypatch.setattr(
+            migration, "run",
+            lambda argv, _line=line, **kwargs: types.SimpleNamespace(
+                returncode=0, stdout=_line + "\n", stderr="",
+            ),
+        )
+        with pytest.raises(migration.MigrationError, match=message):
+            migration.check_business_containers_do_not_request_gpus(["id1"])
+
+
 def test_script_matches_the_old_worker_idle_contract():
     source = SCRIPT.read_text(encoding="utf-8")
     assert '"completed"' in source
@@ -104,6 +178,8 @@ def test_script_matches_the_old_worker_idle_contract():
     assert "active_sandboxes" in source
     assert "schema_version" in source
     assert "bpftool not found" in source
+    assert "bpftool cgroup show failed" in source
+    assert "--allow-busy-devices" in source
 
 
 def test_move_old_root_preserves_releases_and_hides_the_stable_symlink(

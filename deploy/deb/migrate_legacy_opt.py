@@ -303,7 +303,134 @@ def db_status(database):
         connection.close()
 
 
-def check_idle(port, database, expected_devices):
+def require_device_baseline(total, idle, expected, allow_busy):
+    """Enforce the fixed device baseline without weakening task/sandbox checks.
+
+    Default: all managed devices must be idle.  With --allow-busy-devices only
+    the idle count is relaxed to "at least one"; the total must still match.
+    """
+    if total != expected:
+        raise MigrationError(
+            "GPU total does not match the fixed baseline: total=%r expected=%d"
+            % (total, expected)
+        )
+    if allow_busy:
+        if idle is None or idle < 1:
+            raise MigrationError(
+                "no idle GPU available for acceptance: idle=%r expected>=1" % (idle,)
+            )
+    elif idle != expected:
+        raise MigrationError(
+            "idle GPU count does not match the fixed baseline: idle=%r expected=%d"
+            % (idle, expected)
+        )
+    log("device baseline: total=%d idle=%r allow_busy=%s"
+        % (total, idle, "yes" if allow_busy else "no"))
+
+
+def check_gpu_safety(expected_devices, allow_busy):
+    """Cross-check nvidia-smi; with busy devices require low memory and no procs."""
+    inventory = run(
+        ["nvidia-smi", "--query-gpu=index", "--format=csv,noheader"],
+        capture=True, check=False,
+    )
+    if inventory.returncode != 0:
+        raise MigrationError("nvidia-smi GPU inventory query failed")
+    observed = len([line for line in inventory.stdout.splitlines() if line.strip()])
+    if observed != expected_devices:
+        raise MigrationError(
+            "nvidia-smi reports %d GPUs, expected %d"
+            % (observed, expected_devices)
+        )
+
+    if allow_busy:
+        memory = run(
+            ["nvidia-smi", "--query-gpu=memory.used",
+             "--format=csv,noheader,nounits"],
+            capture=True, check=False,
+        )
+        if memory.returncode != 0:
+            raise MigrationError("nvidia-smi GPU memory query failed")
+        values = []
+        for line in memory.stdout.splitlines():
+            value = line.strip()
+            if not value:
+                continue
+            try:
+                values.append(float(value))
+            except ValueError as exc:
+                raise MigrationError(
+                    "cannot parse nvidia-smi memory.used value: %r" % value
+                ) from exc
+        if len(values) != expected_devices:
+            raise MigrationError(
+                "nvidia-smi returned %d memory values, expected %d"
+                % (len(values), expected_devices)
+            )
+        over = [value for value in values if value > 200]
+        if over:
+            raise MigrationError(
+                "--allow-busy-devices requires memory.used <= 200 MiB on every "
+                "GPU; observed %s" % values
+            )
+        log("busy-device safety: memory.used (MiB) = %s" % values)
+
+    apps = run(
+        ["nvidia-smi", "--query-compute-apps=pid",
+         "--format=csv,noheader,nounits"],
+        capture=True, check=False,
+    )
+    if apps.returncode != 0:
+        raise MigrationError(
+            "nvidia-smi compute-process query failed; refusing to guess GPU idleness"
+        )
+    busy = [line.strip() for line in apps.stdout.splitlines() if line.strip()]
+    if busy:
+        raise MigrationError(
+            "GPU compute processes still present; refusing migration: %s" % busy
+        )
+
+
+def check_business_containers_do_not_request_gpus(container_ids):
+    """Conservative read-only guard for --allow-busy-devices.
+
+    The existing five CPU business containers must not have a GPU device
+    request, privileged mode, or explicit NVIDIA device mount.  This function
+    never changes them; it only refuses the relaxed migration if one appears.
+    """
+    if not container_ids:
+        return
+    completed = run(
+        ["docker", "inspect", "--format",
+         "{{.Id}}\t{{json .HostConfig.DeviceRequests}}\t"
+         "{{.HostConfig.Privileged}}\t{{json .HostConfig.Devices}}",
+         ] + list(container_ids),
+        capture=True,
+    )
+    for line in completed.stdout.splitlines():
+        fields = line.split("\t")
+        if len(fields) < 4:
+            raise MigrationError("cannot parse business-container inspect: %r" % line)
+        container_id, requests, privileged, devices = fields[:4]
+        if requests.strip() not in {"", "null", "[]"}:
+            raise MigrationError(
+                "business container %s has a Docker device request; refusing "
+                "--allow-busy-devices" % container_id
+            )
+        if privileged.strip().lower() == "true":
+            raise MigrationError(
+                "business container %s is privileged; refusing "
+                "--allow-busy-devices" % container_id
+            )
+        if devices.strip() not in {"", "null", "[]"} and "/dev/nvidia" in devices:
+            raise MigrationError(
+                "business container %s explicitly mounts an NVIDIA device; "
+                "refusing --allow-busy-devices" % container_id
+            )
+    log("business containers: no GPU device request/privileged NVIDIA mount")
+
+
+def check_idle(port, database, expected_devices, allow_busy):
     # 0.4.1 predates the current maintenance payload.  Its health response
     # (worker/API 2/schema 3) plus /status active_sandboxes, SQLite task/sandbox
     # tables, old cgroups and nvidia-smi are the explicit idle contract.  Do
@@ -333,14 +460,7 @@ def check_idle(port, database, expected_devices):
         )
     total = status.get("total_devices")
     idle = status.get("idle_devices")
-    if total is not None and total != expected_devices:
-        raise MigrationError(
-            "old /status reports %r GPUs, expected %d" % (total, expected_devices)
-        )
-    if idle is not None and idle != expected_devices:
-        raise MigrationError(
-            "old /status reports %r idle GPUs, expected %d" % (idle, expected_devices)
-        )
+    require_device_baseline(total, idle, expected_devices, allow_busy)
 
     statuses, sandboxes = db_status(database)
     terminal = {"completed", "success", "failed", "cancelled", "interrupted", "done"}
@@ -361,25 +481,7 @@ def check_idle(port, database, expected_devices):
             "old sandbox cgroups/state still exist: cgroups=%s states=%s"
             % ([str(path) for path in cgroups], [str(path) for path in states])
         )
-    smi = run(
-        ["nvidia-smi", "--query-gpu=index", "--format=csv,noheader"],
-        capture=True, check=False,
-    )
-    if smi.returncode == 0:
-        observed = len([line for line in smi.stdout.splitlines() if line.strip()])
-        if observed != expected_devices:
-            raise MigrationError(
-                "nvidia-smi reports %d GPUs, expected %d"
-                % (observed, expected_devices)
-            )
-    apps = run(
-        ["nvidia-smi", "--query-compute-apps=pid", "--format=csv,noheader"],
-        capture=True, check=False,
-    )
-    if apps.returncode == 0:
-        busy = [line for line in apps.stdout.splitlines() if line.strip()]
-        if busy:
-            raise MigrationError("GPU compute processes still present: %s" % busy)
+    check_gpu_safety(expected_devices, allow_busy)
     log("idle: health worker/API2, active_sandboxes=0, DB/cgroups clean, "
         "GPUs=%d" % expected_devices)
     return status
@@ -514,16 +616,21 @@ def cleanup_old(paths):
             % ([str(path) for path in cgroups], [str(path) for path in states])
         )
     # A pinned program can disappear while an old attachment still holds a
-    # kernel reference.  Use bpftool when present to prove device_reserve is
-    # gone; without it, report the check as unverified rather than silently
-    # accepting a possibly stale attached program.
+    # kernel reference.  bpftool must prove device_reserve is gone; a missing
+    # tool or a failed query is a hard refusal, never an "unverified" pass.
     bpftool = shutil.which("bpftool")
     if bpftool:
         completed = run(
             [bpftool, "cgroup", "show", "/sys/fs/cgroup"],
             capture=True, check=False,
         )
-        if completed.returncode == 0 and "device_reserve" in completed.stdout:
+        if completed.returncode != 0:
+            raise MigrationError(
+                "bpftool cgroup show failed (exit %d); cannot prove the old "
+                "device_reserve program is detached: %s"
+                % (completed.returncode, (completed.stderr or "").strip())
+            )
+        if "device_reserve" in completed.stdout:
             raise MigrationError(
                 "old device_reserve program is still attached to the root cgroup"
             )
@@ -665,7 +772,7 @@ def setup_new(args):
     log("new Worker resumed after Docker reload")
 
 
-def post_status(port, expected_devices):
+def post_status(port, expected_devices, allow_busy):
     status = http_json("http://127.0.0.1:%d/status" % port)
     maintenance = status.get("maintenance")
     if not isinstance(maintenance, dict):
@@ -677,14 +784,11 @@ def post_status(port, expected_devices):
             raise MigrationError("new Worker not idle: %s=%r" % (key, maintenance[key]))
     if status.get("active_sandboxes") not in (0, None):
         raise MigrationError("new Worker still has active sandboxes")
-    if status.get("total_devices") != expected_devices or status.get(
-        "idle_devices",
-    ) != expected_devices:
-        raise MigrationError(
-            "new Worker GPU data mismatch: total=%r idle=%r expected=%d"
-            % (status.get("total_devices"), status.get("idle_devices"),
-               expected_devices)
-        )
+    require_device_baseline(
+        status.get("total_devices"), status.get("idle_devices"),
+        expected_devices, allow_busy,
+    )
+    check_gpu_safety(expected_devices, allow_busy)
     log("new Worker status: devices total=%d idle=%d, no active sandboxes"
         % (status.get("total_devices"), status.get("idle_devices")))
 
@@ -713,6 +817,16 @@ def main(argv=None):
     parser.add_argument("--backup-dir", type=Path, default=None,
                         help="backup directory (default /var/backups/neu-box/...)")
     parser.add_argument("--expected-devices", type=int, default=4)
+    parser.add_argument(
+        "--allow-busy-devices", action="store_true",
+        help=(
+            "relax only the idle-device count: total must still be the expected "
+            "count and at least one device must be idle. Also require every GPU "
+            "memory.used <= 200 MiB and no nvidia-smi compute processes; the "
+            "existing business containers must have no GPU request/privileged "
+            "NVIDIA mount. Task/acquire/sandbox/cgroup checks are unchanged"
+        ),
+    )
     parser.add_argument("--expected-containers", type=int, default=5)
     parser.add_argument("--timeout", type=int, default=120)
     parser.add_argument("--skip-old-deployment-copy", action="store_true",
@@ -741,8 +855,14 @@ def main(argv=None):
         log("old deployment: %s -> %s" % (OLD_ROOT, paths["resolved"]))
         log("old unit: %s (active=%s enabled=%s)"
             % (paths["unit"], paths["active"], paths["enabled"]))
-        status = check_idle(port, database, args.expected_devices)
+        status = check_idle(
+            port, database, args.expected_devices, args.allow_busy_devices,
+        )
         docker = docker_snapshot(args.expected_containers)
+        if args.allow_busy_devices:
+            check_business_containers_do_not_request_gpus(
+                docker["containers"].keys(),
+            )
         log("Docker: pid=%s containers=%d"
             % (docker["docker_pid"], len(docker["containers"])))
 
@@ -780,7 +900,7 @@ def main(argv=None):
         setup_new(args)
         after = docker_snapshot(args.expected_containers)
         compare_docker(docker, after)
-        post_status(port, args.expected_devices)
+        post_status(port, args.expected_devices, args.allow_busy_devices)
         log("")
         log("MIGRATION COMPLETE")
         log("Backup: " + str(backup))
