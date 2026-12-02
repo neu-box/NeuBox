@@ -197,6 +197,25 @@ sudo python3 /tmp/neubox-migrate-gpu.py --apply --allow-busy-devices \
 现有 5 个业务容器没有 Docker GPU device request、没有 privileged、没有显式
 `/dev/nvidia*` 挂载。任务/acquire/沙盒/cgroup 检查不会放宽。
 
+如果 busy 卡上确实有**独立的宿主训练进程**（不是 NeuBox 租约、不是容器），且必须
+保留它们，可再显式加 `--preserve-host-gpu-jobs`（必须与
+`--allow-busy-devices` 同时指定）：
+
+```bash
+python3 /tmp/neubox-migrate-gpu.py --allow-busy-devices \
+    --preserve-host-gpu-jobs --deb ./neubox-nvidia_<version>_amd64.deb
+sudo python3 /tmp/neubox-migrate-gpu.py --apply --allow-busy-devices \
+    --preserve-host-gpu-jobs --deb ./neubox-nvidia_<version>_amd64.deb
+```
+
+它用“逐个 GPU compute PID 证明归属”替代 `memory.used<=200/无 compute-app`：
+每个 PID 必须与 PID 1 同一 mount namespace、cgroup 不含
+`neu-box-worker.service`/`neuboxd.service`/`sandbox_` 前缀、进程非僵尸且
+`/proc/<pid>/stat` 的 starttime 可读。任何容器或归属未知的 GPU PID 都会拒绝；
+快照写入备份目录的 `gpu-jobs.json`，迁移后复核同 PID 的 starttime/cgroup/mnt ns。
+自然结束的 PID 记录为“已结束，不声称未受影响”，不会 kill/move 进程。默认仍要求
+4 张卡全部空闲；`--allow-busy-devices` 单独使用时仍是“低显存且无 GPU 计算进程”。
+
 `--apply` 只在 root 下执行，顺序固定：
 
 1. 校验 Ubuntu 20.04/amd64/glibc 2.31、kernel/cgroup v2/BTF、包名/架构、旧部署

@@ -328,7 +328,137 @@ def require_device_baseline(total, idle, expected, allow_busy):
         % (total, idle, "yes" if allow_busy else "no"))
 
 
-def check_gpu_safety(expected_devices, allow_busy):
+def _host_mnt_ns():
+    return os.stat("/proc/1/ns/mnt").st_ino
+
+
+def _proc_mnt_ns(pid):
+    return os.stat("/proc/%d/ns/mnt" % pid).st_ino
+
+
+def _proc_cgroup(pid):
+    return Path("/proc/%d/cgroup" % pid).read_text(encoding="utf-8")
+
+
+def _proc_starttime_state(pid):
+    text = Path("/proc/%d/stat" % pid).read_text(encoding="utf-8")
+    closing = text.rfind(")")
+    if closing < 0:
+        raise MigrationError("cannot parse /proc/%d/stat" % pid)
+    fields = text[closing + 2:].split()
+    # field 3 is state, field 22 is starttime; after comm the slice starts at 3.
+    if len(fields) < 20:
+        raise MigrationError("short /proc/%d/stat" % pid)
+    state = fields[0]
+    starttime = int(fields[19])
+    return state, starttime
+
+
+def _proc_comm(pid):
+    try:
+        return Path("/proc/%d/comm" % pid).read_text(encoding="utf-8").strip()
+    except OSError:
+        return "?"
+
+
+def inspect_host_gpu_jobs(pids):
+    """Prove every GPU compute PID is an independent host process.
+
+    The only accepted shape is: same mount namespace as PID 1, and a cgroup
+    with no old/new Worker unit and no sandbox prefix.  Any container process,
+    unknown ownership, unreadable starttime, or Worker-owned process is a hard
+    refusal.  No PID is signalled or moved.
+    """
+    host_mnt = _host_mnt_ns()
+    snapshots = {}
+    for raw in pids:
+        try:
+            pid = int(str(raw).strip())
+        except (TypeError, ValueError) as exc:
+            raise MigrationError("invalid GPU compute PID: %r" % (raw,)) from exc
+        if pid <= 1:
+            raise MigrationError("refusing GPU compute PID %d" % pid)
+        if not Path("/proc/%d" % pid).is_dir():
+            raise MigrationError(
+                "GPU compute PID %d disappeared before ownership proof" % pid
+            )
+        try:
+            state, starttime = _proc_starttime_state(pid)
+            cgroup = _proc_cgroup(pid)
+            mnt_ns = _proc_mnt_ns(pid)
+        except (OSError, ValueError) as exc:
+            raise MigrationError(
+                "cannot prove GPU compute PID %d: %s" % (pid, exc)
+            ) from exc
+        if state == "Z":
+            raise MigrationError("GPU compute PID %d is a zombie, not live" % pid)
+        if mnt_ns != host_mnt:
+            raise MigrationError(
+                "GPU compute PID %d is not in the host mount namespace "
+                "(mnt_ns=%s host=%s); refusing container/unknown ownership"
+                % (pid, mnt_ns, host_mnt)
+            )
+        for marker in ("sandbox_", "neu-box-worker.service", "neuboxd.service"):
+            if marker in cgroup:
+                raise MigrationError(
+                    "GPU compute PID %d belongs to %s (cgroup=%r); refusing"
+                    % (pid, marker, cgroup.strip())
+                )
+        snapshots[str(pid)] = {
+            "pid": pid,
+            "comm": _proc_comm(pid),
+            "state": state,
+            "starttime": starttime,
+            "cgroup": cgroup,
+            "mnt_ns": mnt_ns,
+            "host_mnt_ns": host_mnt,
+        }
+        log("preserved host GPU job: pid=%d comm=%s starttime=%d cgroup=%s"
+            % (pid, snapshots[str(pid)]["comm"], starttime, cgroup.strip()))
+    return snapshots
+
+
+def verify_preserved_host_gpu_jobs(snapshots):
+    if not snapshots:
+        return
+    for raw, expected in sorted(snapshots.items(), key=lambda item: int(item[0])):
+        pid = int(raw)
+        if not Path("/proc/%d" % pid).is_dir():
+            log("preserved host GPU job pid=%d ended naturally during migration; "
+                "not claiming it was unaffected" % pid)
+            continue
+        try:
+            state, starttime = _proc_starttime_state(pid)
+            cgroup = _proc_cgroup(pid)
+            mnt_ns = _proc_mnt_ns(pid)
+        except (OSError, ValueError) as exc:
+            raise MigrationError(
+                "cannot re-read preserved GPU job PID %d: %s" % (pid, exc)
+            ) from exc
+        if state == "Z":
+            log("preserved host GPU job pid=%d is now a zombie/ended; not claiming "
+                "it was unaffected" % pid)
+            continue
+        if starttime != expected["starttime"]:
+            raise MigrationError(
+                "preserved GPU job PID %d was reused (starttime %d -> %d)"
+                % (pid, expected["starttime"], starttime)
+            )
+        if cgroup != expected["cgroup"]:
+            raise MigrationError(
+                "preserved GPU job PID %d cgroup changed: %r -> %r"
+                % (pid, expected["cgroup"], cgroup)
+            )
+        if mnt_ns != expected["mnt_ns"]:
+            raise MigrationError(
+                "preserved GPU job PID %d mount namespace changed: %s -> %s"
+                % (pid, expected["mnt_ns"], mnt_ns)
+            )
+        log("verified preserved host GPU job: pid=%d starttime=%d cgroup=%s"
+            % (pid, starttime, cgroup.strip()))
+
+
+def check_gpu_safety(expected_devices, allow_busy, preserve_host_jobs):
     """Cross-check nvidia-smi; with busy devices require low memory and no procs."""
     inventory = run(
         ["nvidia-smi", "--query-gpu=index", "--format=csv,noheader"],
@@ -343,7 +473,7 @@ def check_gpu_safety(expected_devices, allow_busy):
             % (observed, expected_devices)
         )
 
-    if allow_busy:
+    if allow_busy and not preserve_host_jobs:
         memory = run(
             ["nvidia-smi", "--query-gpu=memory.used",
              "--format=csv,noheader,nounits"],
@@ -386,9 +516,12 @@ def check_gpu_safety(expected_devices, allow_busy):
         )
     busy = [line.strip() for line in apps.stdout.splitlines() if line.strip()]
     if busy:
+        if preserve_host_jobs:
+            return inspect_host_gpu_jobs(busy)
         raise MigrationError(
             "GPU compute processes still present; refusing migration: %s" % busy
         )
+    return {}
 
 
 def check_business_containers_do_not_request_gpus(container_ids):
@@ -430,7 +563,7 @@ def check_business_containers_do_not_request_gpus(container_ids):
     log("business containers: no GPU device request/privileged NVIDIA mount")
 
 
-def check_idle(port, database, expected_devices, allow_busy):
+def check_idle(port, database, expected_devices, allow_busy, preserve_host_jobs):
     # 0.4.1 predates the current maintenance payload.  Its health response
     # (worker/API 2/schema 3) plus /status active_sandboxes, SQLite task/sandbox
     # tables, old cgroups and nvidia-smi are the explicit idle contract.  Do
@@ -481,10 +614,12 @@ def check_idle(port, database, expected_devices, allow_busy):
             "old sandbox cgroups/state still exist: cgroups=%s states=%s"
             % ([str(path) for path in cgroups], [str(path) for path in states])
         )
-    check_gpu_safety(expected_devices, allow_busy)
+    gpu_jobs = check_gpu_safety(
+        expected_devices, allow_busy, preserve_host_jobs,
+    )
     log("idle: health worker/API2, active_sandboxes=0, DB/cgroups clean, "
         "GPUs=%d" % expected_devices)
-    return status
+    return status, gpu_jobs
 
 
 def docker_snapshot(expected_containers):
@@ -522,7 +657,7 @@ def docker_snapshot(expected_containers):
     return {"docker_pid": docker_pid, "containers": containers}
 
 
-def backup_state(args, paths, status, docker):
+def backup_state(args, paths, status, docker, gpu_jobs):
     stamp = datetime.datetime.now(datetime.timezone.utc).strftime("%Y%m%dT%H%M%SZ")
     backup = args.backup_dir or Path(
         "/var/backups/neu-box/manual-migration-" + stamp
@@ -570,6 +705,7 @@ def backup_state(args, paths, status, docker):
         "old_unit_enabled": paths["enabled"],
         "worker_status": status,
         "docker": docker,
+        "gpu_jobs": gpu_jobs,
         "database": str(database),
         "config": str(CONFIG),
         "runtime_config": str(RUNTIME_CONFIG) if RUNTIME_CONFIG.is_file() else None,
@@ -577,6 +713,10 @@ def backup_state(args, paths, status, docker):
     }
     (backup / "metadata.json").write_text(
         json.dumps(metadata, ensure_ascii=False, indent=2) + "\n",
+        encoding="utf-8",
+    )
+    (backup / "gpu-jobs.json").write_text(
+        json.dumps(gpu_jobs, ensure_ascii=False, indent=2) + "\n",
         encoding="utf-8",
     )
     log("backup: " + str(backup))
@@ -772,7 +912,7 @@ def setup_new(args):
     log("new Worker resumed after Docker reload")
 
 
-def post_status(port, expected_devices, allow_busy):
+def post_status(port, expected_devices, allow_busy, preserve_host_jobs, gpu_jobs):
     status = http_json("http://127.0.0.1:%d/status" % port)
     maintenance = status.get("maintenance")
     if not isinstance(maintenance, dict):
@@ -788,7 +928,10 @@ def post_status(port, expected_devices, allow_busy):
         status.get("total_devices"), status.get("idle_devices"),
         expected_devices, allow_busy,
     )
-    check_gpu_safety(expected_devices, allow_busy)
+    if preserve_host_jobs:
+        verify_preserved_host_gpu_jobs(gpu_jobs)
+    else:
+        check_gpu_safety(expected_devices, allow_busy, False)
     log("new Worker status: devices total=%d idle=%d, no active sandboxes"
         % (status.get("total_devices"), status.get("idle_devices")))
 
@@ -818,6 +961,17 @@ def main(argv=None):
                         help="backup directory (default /var/backups/neu-box/...)")
     parser.add_argument("--expected-devices", type=int, default=4)
     parser.add_argument(
+        "--preserve-host-gpu-jobs", action="store_true",
+        help=(
+            "requires --allow-busy-devices. Replace the <=200 MiB/no-compute "
+            "constraint with proof that every GPU compute PID is an independent "
+            "host process: same mnt ns as PID 1, cgroup without old/new Worker "
+            "unit or sandbox prefix, readable live starttime. Snapshots are "
+            "written to backup/gpu-jobs.json and verified after migration; no "
+            "PID is signalled or moved"
+        ),
+    )
+    parser.add_argument(
         "--allow-busy-devices", action="store_true",
         help=(
             "relax only the idle-device count: total must still be the expected "
@@ -838,6 +992,8 @@ def main(argv=None):
         parser.error("--apply must run as root")
     if args.timeout <= 0:
         parser.error("--timeout must be positive")
+    if args.preserve_host_gpu_jobs and not args.allow_busy_devices:
+        parser.error("--preserve-host-gpu-jobs requires --allow-busy-devices")
 
     try:
         check_host(args.expected_devices)
@@ -855,8 +1011,9 @@ def main(argv=None):
         log("old deployment: %s -> %s" % (OLD_ROOT, paths["resolved"]))
         log("old unit: %s (active=%s enabled=%s)"
             % (paths["unit"], paths["active"], paths["enabled"]))
-        status = check_idle(
+        status, gpu_jobs = check_idle(
             port, database, args.expected_devices, args.allow_busy_devices,
+            args.preserve_host_gpu_jobs,
         )
         docker = docker_snapshot(args.expected_containers)
         if args.allow_busy_devices:
@@ -872,7 +1029,7 @@ def main(argv=None):
             log("Re-run with sudo and --apply to perform the migration.")
             return 0
 
-        backup = backup_state(args, paths, status, docker)
+        backup = backup_state(args, paths, status, docker, gpu_jobs)
         try:
             stop_old(paths)
             cleanup_old(paths)
@@ -900,7 +1057,10 @@ def main(argv=None):
         setup_new(args)
         after = docker_snapshot(args.expected_containers)
         compare_docker(docker, after)
-        post_status(port, args.expected_devices, args.allow_busy_devices)
+        post_status(
+            port, args.expected_devices, args.allow_busy_devices,
+            args.preserve_host_gpu_jobs, gpu_jobs,
+        )
         log("")
         log("MIGRATION COMPLETE")
         log("Backup: " + str(backup))

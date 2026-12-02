@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import importlib.util
+import os
 import types
 from pathlib import Path
 
@@ -129,7 +130,7 @@ def _fake_smi(monkeypatch, *, memory="0\n0\n0\n0\n", apps="", inventory="0\n1\n2
 
 def test_busy_device_safety_accepts_low_memory_and_no_compute_processes(monkeypatch):
     calls = _fake_smi(monkeypatch)
-    migration.check_gpu_safety(4, True)
+    migration.check_gpu_safety(4, True, False)
     assert any("memory.used" in " ".join(call) for call in calls)
     assert any("compute-apps" in " ".join(call) for call in calls)
 
@@ -137,11 +138,106 @@ def test_busy_device_safety_accepts_low_memory_and_no_compute_processes(monkeypa
 def test_busy_device_safety_rejects_high_memory_or_compute_processes(monkeypatch):
     _fake_smi(monkeypatch, memory="0\n0\n250\n0\n")
     with pytest.raises(migration.MigrationError, match="memory.used"):
-        migration.check_gpu_safety(4, True)
+        migration.check_gpu_safety(4, True, False)
 
     _fake_smi(monkeypatch, apps="12345\n")
     with pytest.raises(migration.MigrationError, match="compute processes"):
-        migration.check_gpu_safety(4, False)
+        migration.check_gpu_safety(4, False, False)
+
+
+def test_preserve_host_jobs_skips_memory_and_returns_snapshots(monkeypatch):
+    calls = _fake_smi(monkeypatch, apps="992039\n992040\n")
+    expected = {"992039": {"pid": 992039}, "992040": {"pid": 992040}}
+    monkeypatch.setattr(
+        migration, "inspect_host_gpu_jobs", lambda pids: expected,
+    )
+    assert migration.check_gpu_safety(4, True, True) == expected
+    assert not any("memory.used" in " ".join(call) for call in calls)
+
+
+def test_inspect_host_gpu_jobs_accepts_only_host_ssh_cgroup(monkeypatch):
+    pid = str(os.getpid())
+    monkeypatch.setattr(migration, "_host_mnt_ns", lambda: 100)
+    monkeypatch.setattr(migration, "_proc_mnt_ns", lambda _pid: 100)
+    monkeypatch.setattr(
+        migration, "_proc_cgroup",
+        lambda _pid: "0::/system.slice/ssh.service\n",
+    )
+    monkeypatch.setattr(migration, "_proc_starttime_state", lambda _pid: ("S", 12345))
+    monkeypatch.setattr(migration, "_proc_comm", lambda _pid: "python3")
+    snapshots = migration.inspect_host_gpu_jobs([pid])
+    assert snapshots[pid]["starttime"] == 12345
+    assert snapshots[pid]["cgroup"].strip() == "0::/system.slice/ssh.service"
+
+    monkeypatch.setattr(migration, "_proc_mnt_ns", lambda _pid: 200)
+    with pytest.raises(migration.MigrationError, match="host mount namespace"):
+        migration.inspect_host_gpu_jobs([pid])
+
+    monkeypatch.setattr(migration, "_proc_mnt_ns", lambda _pid: 100)
+    monkeypatch.setattr(
+        migration, "_proc_cgroup", lambda _pid: "0::/sandbox_x\n",
+    )
+    with pytest.raises(migration.MigrationError, match="sandbox_"):
+        migration.inspect_host_gpu_jobs([pid])
+
+    monkeypatch.setattr(
+        migration, "_proc_cgroup",
+        lambda _pid: "0::/system.slice/neuboxd.service\n",
+    )
+    with pytest.raises(migration.MigrationError, match="neuboxd.service"):
+        migration.inspect_host_gpu_jobs([pid])
+
+    monkeypatch.setattr(
+        migration, "_proc_cgroup",
+        lambda _pid: "0::/system.slice/ssh.service\n",
+    )
+
+    def unreadable(_pid):
+        raise OSError("gone")
+
+    monkeypatch.setattr(migration, "_proc_starttime_state", unreadable)
+    with pytest.raises(migration.MigrationError, match="cannot prove"):
+        migration.inspect_host_gpu_jobs([pid])
+
+
+def test_verify_preserved_jobs_checks_starttime_cgroup_and_allows_ended(monkeypatch):
+    pid = str(os.getpid())
+    snapshot = {
+        pid: {"starttime": 12345, "cgroup": "0::/system.slice/ssh.service\n",
+              "mnt_ns": 100},
+    }
+    monkeypatch.setattr(migration, "_proc_starttime_state", lambda _pid: ("S", 12345))
+    monkeypatch.setattr(
+        migration, "_proc_cgroup",
+        lambda _pid: "0::/system.slice/ssh.service\n",
+    )
+    monkeypatch.setattr(migration, "_proc_mnt_ns", lambda _pid: 100)
+    migration.verify_preserved_host_gpu_jobs(snapshot)
+
+    monkeypatch.setattr(migration, "_proc_starttime_state", lambda _pid: ("S", 12346))
+    with pytest.raises(migration.MigrationError, match="was reused"):
+        migration.verify_preserved_host_gpu_jobs(snapshot)
+
+    monkeypatch.setattr(migration, "_proc_starttime_state", lambda _pid: ("S", 12345))
+    monkeypatch.setattr(
+        migration, "_proc_cgroup",
+        lambda _pid: "0::/system.slice/other.service\n",
+    )
+    with pytest.raises(migration.MigrationError, match="cgroup changed"):
+        migration.verify_preserved_host_gpu_jobs(snapshot)
+
+    # A PID that no longer exists is recorded as naturally ended, not as unaffected.
+    migration.verify_preserved_host_gpu_jobs({
+        "99999999": {"starttime": 1, "cgroup": "x", "mnt_ns": 1},
+    })
+
+
+def test_preserve_flag_requires_allow_busy():
+    with pytest.raises(SystemExit) as failure:
+        migration.main([
+            "--preserve-host-gpu-jobs", "--deb", "/tmp/neubox.deb",
+        ])
+    assert failure.value.code == 2
 
 
 def test_business_container_guard_rejects_gpu_requests_and_privileged(monkeypatch):
@@ -180,6 +276,7 @@ def test_script_matches_the_old_worker_idle_contract():
     assert "bpftool not found" in source
     assert "bpftool cgroup show failed" in source
     assert "--allow-busy-devices" in source
+    assert "--preserve-host-gpu-jobs" in source
 
 
 def test_move_old_root_preserves_releases_and_hides_the_stable_symlink(
