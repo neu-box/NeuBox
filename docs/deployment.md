@@ -36,6 +36,11 @@ sudo neubox node update ./neubox-<profile>-latest.<arch>.rpm
 
 `pause` 是升级前必须执行的停服路径：排空任务和沙盒、备份数据库和配置、清理旧 BPF pins 后停止 Worker；`setup` 是唯一启动路径：迁移旧配置和 SQLite schema，加载新版 BPF，`/healthz` 通过后恢复调度。启动和停止统一走 `neubox node setup` / `pause`，只读观察使用 `systemctl status`、`journalctl`；等待超时可用 `--timeout <秒>` 调整。
 
+本机维护命令对 Worker 的 HTTP 请求固定直连 `127.0.0.1`，不经过
+`HTTP_PROXY` / `HTTPS_PROXY` 等代理。旧版本维护程序尚未包含此修复时，迁移进程
+可设置 `NO_PROXY=*` 和 `no_proxy=*`，避免本机请求被代理转发；这不会修改
+Worker 服务的代理配置。
+
 ### 从 `neuboxd` 包名迁移到 `neubox`（一次性，人工）
 
 包名从 `neuboxd` 改成了 `neubox`（守护进程、服务与私有目录仍叫 `neuboxd`）。

@@ -28,7 +28,10 @@ def request_worker(port: int, path: str, method: str = "GET", timeout: float = 5
     request = urllib.request.Request(
         f"http://127.0.0.1:{port}{path}", method=method,
     )
-    with urllib.request.urlopen(request, timeout=timeout) as response:
+    # Maintenance always targets this machine. Proxy variables may come from
+    # the operator's shell or worker.env and must not route these requests away.
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    with opener.open(request, timeout=timeout) as response:
         return json.load(response)
 
 
