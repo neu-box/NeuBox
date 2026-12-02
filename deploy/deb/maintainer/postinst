@@ -1,0 +1,24 @@
+#!/bin/sh
+# Deliberately do not enable or start the service.  Database/config migration
+# and Docker runtime registration belong to `neubox node setup`.
+set -e
+
+if [ "${1:-}" = "configure" ]; then
+    if command -v systemctl >/dev/null 2>&1; then
+        systemctl daemon-reload >/dev/null 2>&1 || :
+    fi
+    cat <<'EOF'
+
+================================================================
+ Neu Box 安装完成（DEB）
+----------------------------------------------------------------
+ 配置  /etc/neu-box/worker.env（conffile，升级时保留现有配置）
+ 启用  sudo neubox node setup
+ 验收  sudo neubox node test
+ 升级  sudo neubox node update <新包.deb>（日常更新，无需手改版本号）
+ 文档  /usr/share/doc/neubox/DEPLOYMENT.md
+================================================================
+EOF
+fi
+
+exit 0

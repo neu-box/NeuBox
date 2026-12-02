@@ -77,13 +77,16 @@ Neu Box 由本仓库和 WebUI 仓库组成：
 ### 安装节点组件
 
 从 [GitHub Releases](https://github.com/neu-box/NeuBox/releases) 下载与目标机器
-架构匹配的 `neubox` RPM（包名 `neubox`，文件名带默认配置 profile）包含 Worker、
-client 和 runtime。`<profile>` 是 `nvidia`（缺省）或 `ascend`：两者程序完全相同，
-只有出厂默认配置不同：
+架构匹配的 `neubox` 包（RPM 或 DEB，包名都是 `neubox`，文件名带默认配置
+profile）包含 Worker、client 和 runtime。`<profile>` 是 `nvidia`（缺省）或
+`ascend`：两者程序完全相同，只有出厂默认配置不同：
 
 ```bash
+# RPM（RHEL 系）
 sudo dnf install ./neubox-<profile>-<version>-<release>.<arch>.rpm
-sudoedit /etc/neu-box/worker.env  # RPM 已提供默认配置；按节点需要修改
+# DEB（Debian/Ubuntu；详细步骤见 docs/debian.md）
+sudo apt-get install -y ./neubox-<profile>_<version>-<release>_amd64.deb
+sudoedit /etc/neu-box/worker.env  # 包已提供默认配置；按节点需要修改
 sudo neubox node setup
 curl -fsS http://127.0.0.1:59075/healthz
 # 维护窗口内运行验收
@@ -260,6 +263,9 @@ uv sync --frozen --all-groups
 
 # 构建当前架构 RPM（输出到 dist/rpm）
 uv run --frozen --group build deploy/build_release.py
+
+# 构建当前架构 DEB（输出到 dist/deb；Ubuntu 20.04 用私有 prefix + 静态 libbpf）
+uv run --frozen --group build deploy/build_release.py --format deb
 ```
 
 构建原生沙盒还需要 GNU Make、C++17 编译器、支持 BPF target 的
@@ -270,7 +276,7 @@ binutils，详见
 实机验收套件在 `tests/deployment/`：pytest 写的，覆盖
 基本盘、单卡、多卡、调度、容器、client、脚本提交、收尸和停机
 维护。执行顺序是不碰卡的在前，会停/起 Worker 的维护组独占最后。各组使用 fixture
-检查前置条件；缺少可选 Docker 时跳过容器用例，核心前置缺失时报错。它被打成 PyInstaller onedir 产物随 RPM
+检查前置条件；缺少可选 Docker 时跳过容器用例，核心前置缺失时报错。它被打成 PyInstaller onedir 产物随 RPM/DEB
 安装到 `/usr/libexec/neu-box/tests/`，对已部署的 Worker 用
 `neubox node test` 运行。它会创建真实任务、占用设备、起真实容器，还会重启
 Worker，应在维护窗口以 root 执行。
@@ -289,7 +295,7 @@ src/neu_box/          Worker 应用、任务执行、沙盒与设备管理
 native/client/        Go 命令行客户端
 native/runtime/       Go OCI runtime、登记 hook 与厂商驱动处理程序
 native/sandbox/       C++17 沙盒 CLI、libbpf 用户态实现与 BPF 源码
-deploy/               RPM 构建、配置和 systemd unit
+deploy/               RPM/DEB 构建、配置和 systemd unit
 docs/                 API、部署、配置、测试与数据库迁移文档
 thirds/webui/         WebUI submodule
 ```
@@ -299,6 +305,7 @@ thirds/webui/         WebUI submodule
 | 文档 | 内容 |
 |---|---|
 | [部署与升级手册](docs/deployment.md) | RPM 安装、升级、权限与日志 |
+| [Debian/Ubuntu 手册](docs/debian.md) | DEB 安装、升级、静态 libbpf 构建与旧 /opt 迁移 |
 | [提交接口设计](docs/submit-interface-design.md) | 终端、容器与 submit 的交互约定 |
 | [Worker 配置](docs/configuration.md) | `worker.env` 变量、旧键迁移与生效方式 |
 | [Worker 测试](docs/testing.md) | 单元、集成、native 与发布前测试 |
@@ -312,14 +319,17 @@ thirds/webui/         WebUI submodule
 
 - `__version__`（`src/neu_box/__init__.py`）是低频展示信息，构建时注入客户端
 - `API_VERSION` 与数据库 schema 版本是真正的兼容性依据
-- 构建入口为 `deploy/build_release.py`，产物写入 `dist/rpm/`
-- RPM Release 默认自动生成 UTC 构建标识，无需手工改号；`--release` 用于复现
-- 产物包含带构建号的包和一份 `neubox-<profile>-latest.<arch>.rpm` 稳定别名
+- 构建入口为 `deploy/build_release.py --format rpm|deb`（缺省 rpm）；产物分别写入
+  `dist/rpm/` 或 `dist/deb/`
+- Release/revision 默认自动生成 UTC 构建标识，无需手工改号；`--release` 用于复现
+- 产物包含带构建号的包和一份稳定别名（RPM 为
+  `neubox-<profile>-latest.<arch>.rpm`，DEB 为
+  `neubox-<profile>-latest_<arch>.deb`）
 - 默认配置 profile 用 `--profile nvidia|ascend` 选择（缺省 `nvidia`），
   Worker/runtime 两份默认模板成对装进包；包名都是 `neubox`，不能并装
 - 构建不会因为 Worker、客户端与 RPM 展示版本不同而拒绝工作；`manifest.json`
   记录实际值用于排错
-- GitHub Release 使用 `v<version>` tag，并为每个架构、每个 profile 各发布一个 RPM
+- GitHub Release 使用 `v<version>` tag，并为每个架构、每个 profile 各发布 RPM/DEB
 
 ## 参与项目
 

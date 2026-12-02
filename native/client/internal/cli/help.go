@@ -67,7 +67,7 @@ SH
     neubox node status                     节点组件、服务与维护模式概览
     neubox node setup                      配置 runtime 与 Docker、迁移数据库、启动 Worker
     neubox node pause / resume             停服（排空→备份→清理）／恢复调度
-    neubox node update <package.rpm>       日常升级：暂停 → 安装或重装 → setup 并健康检查
+    neubox node update <package.rpm|deb>   日常升级：暂停 → 安装或重装 → setup 并健康检查
     neubox node db / sandbox / test        数据库、设备沙盒与实机验收
 
 常用选项:
@@ -153,8 +153,8 @@ submit 选项:
     setup/pause/resume/db/sandbox/test 由 neuboxd 随包发布的隐藏维护模式执行，
     它是独立短进程，不启动后台服务、不提供远程管理员接口；--config 可写在
     动作前或后，默认 /etc/neu-box/worker.env。
-    日常升级用 neubox node update <package.rpm>：暂停旧 Worker → 安装或同版本
-    重装 → 用新程序 setup 并健康检查。本机尚未安装时用 dnf install 装第一次。
+    日常升级用 neubox node update <package.rpm|deb>：暂停旧 Worker → 安装或同版本
+    重装 → 用新程序 setup 并健康检查。本机尚未安装时用 dnf/apt install 装第一次。
     旧包名 neuboxd 的节点不能直接改名升级，node update 会在停服前拒绝并提示
     按部署手册做一次性人工迁移。
     目前只有 status 支持 --json；其他 node 动作会明确拒绝而不是输出伪 JSON。
@@ -177,7 +177,7 @@ func (a *app) printNodeHelp() {
     neubox node db <status|migrate|check|backup|restore> [--input FILE]
     neubox node sandbox <参数...>         native sandbox 管理命令
     neubox node test [pytest 参数...]    部署后实机验收套件
-    neubox node update [--timeout N] [--skip-pause] <package.rpm>
+    neubox node update [--timeout N] [--skip-pause] <package.rpm|deb>
                                         暂停 → 安装或重装 → setup 并健康检查
 
 全局选项（可写在动作前或后）:
@@ -188,7 +188,7 @@ func (a *app) printNodeHelp() {
 需要 root 的动作请自己加 sudo；客户端不会自动提权。node 命令不会访问
 NEU_BOX_URL 指向的远端节点。
 
-首次安装时 neubox 尚不存在，先用 dnf install 安装 neubox RPM，再用
+首次安装时 neubox 尚不存在，先用 dnf/apt install 安装 neubox 包（RPM 或 DEB），再用
 neubox node setup 启动。日常升级用 neubox node update，不需要手改版本号。
 `)
 }

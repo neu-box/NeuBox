@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Build one RPM containing the Worker, client, and OCI runtime."""
+"""Build one RPM or DEB containing the Worker, client, and OCI runtime."""
 
 from __future__ import annotations
 
@@ -159,15 +159,33 @@ def _require_pidfd_open() -> None:
         )
 
 
-def _build_native(build_dir: Path) -> None:
+def _build_native(
+    build_dir: Path, static_libbpf: Path | None,
+    libbpf_uapi_dir: Path | None,
+) -> None:
     shutil.rmtree(build_dir, ignore_errors=True)
-    _run([
+    command = [
         "make",
         "-C", str(ROOT / "native" / "sandbox"),
         f"BUILD_DIR={build_dir}",
-        "all",
-        "test",
-    ])
+    ]
+    if static_libbpf is not None:
+        # Link libbpf.a into the helper.  The BPF object and its program/map
+        # layout are unchanged; this only removes libbpf.so from NEEDED so a
+        # glibc 2.31 / libbpf0 host can run a libbpf 1.x helper.
+        command.append(f"LIBBPF_STATIC_LIB={static_libbpf}")
+    environment = os.environ.copy()
+    if libbpf_uapi_dir is not None:
+        # Ubuntu 20.04's /usr/include/linux/bpf.h predates the enum used by
+        # libbpf 1.8's bpf/libbpf.h.  Put the matching libbpf source UAPI
+        # headers first for the C++ user-space compile.  This is a build
+        # include path only: the BPF target rule does not use CPPFLAGS, and
+        # the BPF source/policy/layout are untouched.
+        previous = environment.get("CPPFLAGS", "").strip()
+        prefix = f"-I{libbpf_uapi_dir}"
+        environment["CPPFLAGS"] = f"{prefix} {previous}".strip()
+    command.extend(["all", "test"])
+    _run(command, env=environment)
 
 
 def _build_worker(dist_dir: Path, work_dir: Path) -> None:
@@ -223,16 +241,113 @@ def _build_deployment_tests(dist_dir: Path, work_dir: Path) -> None:
     _run([str(entry), "--self-check"])
 
 
+def _pkg_config(*arguments: str) -> str:
+    result = subprocess.run(
+        ["pkg-config", *arguments],
+        capture_output=True, text=True, check=False, env=os.environ,
+    )
+    if result.returncode != 0:
+        raise SystemExit(
+            "pkg-config " + " ".join(arguments) + " failed: "
+            + (result.stderr or result.stdout).strip()
+        )
+    return result.stdout.strip()
+
+
+def _libbpf_uapi(args: argparse.Namespace) -> Path | None:
+    explicit = args.libbpf_uapi_dir or os.environ.get(
+        "NEU_BOX_LIBBPF_UAPI_DIR",
+    )
+    if not explicit:
+        return None
+    path = Path(explicit).expanduser().resolve()
+    if not (path / "linux" / "bpf.h").is_file():
+        raise SystemExit(
+            "libbpf UAPI include directory must contain linux/bpf.h: "
+            f"{path}"
+        )
+    print(f"info: libbpf UAPI include path {path}", flush=True)
+    return path
+
+
+def _static_libbpf(args: argparse.Namespace) -> Path:
+    explicit = args.libbpf_static_lib or os.environ.get(
+        "NEU_BOX_LIBBPF_STATIC",
+    )
+    if explicit:
+        path = Path(explicit).expanduser().resolve()
+        if not path.is_file():
+            raise SystemExit(f"libbpf static archive does not exist: {path}")
+        return path
+    libdir = _pkg_config("--variable=libdir", "libbpf")
+    candidate = Path(libdir) / "libbpf.a"
+    if candidate.is_file():
+        return candidate.resolve()
+    raise SystemExit(
+        "static libbpf requested but libbpf.a was not found. Pass "
+        "--libbpf-static-lib /path/to/libbpf.a (or set "
+        "NEU_BOX_LIBBPF_STATIC) and make PKG_CONFIG_PATH point at the "
+        "private libbpf prefix. Use --libbpf dynamic only when the target "
+        "distribution provides libbpf1."
+    )
+
+
 def main() -> int:
     _require_pidfd_open()
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--output-dir", default=str(ROOT / "dist" / "rpm"))
+    parser.add_argument(
+        "--format",
+        choices=("rpm", "deb"),
+        default="rpm",
+        help=(
+            "package format (default: rpm). deb is intended for "
+            "Debian/Ubuntu and defaults to a statically linked libbpf"
+        ),
+    )
+    parser.add_argument(
+        "--output-dir",
+        default=None,
+        help="artifact directory (default: dist/rpm for rpm, dist/deb for deb)",
+    )
+    parser.add_argument(
+        "--libbpf",
+        choices=("auto", "dynamic", "static"),
+        default="auto",
+        help=(
+            "native sandbox libbpf link mode. auto selects dynamic for rpm "
+            "(existing RPM behavior) and static for deb (Ubuntu 20.04 safe). "
+            "static requires libbpf.a; dynamic requires libbpf1 on the target"
+        ),
+    )
+    parser.add_argument(
+        "--libbpf-uapi-dir",
+        default=None,
+        metavar="DIR",
+        help=(
+            "directory containing linux/bpf.h from the libbpf 1.x source "
+            "(default: NEU_BOX_LIBBPF_UAPI_DIR). Needed on Ubuntu 20.04 when "
+            "its system UAPI headers are older than libbpf's bpf/libbpf.h; "
+            "this only changes the C++ include path, not the BPF source/layout"
+        ),
+    )
+    parser.add_argument(
+        "--libbpf-static-lib",
+        "--static-libbpf",
+        dest="libbpf_static_lib",
+        default=None,
+        metavar="LIBBPF_A",
+        help=(
+            "path to libbpf.a (default: NEU_BOX_LIBBPF_STATIC or "
+            "pkg-config --variable=libdir libbpf + /libbpf.a). "
+            "--static-libbpf is an alias"
+        ),
+    )
     parser.add_argument(
         "--release",
         default=None,
         help=(
-            "RPM release 标识；默认自动生成一个 UTC 构建标识（同一次构建只生成"
-            "一次并透传给打包）。显式指定用于复现某个构建"
+            "构建 release/revision 标识；默认自动生成一个 UTC 构建标识（同一次"
+            "构建只生成一次并透传给打包）。显式指定用于复现某个构建"
         ),
     )
     parser.add_argument(
@@ -251,15 +366,29 @@ def main() -> int:
         help="compose the binary payload source archive without rpmbuild",
     )
     args = parser.parse_args()
+    if args.format == "deb" and args.source_only:
+        parser.error("--source-only only applies to --format rpm")
     version = _version()
     release = resolve_release(args.release)
-    print(f"build: version={version} release={release}", flush=True)
+    output_dir = Path(
+        args.output_dir or (ROOT / "dist" / args.format)
+    ).expanduser().resolve()
+    libbpf_mode = args.libbpf
+    if libbpf_mode == "auto":
+        libbpf_mode = "static" if args.format == "deb" else "dynamic"
+    static_libbpf = _static_libbpf(args) if libbpf_mode == "static" else None
+    libbpf_uapi_dir = _libbpf_uapi(args)
+    print(
+        f"build: format={args.format} version={version} release={release} "
+        f"libbpf={libbpf_mode}",
+        flush=True,
+    )
 
     native_build = BUILD_ROOT / "native-sandbox"
     pyinstaller_dist = BUILD_ROOT / "pyinstaller-dist"
     pyinstaller_work = BUILD_ROOT / "pyinstaller-work"
 
-    _build_native(native_build)
+    _build_native(native_build, static_libbpf, libbpf_uapi_dir)
     _build_worker(pyinstaller_dist, pyinstaller_work / "worker")
     _check_maintenance_mode(pyinstaller_dist / "neuboxd")
     _build_deployment_tests(
@@ -268,11 +397,14 @@ def main() -> int:
     client_binary = _build_client(BUILD_ROOT / "client", version)
     runtime_bin_dir = _build_runtime(BUILD_ROOT / "runtime")
 
+    builder = ROOT / "deploy" / args.format / (
+        "build_rpm.py" if args.format == "rpm" else "build_deb.py"
+    )
     command = [
         sys.executable,
-        str(ROOT / "deploy" / "rpm" / "build_rpm.py"),
+        str(builder),
         "--release", release,
-        "--output-dir", str(Path(args.output_dir).expanduser().resolve()),
+        "--output-dir", str(output_dir),
         "--worker-bundle", str(pyinstaller_dist / "neuboxd"),
         "--tests-bundle", str(pyinstaller_dist / "neu-box-deployment-tests"),
         "--sandbox-executable", str(native_build / "neu-box-sandbox"),
@@ -281,6 +413,8 @@ def main() -> int:
         "--runtime-bin-dir", str(runtime_bin_dir),
         "--profile", args.profile,
     ]
+    if args.format == "deb":
+        command.extend(["--libbpf-link", libbpf_mode])
     if args.source_only:
         command.append("--source-only")
     _run(command)

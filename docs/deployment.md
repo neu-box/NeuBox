@@ -1,6 +1,10 @@
 # Neu Box 节点组件部署与升级手册
 
-## 部署
+Debian/Ubuntu（含 Ubuntu 20.04 amd64 与静态 libbpf 构建）见
+[Debian/Ubuntu 安装、升级与构建](debian.md)。本页其余内容以 RPM 为例；两种包
+装的是同一份 payload，维护入口和升级语义相同。
+
+## 部署（RPM）
 
 ```bash
 # 首次安装：一个 RPM（包名 neubox）装两个主要程序：守护进程 neuboxd 与客户端
@@ -279,12 +283,16 @@ unset VIRTUAL_ENV
 uv sync --frozen --all-groups
 ```
 
-构建命令（`--profile` 缺省 `nvidia`；两个 profile 装的是同一份程序，只有
-默认配置不同）：
+构建命令（`--format` 缺省 `rpm`；`--profile` 缺省 `nvidia`。两个 profile 装的是
+同一份程序，只有默认配置不同）：
 
 ```bash
-# NVIDIA 默认（缺省）
-uv run --frozen --group build deploy/build_release.py --output-dir dist/rpm
+# NVIDIA 默认（缺省），输出 dist/rpm
+uv run --frozen --group build deploy/build_release.py
+
+# Debian/Ubuntu：同一入口，输出 dist/deb
+uv run --frozen --group build deploy/build_release.py \
+    --format deb --profile nvidia --output-dir dist/deb
 
 # 昇腾默认：只需重打一遍包，不必重跑 PyInstaller/Go 构建链
 uv run --frozen --group build deploy/rpm/build_rpm.py \
@@ -300,6 +308,12 @@ uv run --frozen --group build deploy/rpm/build_rpm.py \
 两个 profile 用同一个 `--release` 构建时，源档、spec、RPM 文件名与 `latest`
 别名都带 profile，不会互相覆盖。`--source-only` 导出的 spec 已经把 profile
 固化进宏，可以脱离 `--define` 直接 `rpmbuild`。
+
+`--format deb` 默认把 native sandbox 静态链接到 libbpf 1.x（
+`--libbpf static --static-libbpf /path/libbpf.a`），因此 Ubuntu 20.04 的
+libbpf0 不需要被替换；RPM 默认路径仍保持原来的动态 libbpf 链接。完整的
+Ubuntu 20.04 私有 prefix 构建命令和 DEB 维护脚本边界见
+[debian.md](debian.md)。
 
 开发后、构建发布前需确保测试通过，详见[测试文档](testing.md)。
 
@@ -349,7 +363,7 @@ build/release/pyinstaller-dist/neu-box-deployment-tests/neu-box-deployment-tests
 升级时按类别处理：程序文件由 RPM 管理，配置和数据库由 `setup` 迁移，BPF 和运行时状态由 `pause` 清理、`setup` 重建。路径如下：
 
 ```shell
-# 程序文件：RPM 安装和管理，不迁移
+# 程序文件：RPM/DEB 安装和管理，不迁移
 /usr/libexec/neu-box/neuboxd/                   neuboxd bundle（Worker + 本机维护模式）
 /usr/libexec/neu-box/device_block.o             预编译 BPF object
 /usr/libexec/neu-box/neu-box-sandbox            native sandbox

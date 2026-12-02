@@ -38,6 +38,18 @@ NEU_BOX_HOOK_BIN=/path/to/neu-box-hook uv run --frozen pytest -q tests/integrati
 `tests/unit/test_node_maintenance.py` 校验隐藏维护模式不会 serve、自检只读，以及
 `setup` 健康校验只看 role/API/schema。
 
+`tests/unit/test_deb_contract.py` 校验 DEB 的共享 payload、conffiles、preinst/
+prerm/postinst/postrm 的升/卸载边界、静态/动态 libbpf 依赖和 profile 文件名。
+`tests/unit/test_deb_dpkg_contract.py` 在装有 `dpkg-deb` 的机器上创建真实最小 DEB，
+验证 `--showformat` 读取的是裸 Package/Version/Architecture 值（没有 dpkg 时跳过）。
+`tests/unit/test_bpf_probe_contract.py` 锁定只 load 不 attach/pin 的 verifier 探针。
+`tests/unit/test_migration_script.py` 覆盖旧 /opt 迁移脚本的配置恢复、Docker
+快照比较与 Python 3.8 约束。
+
+客户端测试包含 RPM 与 DEB 两条后端路径：包名/架构预检先于 pause、同版本
+`--reinstall`、`dpkg-query` 的 `${Status}` 只接受 `install ok installed`（
+config-files/half-installed 不能算已安装）、安装失败/目标不匹配不 setup。
+
 ## native sandbox 单测
 
 ```bash

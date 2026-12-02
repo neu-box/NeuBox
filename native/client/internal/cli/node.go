@@ -35,11 +35,24 @@ const (
 	legacyControlBin    = "/usr/libexec/neu-box/bin/neuboxctl"
 	legacyControlBundle = "/usr/libexec/neu-box/neuboxctl/neuboxctl"
 
-	// 软件包名。对外是 neubox；历史包名叫 neuboxd，只能识别、不能自动改名
-	// 升级（旧包的 %preun 会在最终卸载时因 Docker 仍引用 neu-box-runtime 而
-	// 拒绝，从而中止改名事务），见 docs/deployment.md。
+	// 旧版 /opt 部署的固定入口与单元。它们不是"未安装"，不能被 node update
+	// 当成新节点而跳过暂停；必须明确拒绝并指向一次性迁移。
+	legacyOptRoot     = "/opt/neu-box/current"
+	legacyNodeService = "neu-box-worker.service"
+
+	// 软件包名。对外是 neubox；历史 RPM 包名叫 neuboxd，只能识别、不能自动
+	// 改名升级（旧包的 %preun 会在最终卸载时因 Docker 仍引用 neu-box-runtime
+	// 而拒绝，从而中止改名事务），见 docs/deployment.md。
 	nodePackageName       = "neubox"
 	legacyNodePackageName = "neuboxd"
+
+	// dpkg-query 的输出字段。Debian 的 Version 已经包含 upstream-revision，
+	// 不再拆 RELEASE（避免把版本绑定成手工号）。
+	nodeDEBQueryFormat = "${Package}\n${Version}\n${Architecture}"
+	// dpkg-query also returns 0 for a package that only has config-files or is
+	// half-installed.  The installed-state check must see ${Status} and accept
+	// only a fully configured install.
+	nodeDEBInstalledQueryFormat = "${Package}\n${Version}\n${Architecture}\n${Status}"
 )
 
 var nodeActions = []string{
@@ -51,6 +64,22 @@ type nodeConfig struct {
 	daemon        string
 	workerConfig  string
 	legacyControl []string
+	legacyRoot    string
+	legacyUnit    string
+}
+
+func (nodes nodeConfig) legacyRootPath() string {
+	if nodes.legacyRoot != "" {
+		return nodes.legacyRoot
+	}
+	return legacyOptRoot
+}
+
+func (nodes nodeConfig) legacyUnitName() string {
+	if nodes.legacyUnit != "" {
+		return nodes.legacyUnit
+	}
+	return legacyNodeService
 }
 
 func (a *app) nodeConfigOrDefault() nodeConfig {
@@ -58,6 +87,8 @@ func (a *app) nodeConfigOrDefault() nodeConfig {
 		daemon:        installedNodeDaemon,
 		workerConfig:  installedWorkerConfig,
 		legacyControl: []string{legacyControlBin, legacyControlBundle},
+		legacyRoot:    legacyOptRoot,
+		legacyUnit:    legacyNodeService,
 	}
 	if a.node != nil {
 		nodes = *a.node
@@ -178,7 +209,7 @@ func (a *app) runNodeStatus(config string, args []string) int {
 	nodes := a.nodeConfigOrDefault()
 	nodes.workerConfig = config
 
-	installed := a.installedNodePackage()
+	installed := a.installedNodePackage(nodes)
 	maintenance, maintenanceDetail := a.nodeMaintenanceState(nodes)
 	installedPort := a.localWorkerPort(nodes.workerConfig)
 	health := a.localWorkerHealth(installedPort)
@@ -339,7 +370,7 @@ func requireNodeComponent(path string) string {
 	info, err := os.Stat(path)
 	if err != nil {
 		return fmt.Sprintf(
-			"本机没有安装节点组件：找不到 %s。请先用 dnf install 安装与当前架构匹配的 neubox RPM",
+			"本机没有安装节点组件：找不到 %s。请先用 dpkg/apt 或 dnf 安装与当前架构匹配的 neubox 包",
 			path,
 		)
 	}
@@ -409,17 +440,36 @@ func firstExecutable(candidates []string) string {
 	return ""
 }
 
-// ── rpm 查询 ───────────────────────────────────────────────────
+// ── 包查询（RPM / Debian） ─────────────────────────────────────
 
-// nodePackage 是 rpm 数据库里的一个包标识。
+// nodePackage 是一个已安装或待安装的 neubox 包标识。RPM 把版本拆成
+// VERSION/RELEASE；Debian 的 Version 已经是 upstream-revision，release 为空。
 type nodePackage struct {
 	name    string
 	version string
 	release string
 	arch    string
+	kind    packageKind
+}
+
+type packageKind int
+
+const (
+	packageRPM packageKind = iota
+	packageDEB
+)
+
+func (kind packageKind) label() string {
+	if kind == packageDEB {
+		return "DEB"
+	}
+	return "RPM"
 }
 
 func (pkg nodePackage) nvr() string {
+	if pkg.kind == packageDEB {
+		return pkg.name + "-" + pkg.version
+	}
 	return pkg.name + "-" + pkg.version + "-" + pkg.release
 }
 
@@ -431,6 +481,17 @@ func (pkg nodePackage) String() string {
 	return rendered
 }
 
+func packageKindForPath(path string) (packageKind, bool) {
+	switch strings.ToLower(filepath.Ext(path)) {
+	case ".rpm":
+		return packageRPM, true
+	case ".deb":
+		return packageDEB, true
+	default:
+		return packageRPM, false
+	}
+}
+
 const nodeRPMQueryFormat = "%{NAME}\t%{VERSION}\t%{RELEASE}\t%{ARCH}"
 
 func (a *app) nodeRPM() (string, error) {
@@ -439,6 +500,30 @@ func (a *app) nodeRPM() (string, error) {
 		return "", errors.New("本机缺少 rpm 命令，无法校验安装结果")
 	}
 	return rpm, nil
+}
+
+func (a *app) nodeDPKGQuery() (string, error) {
+	dpkg, err := a.lookPath("dpkg-query")
+	if err != nil {
+		return "", errors.New("本机缺少 dpkg-query 命令，无法校验 DEB 安装结果")
+	}
+	return dpkg, nil
+}
+
+func (a *app) nodeDPKGDeb() (string, error) {
+	dpkg, err := a.lookPath("dpkg-deb")
+	if err != nil {
+		return "", errors.New("本机缺少 dpkg-deb 命令，无法读取 DEB 安装包")
+	}
+	return dpkg, nil
+}
+
+func (a *app) nodeAPTGet() (string, error) {
+	apt, err := a.lookPath("apt-get")
+	if err != nil {
+		return "", errors.New("本机缺少 apt-get 命令，无法安装 DEB")
+	}
+	return apt, nil
 }
 
 func (a *app) packageQuery(rpm string, args ...string) (nodePackage, error) {
@@ -455,30 +540,99 @@ func (a *app) packageQuery(rpm string, args ...string) (nodePackage, error) {
 		version: fields[1],
 		release: fields[2],
 		arch:    fields[3],
+		kind:    packageRPM,
+	}, nil
+}
+
+func (a *app) packageDebQuery(dpkg string, args ...string) (nodePackage, error) {
+	raw, err := a.outputFn(dpkg, args...)
+	if err != nil {
+		return nodePackage{}, err
+	}
+	fields := strings.Split(strings.TrimSpace(string(raw)), "\n")
+	if len(fields) < 3 {
+		return nodePackage{}, fmt.Errorf("无法解析 dpkg 输出: %q", strings.TrimSpace(string(raw)))
+	}
+	return nodePackage{
+		name:    strings.TrimSpace(fields[0]),
+		version: strings.TrimSpace(fields[1]),
+		arch:    strings.TrimSpace(fields[2]),
+		kind:    packageDEB,
+	}, nil
+}
+
+func (a *app) packageDebInstalledQuery(dpkg string, args ...string) (nodePackage, error) {
+	raw, err := a.outputFn(dpkg, args...)
+	if err != nil {
+		return nodePackage{}, err
+	}
+	fields := strings.Split(strings.TrimSpace(string(raw)), "\n")
+	if len(fields) < 4 {
+		return nodePackage{}, fmt.Errorf("无法解析 dpkg-query 输出: %q", strings.TrimSpace(string(raw)))
+	}
+	status := strings.TrimSpace(fields[3])
+	if status != "install ok installed" {
+		return nodePackage{}, fmt.Errorf("包未完成配置（%s）", status)
+	}
+	return nodePackage{
+		name:    strings.TrimSpace(fields[0]),
+		version: strings.TrimSpace(fields[1]),
+		arch:    strings.TrimSpace(fields[2]),
+		kind:    packageDEB,
 	}, nil
 }
 
 // installedNodePackage 读已安装的 neubox；未安装时返回明确的文字而不是空串。
-func (a *app) installedNodePackage() string {
-	rpm, err := a.nodeRPM()
-	if err != nil {
-		return "unknown（" + err.Error() + "）"
-	}
-	pkg, err := a.packageQuery(rpm, "-q", "--queryformat", nodeRPMQueryFormat, nodePackageName)
-	if err != nil {
-		// 新包名查不到不代表节点组件没装：改名之前装的是 neuboxd。把它显示
-		// 出来并提示需要按部署手册做一次性迁移，别在状态页里说"未安装"。
-		if legacy, ok := a.installedLegacyNode(rpm); ok {
-			return fmt.Sprintf("%s（旧包名，需按 docs/deployment.md 一次性迁移到 %s）",
-				legacy.String(), nodePackageName)
+// 在本机同时有 rpm 与 dpkg 的过渡环境里，两边的记录都显示出来，避免把另一种
+// 包格式的安装误报成"未安装"。
+func (a *app) installedNodePackage(nodes nodeConfig) string {
+	entries := make([]string, 0, 2)
+	rpm, rpmErr := a.nodeRPM()
+	if rpmErr == nil {
+		if pkg, err := a.packageQuery(
+			rpm, "-q", "--queryformat", nodeRPMQueryFormat, nodePackageName,
+		); err == nil {
+			entries = append(entries, pkg.String())
+		} else if legacy, ok := a.installedLegacyNode(rpm); ok {
+			// 新包名查不到不代表节点组件没装：改名之前装的是 neuboxd。把它
+			// 显示出来并提示需要按部署手册做一次性迁移，别在状态页里说
+			// "未安装"。
+			entries = append(entries, fmt.Sprintf(
+				"%s（旧包名，需按 docs/deployment.md 一次性迁移到 %s）",
+				legacy.String(), nodePackageName,
+			))
 		}
-		return "未安装"
 	}
-	return pkg.String()
+	dpkg, dpkgErr := a.nodeDPKGQuery()
+	if dpkgErr == nil {
+		if pkg, ok := a.installedDebNode(dpkg); ok {
+			entries = append(entries, pkg.String())
+		}
+	}
+	if len(entries) > 0 {
+		return strings.Join(entries, "；")
+	}
+	if present, detail := a.legacyOptDeployment(nodes); present {
+		return "旧 /opt 部署（" + detail + "；需一次性迁移，不能用 node update 直接覆盖）"
+	}
+	if rpmErr != nil && dpkgErr != nil {
+		return "unknown（缺少 rpm/dpkg-query 命令）"
+	}
+	return "未安装"
 }
 
 func (a *app) installedNode(rpm string) (nodePackage, bool) {
 	pkg, err := a.packageQuery(rpm, "-q", "--queryformat", nodeRPMQueryFormat, nodePackageName)
+	if err != nil {
+		return nodePackage{}, false
+	}
+	return pkg, true
+}
+
+func (a *app) installedDebNode(dpkg string) (nodePackage, bool) {
+	pkg, err := a.packageDebInstalledQuery(
+		dpkg, "-W", "-f="+nodeDEBInstalledQueryFormat, nodePackageName,
+	)
 	if err != nil {
 		return nodePackage{}, false
 	}
@@ -506,6 +660,74 @@ func (a *app) packageFile(rpm string, path string) (nodePackage, error) {
 		return nodePackage{}, fmt.Errorf("无法读取安装包信息（不是有效的 RPM？）: %w", err)
 	}
 	return pkg, nil
+}
+
+func (a *app) packageDebFile(dpkg string, path string) (nodePackage, error) {
+	// dpkg-deb -f with multiple fields prints "Package: ..." labels.  Use
+	// --showformat so the parser sees one bare value per line, matching the
+	// same contract as the migration script and dpkg-query.
+	pkg, err := a.packageDebQuery(
+		dpkg, "--show", "--showformat="+nodeDEBQueryFormat, path,
+	)
+	if err != nil {
+		return nodePackage{}, fmt.Errorf("无法读取安装包信息（不是有效的 DEB？）: %w", err)
+	}
+	return pkg, nil
+}
+
+func (a *app) systemdUnitActive(unit string) bool {
+	systemctl, err := a.lookPath("systemctl")
+	if err != nil {
+		return false
+	}
+	raw, err := a.outputFn(systemctl, "is-active", unit)
+	if err != nil {
+		return false
+	}
+	switch strings.TrimSpace(string(raw)) {
+	case "active", "activating", "reloading":
+		return true
+	default:
+		return false
+	}
+}
+
+func (a *app) systemdUnitEnabled(unit string) bool {
+	systemctl, err := a.lookPath("systemctl")
+	if err != nil {
+		return false
+	}
+	raw, err := a.outputFn(systemctl, "is-enabled", unit)
+	if err != nil {
+		return false
+	}
+	return strings.TrimSpace(string(raw)) == "enabled"
+}
+
+// legacyOptDeployment 识别旧版 /opt 发布目录或旧 neu-box-worker.service。
+// 旧部署没有 dpkg/rpm 包记录，若只按包数据库判断就会被误当成"新装"而跳过
+// pause；这里把存在性、运行态和启用态都当成迁移信号。
+func (a *app) legacyOptDeployment(nodes nodeConfig) (bool, string) {
+	root := nodes.legacyRootPath()
+	_, rootErr := os.Lstat(root)
+	rootPresent := rootErr == nil
+	unit := nodes.legacyUnitName()
+	active := a.systemdUnitActive(unit)
+	enabled := a.systemdUnitEnabled(unit)
+	if !rootPresent && !active && !enabled {
+		return false, ""
+	}
+	states := make([]string, 0, 3)
+	if rootPresent {
+		states = append(states, "存在 "+root)
+	}
+	if active {
+		states = append(states, unit+" 正在运行")
+	}
+	if enabled {
+		states = append(states, unit+" 仍被启用")
+	}
+	return true, strings.Join(states, "，")
 }
 
 // ── node update ────────────────────────────────────────────────
@@ -553,7 +775,7 @@ func parseNodeUpdateOptions(args []string) (nodeUpdateOptions, error) {
 		return options, nil
 	}
 	if len(positionals) != 1 {
-		return options, errors.New("用法: neubox node update [--timeout N] [--skip-pause] <package.rpm>")
+		return options, errors.New("用法: neubox node update [--timeout N] [--skip-pause] <package.rpm|package.deb>")
 	}
 	options.packagePath = positionals[0]
 	return options, nil
@@ -583,12 +805,12 @@ func (a *app) runNodeUpdate(config string, args []string) int {
 	}
 	if !a.isRoot() {
 		a.printError("permission_required",
-			"neubox node update 需要 root：请用 sudo neubox node update <package.rpm>")
+			"neubox node update 需要 root：请用 sudo neubox node update <package.rpm|package.deb>")
 		return 1
 	}
 
-	// 先做完全不改状态的预检：包、架构、包管理器、节点组件。缺少任何一项都
-	// 在停服之前失败，避免白白停掉 Worker。
+	// 先做完全不改状态的预检：包、架构、包管理器、已安装状态、旧部署与节点
+	// 组件。缺少任何一项都在停服之前失败，避免白白停掉 Worker。
 	path, err := filepath.Abs(options.packagePath)
 	if err != nil {
 		return a.usageError("安装包路径无效: " + options.packagePath)
@@ -598,25 +820,53 @@ func (a *app) runNodeUpdate(config string, args []string) int {
 		a.printError("package_missing", "找不到安装包: "+path)
 		return 1
 	}
-	if !strings.HasSuffix(strings.ToLower(path), ".rpm") {
-		a.printError("package_invalid", "安装包必须是 .rpm 文件: "+path)
+	kind, ok := packageKindForPath(path)
+	if !ok {
+		a.printError("package_invalid", "安装包必须是 .rpm 或 .deb 文件: "+path)
 		return 1
 	}
-	dnf, err := a.lookPath("dnf")
-	if err != nil {
-		a.printError("package_manager_missing", "本机缺少 dnf，无法安装 RPM（尚未停服）")
-		return 1
+
+	var (
+		rpmTool   string
+		dnf       string
+		dpkgDeb   string
+		dpkgQuery string
+		aptGet    string
+		target    nodePackage
+		current   nodePackage
+		installed bool
+	)
+	switch kind {
+	case packageRPM:
+		dnf, err = a.lookPath("dnf")
+		if err != nil {
+			a.printError("package_manager_missing", "本机缺少 dnf，无法安装 RPM（尚未停服）")
+			return 1
+		}
+		rpmTool, err = a.nodeRPM()
+		if err != nil {
+			a.printError("node_component_missing", err.Error()+"（尚未停服）")
+			return 1
+		}
+		target, err = a.packageFile(rpmTool, path)
+	case packageDEB:
+		dpkgDeb, err = a.nodeDPKGDeb()
+		if err != nil {
+			a.printError("package_manager_missing", err.Error()+"（尚未停服）")
+			return 1
+		}
+		dpkgQuery, err = a.nodeDPKGQuery()
+		if err != nil {
+			a.printError("package_manager_missing", err.Error()+"（尚未停服）")
+			return 1
+		}
+		aptGet, err = a.nodeAPTGet()
+		if err != nil {
+			a.printError("package_manager_missing", err.Error()+"（尚未停服）")
+			return 1
+		}
+		target, err = a.packageDebFile(dpkgDeb, path)
 	}
-	if problem := requireNodeComponent(nodes.daemon); problem != "" {
-		a.printError("node_component_missing", problem+"（尚未停服）")
-		return 1
-	}
-	rpm, err := a.nodeRPM()
-	if err != nil {
-		a.printError("node_component_missing", err.Error()+"（尚未停服）")
-		return 1
-	}
-	target, err := a.packageFile(rpm, path)
 	if err != nil {
 		a.printError("package_invalid", err.Error())
 		return 1
@@ -628,60 +878,105 @@ func (a *app) runNodeUpdate(config string, args []string) int {
 		))
 		return 1
 	}
-	if expected := rpmArchitecture(); expected != "" && target.arch != "" && target.arch != expected {
+	if expected := packageArchitecture(kind); expected != "" && target.arch != "" && target.arch != expected {
 		a.printError("package_arch_mismatch", fmt.Sprintf(
 			"安装包架构 %s 与本机 %s 不一致", target.arch, expected,
 		))
 		return 1
 	}
 
-	maintenance, _ := a.nodeMaintenanceState(nodes)
-	current, installed := a.installedNode(rpm)
+	// 包数据库查询必须发生在 pause 之前。对新 DEB 来说 dpkg-query 查不到
+	// 只能说明"这个格式没装过"；下面还会用旧 /opt 部署和活服务判定，避免把
+	// 旧节点误当成新装而跳过暂停。
+	if kind == packageRPM {
+		current, installed = a.installedNode(rpmTool)
+	} else {
+		current, installed = a.installedDebNode(dpkgQuery)
+	}
 
-	// 已安装的是历史包名 neuboxd 时，**不**替用户做改名升级：旧包的 %preun
-	// 在最终卸载（改名事务也走这条）下会因为 /etc/docker/daemon.json 仍引用
-	// neu-box-runtime 而拒绝，从而中止整个事务；绕过它只能改 Docker 配置或
-	// --noscripts，两者都不该由一条更新命令偷偷做。停服之前就拒绝，并指向
-	// 一次性人工迁移步骤。
-	if legacy, legacyInstalled := a.installedLegacyNode(rpm); legacyInstalled && !installed {
-		a.printError("legacy_package_migration_required", fmt.Sprintf(
-			"本机安装的是旧包名 %s（%s），不能直接用 %s 做改名升级：旧包的 %%preun "+
-				"在卸载时会拒绝（Docker 仍引用 neu-box-runtime）。请先按 "+
-				"docs/deployment.md「从 neuboxd 包名迁移」做一次性人工迁移。"+
-				"（尚未停服）",
-			legacyNodePackageName, legacy.String(), target.name,
-		))
+	// 已安装的是历史 RPM 包名 neuboxd 时，**不**替用户做改名升级：旧包的
+	// %preun 在最终卸载（改名事务也走这条）下会因为 /etc/docker/daemon.json
+	// 仍引用 neu-box-runtime 而拒绝，从而中止整个事务；绕过它只能改 Docker
+	// 配置或 --noscripts，两者都不该由一条更新命令偷偷做。停服之前就拒绝，
+	// 并指向一次性人工迁移步骤。
+	if kind == packageRPM {
+		if legacy, legacyInstalled := a.installedLegacyNode(rpmTool); legacyInstalled && !installed {
+			a.printError("legacy_package_migration_required", fmt.Sprintf(
+				"本机安装的是旧包名 %s（%s），不能直接用 %s 做改名升级：旧包的 %%preun "+
+					"在卸载时会拒绝（Docker 仍引用 neu-box-runtime）。请先按 "+
+					"docs/deployment.md「从 neuboxd 包名迁移」做一次性人工迁移。"+
+					"（尚未停服）",
+				legacyNodePackageName, legacy.String(), target.name,
+			))
+			return 1
+		}
+	}
+
+	// /opt 旧部署没有 RPM/DEB 包记录。只要它仍有运行/启用单元，或者本机
+	// 还没有新包，就不能把这次更新当成"新装"直接安装；必须在停服前明确拒绝。
+	if present, detail := a.legacyOptDeployment(nodes); present {
+		legacyActive := a.systemdUnitActive(nodes.legacyUnitName())
+		legacyEnabled := a.systemdUnitEnabled(nodes.legacyUnitName())
+		if !installed || legacyActive || legacyEnabled {
+			a.printError("legacy_opt_migration_required", fmt.Sprintf(
+				"检测到旧 /opt 部署（%s）。旧部署不能直接用 node update 覆盖："+
+					"它没有 %s 包记录，且旧 Worker 可能仍在运行。请先在维护窗口按 "+
+					"docs/deployment.md 做一次性迁移（备份配置/数据库、停用旧 unit、"+
+					"旧 sandbox.sh cleanup、安装新包、恢复配置后 setup）。（尚未停服）",
+				detail, kind.label(),
+			))
+			return 1
+		}
+	}
+
+	if problem := requireNodeComponent(nodes.daemon); problem != "" {
+		a.printError("node_component_missing", problem+"（尚未停服）")
 		return 1
 	}
+
+	maintenance, _ := a.nodeMaintenanceState(nodes)
 	action := "install"
 	if installed && current.name == target.name && current.nvr() == target.nvr() {
-		// 同一个包再次安装时，dnf install 会当成"无需操作"直接成功返回；
-		// 只有 reinstall 才真的替换文件。
+		// 同一个包再次安装时，包管理器会当成"无需操作"直接成功返回；只有
+		// reinstall 才真的替换文件。
 		action = "reinstall"
 	}
 
 	printFields(a.out,
 		outputField{"package", target.String()},
+		outputField{"format", kind.label()},
 		outputField{"installed", installedNodeDescription(current, installed)},
 		outputField{"action", action},
 	)
 
-	if installed && !options.skipPause {
+	// 活服务但包数据库说"未安装"时也必须 pause：这时真正在跑的是旧式手工
+	// 安装或测试环境，不能只凭包状态跳过停服。
+	live := installed || a.systemdUnitActive(nodeService)
+	if live && !options.skipPause {
 		if code := a.pauseNodeForUpdate(nodes, maintenance); code != 0 {
 			a.printError("node_pause_failed", "暂停旧 Worker 失败，已中止更新")
 			return code
 		}
-	} else if !installed {
-		printFields(a.out, outputField{"pause", "跳过：本机尚未安装 " + nodePackageName})
+	} else if !live {
+		printFields(a.out, outputField{"pause", "跳过：本机没有运行中的 " + nodeService})
 	} else {
 		printFields(a.out, outputField{"pause", "已按 --skip-pause 跳过"})
 	}
 
-	if code := a.installNodePackage(dnf, action, path); code != 0 {
-		return code
-	}
-	if code := a.verifyNodePackage(rpm, target); code != 0 {
-		return code
+	if kind == packageRPM {
+		if code := a.installNodePackage(dnf, action, path); code != 0 {
+			return code
+		}
+		if code := a.verifyNodePackage(rpmTool, target); code != 0 {
+			return code
+		}
+	} else {
+		if code := a.installNodePackageDeb(aptGet, action, path); code != 0 {
+			return code
+		}
+		if code := a.verifyNodePackageDeb(dpkgQuery, target); code != 0 {
+			return code
+		}
 	}
 
 	if problem := requireNodeComponent(nodes.daemon); problem != "" {
@@ -773,6 +1068,71 @@ func (a *app) verifyNodePackage(rpm string, target nodePackage) int {
 	}
 	printFields(a.out, outputField{"verified", current.String()})
 	return 0
+}
+
+func (a *app) installNodePackageDeb(apt string, action string, path string) int {
+	argv := []string{apt, "install", "-y"}
+	if action == "reinstall" {
+		argv = append(argv, "--reinstall")
+	}
+	// A local .deb may be older than the installed version; the operator chose
+	// this exact file, so do not make them retype a version number. apt-get
+	// still resolves dependencies through the normal package databases.
+	// Keep the site's worker.env on an upgrade: never let a noninteractive
+	// dpkg conffile prompt replace it with the package default.
+	argv = append(argv,
+		"-o", "Dpkg::Options::=--force-confdef",
+		"-o", "Dpkg::Options::=--force-confold",
+		"--allow-downgrades", path,
+	)
+	label := "apt-get " + action + " " + path
+	printFields(a.out, outputField{"install", label})
+	code, err := a.runFn(argv[0], argv, a.nodeChildEnvironment("update"))
+	if err != nil {
+		a.printError("package_install_failed", err.Error())
+		return 1
+	}
+	if code != 0 {
+		a.printError("package_install_failed", fmt.Sprintf(
+			"apt-get %s 退出码 %d；未能确认升级结果", action, code,
+		))
+		return code
+	}
+	return 0
+}
+
+func (a *app) verifyNodePackageDeb(dpkg string, target nodePackage) int {
+	current, installed := a.installedDebNode(dpkg)
+	if !installed {
+		a.printError("package_verify_failed", "安装后查不到已安装的 "+nodePackageName)
+		return 1
+	}
+	if current.nvr() != target.nvr() || (target.arch != "" && current.arch != target.arch) {
+		a.printError("package_verify_failed", fmt.Sprintf(
+			"安装后仍是 %s，期望 %s", current.String(), target.String(),
+		))
+		return 1
+	}
+	printFields(a.out, outputField{"verified", current.String()})
+	return 0
+}
+
+func packageArchitecture(kind packageKind) string {
+	if kind == packageDEB {
+		return debArchitecture()
+	}
+	return rpmArchitecture()
+}
+
+func debArchitecture() string {
+	switch runtime.GOARCH {
+	case "amd64":
+		return "amd64"
+	case "arm64":
+		return "arm64"
+	default:
+		return ""
+	}
 }
 
 func rpmArchitecture() string {

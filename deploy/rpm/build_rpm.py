@@ -573,8 +573,11 @@ def _validate_bpf_object(path: Path) -> None:
         )
 
 
-def _parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(description=__doc__)
+def _parser(
+    *, description: str | None = None, default_output_dir: Path | None = None,
+    include_source_only: bool = True,
+) -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(description=description or __doc__)
     parser.add_argument("--version", default=_project_version())
     parser.add_argument(
         "--release",
@@ -661,13 +664,14 @@ def _parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--output-dir",
         type=_path,
-        default=ROOT / "dist" / "rpm",
+        default=default_output_dir or ROOT / "dist" / "rpm",
     )
-    parser.add_argument(
-        "--source-only",
-        action="store_true",
-        help="only emit the rpmbuild source tarball and rendered spec",
-    )
+    if include_source_only:
+        parser.add_argument(
+            "--source-only",
+            action="store_true",
+            help="only emit the rpmbuild source tarball and rendered spec",
+        )
     parser.set_defaults(latest_alias=True)
     parser.add_argument(
         "--no-latest-alias",
@@ -807,12 +811,14 @@ def _validate_args(args: argparse.Namespace) -> None:
             )
 
 
-def _compose_source(args: argparse.Namespace, topdir: Path) -> tuple[Path, Path]:
-    api_version = _api_version()
-    name = f"{PACKAGE_NAME}-{args.version}"
-    source_root = topdir / "source" / name
-    rootfs = source_root / "rootfs"
+def _compose_rootfs(args: argparse.Namespace, rootfs: Path) -> dict:
+    """Lay out the package payload shared by the RPM and DEB builders.
 
+    Both package formats ship exactly the same installed files.  Keeping this
+    function in one place is deliberate: a DEB-only copy of the layout would
+    drift from the RPM and the two packages would stop being interchangeable.
+    """
+    api_version = _api_version()
     _copy_tree(
         args.worker_bundle,
         rootfs / "usr" / "libexec" / "neu-box" / "neuboxd",
@@ -887,7 +893,7 @@ def _compose_source(args: argparse.Namespace, topdir: Path) -> tuple[Path, Path]
     if probed_schema != packaged_schema:
         raise SystemExit(
             "packaged Worker reports schema_version="
-            f"{probed_schema!r} but this RPM ships migrations up to "
+            f"{probed_schema!r} but this release ships migrations up to "
             f"{packaged_schema}; rebuild the Worker bundle from the current source"
         )
 
@@ -941,6 +947,15 @@ def _compose_source(args: argparse.Namespace, topdir: Path) -> tuple[Path, Path]
         encoding="utf-8",
     )
     (rootfs / "var" / "lib" / "neu-box" / "worker").mkdir(parents=True)
+    return manifest
+
+
+def _compose_source(args: argparse.Namespace, topdir: Path) -> tuple[Path, Path]:
+    name = f"{PACKAGE_NAME}-{args.version}"
+    source_root = topdir / "source" / name
+    rootfs = source_root / "rootfs"
+
+    _compose_rootfs(args, rootfs)
     _copy_file(ROOT / "LICENSE", source_root / "LICENSE", 0o644)
     _copy_file(ROOT / "docs" / "deployment.md", source_root / "DEPLOYMENT.md", 0o644)
 

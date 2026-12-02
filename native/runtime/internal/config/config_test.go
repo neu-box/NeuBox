@@ -10,6 +10,12 @@ import (
 // cleanEnv 清掉这台机器上可能存在的同名环境变量，免得测试结果跟着机器变。
 func cleanEnv(t *testing.T) {
 	t.Helper()
+	// 这台机器可能已经安装过 Ascend profile 的包模板；测试必须隔离它，
+	// 否则 Load 的出厂默认值会随装机状态变化。生产回落逻辑不变：
+	// 内置常量 < PackagedDefaultsPath < /etc/neu-box/runtime.env < 环境变量。
+	originalPackaged := PackagedDefaultsPath
+	PackagedDefaultsPath = filepath.Join(t.TempDir(), "absent-runtime.env")
+	t.Cleanup(func() { PackagedDefaultsPath = originalPackaged })
 	for _, key := range []string{
 		EnvWorkerURL, EnvHookPath, EnvHookPhase, EnvRealRunc, EnvConfigPath,
 		EnvDriverHandler, EnvDriverTimeout,

@@ -1,8 +1,8 @@
 # Neu Box CLI (neubox)
 
 Neu Box 的终端沙盒隔离 / 命令任务提交客户端。Go 单文件静态二进制，
-**直连 Worker**（不经过 WebUI）。与 Worker 和 OCI runtime 同仓，由同一个 RPM
-交付：RPM 装出的用户程序只有 `neuboxd` 和 `neubox` 两个。
+**直连 Worker**（不经过 WebUI）。与 Worker 和 OCI runtime 同仓，由同一个
+`neubox` 包交付（RPM 或 DEB）：装出的用户程序只有 `neuboxd` 和 `neubox` 两个。
 
 `neubox` 有两大类用途：面向 Worker 的日常操作（`submit`/`list`/`wait`/`status`/
 `check`/`docker` 等，走 `NEU_BOX_URL`），以及只作用于**本机**的 `neubox node ...`
@@ -63,7 +63,7 @@ neubox node resume                  恢复仍在运行 Worker 的调度
 neubox node db <status|migrate|check|backup|restore> [选项]
 neubox node sandbox <参数...>        native sandbox 管理命令
 neubox node test [pytest 参数...]   部署后实机验收套件
-neubox node update [--timeout N] [--skip-pause] <package.rpm>
+neubox node update [--timeout N] [--skip-pause] <package.rpm|deb>
                                     暂停 → 安装或重装 → setup 并健康检查
 ```
 
@@ -83,14 +83,17 @@ sudo neubox node update ./neubox-<profile>-latest.<arch>.rpm
 ```
 
 `node update` 在客户端里编排。开始前先做**不改状态的预检**（安装包、架构、
-`dnf`/`rpm`、节点组件），任何一项不满足都会在停服之前失败，不会白白停掉 Worker。
+`dnf`/`rpm` 或 `dpkg-deb`/`dpkg-query`/`apt-get`、节点组件），任何一项不满足
+都会在停服之前失败，不会白白停掉 Worker。`.rpm` 仍走 RPM 后端，`.deb` 走
+Debian 后端；旧 `/opt` 部署没有包记录，会在停服前明确拒绝并指向一次性迁移。
 之后顺序固定：
 
 1. 暂停旧 Worker（排空、备份、清理设备、停服）。内嵌维护是否可用由只读探测
    决定，只有旧版确实不支持时才用旧私有入口；真正的 pause 失败（超时、取消、
    权限）直接保留退出码，不重试、不回退；
 2. 安装用户指定的本地包 —— 已装的 NVR 与包完全相同时用 `dnf reinstall`，
-   否则用 `dnf install`（不要用通配符，避免一次传入多个包）；
+   DEB 同版本用 `apt-get install --reinstall`，否则用 `dnf install` /
+   `apt-get install --allow-downgrades`（不要用通配符，避免一次传入多个包）；
 3. 用 `rpm -q` 确认装上的正是用户给的那个包，包管理器"成功却没换文件"会失败；
 4. 用**新程序**的维护模式 `setup` 并做健康检查。
 
@@ -99,7 +102,7 @@ onedir 时旧进程可能延迟加载已被替换的模块。`setup` 若因 Dock
 暂停，命令以非 0 退出并提示重启 Docker 后执行 `neubox node resume`，不会假报已
 就绪。
 
-首次安装时 `neubox` 还不存在，用 `dnf install` 装 `neuboxd`，再用
+首次安装时 `neubox` 还不存在，用 `dnf install` / `apt-get install` 装 `neubox`，再用
 `neubox node setup` 启动。
 
 资源选项可用于 `shell`、`acquire` 和 `submit`：

@@ -33,7 +33,19 @@ REQUIRED_CXXFLAGS := -std=c++17 -O3 -DNDEBUG -fPIE \
 	-fstack-protector-strong -Wall -Wextra -Wformat=2 -Wshadow -Wconversion
 REQUIRED_LDFLAGS := -pie -Wl,-z,relro -Wl,-z,now -Wl,-z,noexecstack
 LIBBPF_CFLAGS := $(shell $(PKG_CONFIG) --cflags libbpf 2>/dev/null)
+# Default keeps the RPM's dynamic link against the system libbpf.so (ABI
+# compatible with the RPM dependency).  Pass
+#   LIBBPF_STATIC_LIB=/path/to/libbpf.a
+# to link libbpf into the helper instead.  That is a link-only choice for the
+# Debian payload: it lets Ubuntu 20.04 (which only has libbpf.so.0) carry a
+# libbpf 1.x helper without replacing the distribution's libbpf0 package, and
+# it does not change the BPF object or its program/map layout.
+LIBBPF_STATIC_LIB ?=
+ifneq ($(strip $(LIBBPF_STATIC_LIB)),)
+LIBBPF_LIBS := $(LIBBPF_STATIC_LIB) $(shell $(PKG_CONFIG) --libs --static libbpf 2>/dev/null | sed 's/-lbpf//g')
+else
 LIBBPF_LIBS := $(shell $(PKG_CONFIG) --libs libbpf 2>/dev/null)
+endif
 
 .PHONY: all check-dependencies test format lint clean
 

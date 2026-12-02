@@ -1,0 +1,77 @@
+#!/bin/sh
+# Refuse to replace a live Worker bundle or its maintenance child.
+#
+# Both package formats ship a PyInstaller onedir tree.  Replacing that tree
+# while Python is still importing from it can mix old and new modules.  The
+# operator's only supported stop path is `neubox node pause`; apt/dpkg must
+# not silently do a stop that skips drain/backup/BPF cleanup.
+set -e
+
+NEW_UNIT=neuboxd.service
+LEGACY_UNIT=neu-box-worker.service
+
+maintenance_child_running() {
+    for cmdline in /proc/[0-9]*/cmdline; do
+        [ -r "$cmdline" ] || continue
+        if tr '\0' ' ' <"$cmdline" 2>/dev/null |
+            grep -F '__node_maintenance__' >/dev/null 2>&1; then
+            return 0
+        fi
+    done
+    return 1
+}
+
+unit_active() {
+    command -v systemctl >/dev/null 2>&1 || return 1
+    systemctl is-active --quiet "$1" >/dev/null 2>&1
+}
+
+unit_enabled() {
+    command -v systemctl >/dev/null 2>&1 || return 1
+    systemctl is-enabled --quiet "$1" >/dev/null 2>&1
+}
+
+case "${1:-}" in
+    install|upgrade) ;;
+    *) exit 0 ;;
+esac
+
+if unit_active "$NEW_UNIT"; then
+    echo "neubox: $NEW_UNIT 正在运行；安装前请执行 'sudo neubox node pause'" >&2
+    exit 1
+fi
+
+# First install over the old /opt deployment must go through the explicit
+# migration script.  A stopped/disabled old unit alone is not proof that the
+# database/config/BPF/cgroup/container checks were performed.  On upgrade the
+# new package is already installed, so a retained (disabled) /opt backup is
+# allowed.
+if [ "${1:-}" = "install" ] && { [ -e /opt/neu-box/current ] || [ -L /opt/neu-box/current ]; }; then
+    cat >&2 <<'EOF'
+neubox: 检测到旧 /opt/neu-box 部署。首次安装不能用本 DEB 直接覆盖：
+旧部署没有 dpkg 记录，需先按迁移脚本备份配置/数据库、停旧 Worker、
+运行旧 sandbox.sh cleanup、安装 DEB，再恢复配置并 setup。
+见 /usr/share/doc/neubox/DEPLOYMENT.md 或 docs/debian.md。
+EOF
+    exit 1
+fi
+
+if unit_active "$LEGACY_UNIT" || unit_enabled "$LEGACY_UNIT"; then
+    cat >&2 <<'EOF'
+neubox: 检测到旧 /opt 部署的 neu-box-worker.service（运行中或仍启用）。
+旧部署不能由 apt/dpkg 直接覆盖：请先在维护窗口执行一次性迁移
+（见 /usr/share/doc/neubox/DEPLOYMENT.md 或仓库 docs/deployment.md）：
+  1. 停用旧 Worker 并备份配置/数据库；
+  2. 运行旧 sandbox.sh cleanup；
+  3. 用 apt-get 安装本 DEB；
+  4. 恢复 /etc/neu-box/worker.env 后执行 sudo neubox node setup。
+EOF
+    exit 1
+fi
+
+if maintenance_child_running; then
+    echo "neubox: 仍有 neubox 维护进程在运行；请等它结束后再安装（sudo neubox node status 可查看）" >&2
+    exit 1
+fi
+
+exit 0

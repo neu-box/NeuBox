@@ -1,0 +1,12 @@
+#!/bin/sh
+# Never remove /var/lib/neu-box/worker (database + task logs),
+# /var/log/neu-box, /var/backups/neu-box, or site-owned /etc/neu-box files.
+# Debian itself removes an unmodified conffile only on `purge`; `remove`
+# leaves /etc/neu-box/worker.env in place.
+set -e
+
+if command -v systemctl >/dev/null 2>&1; then
+    systemctl daemon-reload >/dev/null 2>&1 || :
+fi
+
+exit 0

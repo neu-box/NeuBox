@@ -1,0 +1,54 @@
+#!/bin/sh
+# On final remove, refuse to pull the runtime out from under Docker and refuse
+# to remove a live Worker.  On upgrade/deconfigure do nothing: the preinst of
+# the new package performs the live-Worker check, and adding uninstall checks
+# here would abort ordinary upgrades.
+set -e
+
+NEW_UNIT=neuboxd.service
+LEGACY_UNIT=neu-box-worker.service
+
+maintenance_child_running() {
+    for cmdline in /proc/[0-9]*/cmdline; do
+        [ -r "$cmdline" ] || continue
+        if tr '\0' ' ' <"$cmdline" 2>/dev/null |
+            grep -F '__node_maintenance__' >/dev/null 2>&1; then
+            return 0
+        fi
+    done
+    return 1
+}
+
+unit_active() {
+    command -v systemctl >/dev/null 2>&1 || return 1
+    systemctl is-active --quiet "$1" >/dev/null 2>&1
+}
+
+[ "${1:-}" = "remove" ] || exit 0
+
+if [ -f /etc/docker/daemon.json ] &&
+    grep -q '"neu-box-runtime"' /etc/docker/daemon.json 2>/dev/null; then
+    echo "neubox: Docker 配置仍引用 neu-box-runtime；卸载前请先移除该 runtime/default-runtime 配置" >&2
+    exit 1
+fi
+
+if unit_active "$NEW_UNIT"; then
+    echo "neubox: $NEW_UNIT 正在运行；卸载前请执行 'sudo neubox node pause'" >&2
+    exit 1
+fi
+
+if unit_active "$LEGACY_UNIT"; then
+    echo "neubox: 旧 $LEGACY_UNIT 仍在运行；卸载前请先停用旧部署" >&2
+    exit 1
+fi
+
+if maintenance_child_running; then
+    echo "neubox: 仍有 neubox 维护进程在运行；请等它结束后再卸载" >&2
+    exit 1
+fi
+
+if command -v systemctl >/dev/null 2>&1; then
+    systemctl disable "$NEW_UNIT" >/dev/null 2>&1 || :
+fi
+
+exit 0
