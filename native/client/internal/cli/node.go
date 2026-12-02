@@ -34,6 +34,12 @@ const (
 	// 迁移窗口里用于"暂停旧 Worker"，之后一律走新的维护模式。
 	legacyControlBin    = "/usr/libexec/neu-box/bin/neuboxctl"
 	legacyControlBundle = "/usr/libexec/neu-box/neuboxctl/neuboxctl"
+
+	// 软件包名。对外是 neubox；历史包名叫 neuboxd，只能识别、不能自动改名
+	// 升级（旧包的 %preun 会在最终卸载时因 Docker 仍引用 neu-box-runtime 而
+	// 拒绝，从而中止改名事务），见 docs/deployment.md。
+	nodePackageName       = "neubox"
+	legacyNodePackageName = "neuboxd"
 )
 
 var nodeActions = []string{
@@ -333,7 +339,7 @@ func requireNodeComponent(path string) string {
 	info, err := os.Stat(path)
 	if err != nil {
 		return fmt.Sprintf(
-			"本机没有安装节点组件：找不到 %s。请先用 dnf install 安装与当前架构匹配的 neuboxd RPM",
+			"本机没有安装节点组件：找不到 %s。请先用 dnf install 安装与当前架构匹配的 neubox RPM",
 			path,
 		)
 	}
@@ -371,7 +377,7 @@ func (a *app) nodeServiceState() string {
 // 维护模式。不能用会写 stdout 的执行路径，否则 node status --json 会被污染。
 func (a *app) nodeMaintenanceState(nodes nodeConfig) (string, string) {
 	if requireNodeComponent(nodes.daemon) != "" {
-		return "unavailable", "未安装 neuboxd"
+		return "unavailable", "未安装 neubox"
 	}
 	probe := a.probeFn
 	if probe == nil {
@@ -452,21 +458,42 @@ func (a *app) packageQuery(rpm string, args ...string) (nodePackage, error) {
 	}, nil
 }
 
-// installedNodePackage 读已安装的 neuboxd；未安装时返回明确的文字而不是空串。
+// installedNodePackage 读已安装的 neubox；未安装时返回明确的文字而不是空串。
 func (a *app) installedNodePackage() string {
 	rpm, err := a.nodeRPM()
 	if err != nil {
 		return "unknown（" + err.Error() + "）"
 	}
-	pkg, err := a.packageQuery(rpm, "-q", "--queryformat", nodeRPMQueryFormat, "neuboxd")
+	pkg, err := a.packageQuery(rpm, "-q", "--queryformat", nodeRPMQueryFormat, nodePackageName)
 	if err != nil {
+		// 新包名查不到不代表节点组件没装：改名之前装的是 neuboxd。把它显示
+		// 出来并提示需要按部署手册做一次性迁移，别在状态页里说"未安装"。
+		if legacy, ok := a.installedLegacyNode(rpm); ok {
+			return fmt.Sprintf("%s（旧包名，需按 docs/deployment.md 一次性迁移到 %s）",
+				legacy.String(), nodePackageName)
+		}
 		return "未安装"
 	}
 	return pkg.String()
 }
 
 func (a *app) installedNode(rpm string) (nodePackage, bool) {
-	pkg, err := a.packageQuery(rpm, "-q", "--queryformat", nodeRPMQueryFormat, "neuboxd")
+	pkg, err := a.packageQuery(rpm, "-q", "--queryformat", nodeRPMQueryFormat, nodePackageName)
+	if err != nil {
+		return nodePackage{}, false
+	}
+	return pkg, true
+}
+
+// installedLegacyNode 读历史包名 neuboxd 的安装记录。
+//
+// 改名之后 `rpm -q neubox` 在旧节点上会回答"未安装"，那不代表节点组件没装：
+// 旧 neuboxd 还在。把它单独查出来，`node update` 才能在停服前明确告诉运维
+// 必须先做一次性人工迁移，而不是把旧包当成"没装过"再往上装。
+func (a *app) installedLegacyNode(rpm string) (nodePackage, bool) {
+	pkg, err := a.packageQuery(
+		rpm, "-q", "--queryformat", nodeRPMQueryFormat, legacyNodePackageName,
+	)
 	if err != nil {
 		return nodePackage{}, false
 	}
@@ -594,9 +621,10 @@ func (a *app) runNodeUpdate(config string, args []string) int {
 		a.printError("package_invalid", err.Error())
 		return 1
 	}
-	if target.name != "neuboxd" {
+	if target.name != nodePackageName {
 		a.printError("package_invalid", fmt.Sprintf(
-			"安装包是 %s，不是 neuboxd；neubox 只安装节点组件包", target.name,
+			"安装包是 %s，不是 %s；neubox 只安装节点组件包",
+			target.name, nodePackageName,
 		))
 		return 1
 	}
@@ -609,6 +637,22 @@ func (a *app) runNodeUpdate(config string, args []string) int {
 
 	maintenance, _ := a.nodeMaintenanceState(nodes)
 	current, installed := a.installedNode(rpm)
+
+	// 已安装的是历史包名 neuboxd 时，**不**替用户做改名升级：旧包的 %preun
+	// 在最终卸载（改名事务也走这条）下会因为 /etc/docker/daemon.json 仍引用
+	// neu-box-runtime 而拒绝，从而中止整个事务；绕过它只能改 Docker 配置或
+	// --noscripts，两者都不该由一条更新命令偷偷做。停服之前就拒绝，并指向
+	// 一次性人工迁移步骤。
+	if legacy, legacyInstalled := a.installedLegacyNode(rpm); legacyInstalled && !installed {
+		a.printError("legacy_package_migration_required", fmt.Sprintf(
+			"本机安装的是旧包名 %s（%s），不能直接用 %s 做改名升级：旧包的 %%preun "+
+				"在卸载时会拒绝（Docker 仍引用 neu-box-runtime）。请先按 "+
+				"docs/deployment.md「从 neuboxd 包名迁移」做一次性人工迁移。"+
+				"（尚未停服）",
+			legacyNodePackageName, legacy.String(), target.name,
+		))
+		return 1
+	}
 	action := "install"
 	if installed && current.name == target.name && current.nvr() == target.nvr() {
 		// 同一个包再次安装时，dnf install 会当成"无需操作"直接成功返回；
@@ -628,7 +672,7 @@ func (a *app) runNodeUpdate(config string, args []string) int {
 			return code
 		}
 	} else if !installed {
-		printFields(a.out, outputField{"pause", "跳过：本机尚未安装 neuboxd"})
+		printFields(a.out, outputField{"pause", "跳过：本机尚未安装 " + nodePackageName})
 	} else {
 		printFields(a.out, outputField{"pause", "已按 --skip-pause 跳过"})
 	}
@@ -718,7 +762,7 @@ func (a *app) installNodePackage(dnf string, action string, path string) int {
 func (a *app) verifyNodePackage(rpm string, target nodePackage) int {
 	current, installed := a.installedNode(rpm)
 	if !installed {
-		a.printError("package_verify_failed", "安装后查不到已安装的 neuboxd")
+		a.printError("package_verify_failed", "安装后查不到已安装的 "+nodePackageName)
 		return 1
 	}
 	if current.nvr() != target.nvr() || (target.arch != "" && current.arch != target.arch) {

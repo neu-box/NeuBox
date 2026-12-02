@@ -35,8 +35,8 @@ const (
 	// 驱动处理程序（driver handler）的通用键。
 	//
 	// EnvDriverHandler 决定 wrapper 把哪个外部可执行文件当作厂商适配层：
-	// 绝对路径 = 启用；"none" = 显式不启用；空 = 用打包的默认值（Ascend helper，
-	// 兼容既有部署）。键名和取值都在 docs/runtime-hook.md 里写死。
+	// 绝对路径 = 启用；"none" = 显式不启用；空 = 用打包的默认值（NVIDIA
+	// helper）。键名和取值都在 docs/runtime-hook.md 里写死。
 	EnvDriverHandler = "NEU_BOX_DRIVER_HANDLER"
 	EnvDriverTimeout = "NEU_BOX_DRIVER_TIMEOUT"
 )
@@ -44,7 +44,19 @@ const (
 // DefaultPath 是 runtime 这个 role 的配置文件位置。
 const DefaultPath = "/etc/neu-box/runtime.env"
 
-// 默认值。端口和 Worker 的 NEU_BOX_PORT 默认值相同（deploy/config/worker.env.example），
+// PackagedDefaultsPath 是包内**选中的**默认配置模板。RPM 按 profile（nvidia /
+// ascend）装同一份程序，只有这个文件不同：它提供出厂默认值，而
+// /etc/neu-box/runtime.env 里已有的键永远优先。
+//
+// 内置常量 DefaultDriverHandler 只是最后一层兜底（模板也不在时的行为），不能
+// 反过来覆盖模板 —— 否则 Ascend profile 的包一升级就会被硬编码的 NVIDIA
+// handler 抢走。
+//
+// 是变量而不是常量：测试要把它指到临时文件，才能在不依赖装机路径的前提下
+// 验证"模板优先、用户文件与环境变量最高"的顺序。
+var PackagedDefaultsPath = "/usr/share/neu-box/runtime.env.example"
+
+// 默认值。端口和 Worker 的 NEU_BOX_PORT 默认值相同（deploy/config/<profile>/worker.env.example），
 // 换了端口要两边一起改 —— 契约里点名的"一份事实两处描述"。
 //
 // DefaultHookPhase 选 createRuntime：它是 OCI 规范里 prestart 的正式替代
@@ -63,10 +75,13 @@ const (
 	DefaultHookPhase = "createRuntime"
 	DefaultRealRunc  = "/usr/local/bin/runc"
 
-	// DefaultDriverHandler 是打包的 Ascend 能力位守卫。默认指到它而不是
-	// "none"，是为了让升级上来的机器保持现有行为：老 runtime.env 里没有
-	// NEU_BOX_DRIVER_HANDLER 这个键时，Ascend 保护必须还在。
-	DefaultDriverHandler = "/usr/libexec/neu-box/neu-box-ascend-guard"
+	// DefaultDriverHandler 是**编译进二进制的最后兜底**，不是出厂默认值的
+	// 唯一来源：包内选中的 profile 模板（PackagedDefaultsPath）优先级更高，
+	// Ascend profile 的包因此会得到 neu-box-ascend-guard。
+	//
+	// 这里选 NVIDIA 是因为两个 profile 共用一个二进制，而 NVIDIA 是缺省
+	// profile；模板不在（非 RPM 环境、手工调用）时它决定行为。
+	DefaultDriverHandler = "/usr/libexec/neu-box/neu-box-nvidia-guard"
 	// DefaultDriverTimeout 是单次 handler 调用的秒数。见 internal/driver。
 	DefaultDriverTimeout = "10"
 )
@@ -105,10 +120,31 @@ func Default() Config {
 // 返回的 error 是**警告**，不是失败：文件缺失、有认不出来的行、显式指到的路径
 // 不存在都从这里出来，调用方打 stderr 即可。环境变量始终优先于文件。
 func Load(path string) (Config, error) {
+	return load(path, PackagedDefaultsPath)
+}
+
+// load 是 Load 的本体：packagedPath 是"包内选中的 profile 模板"的位置。
+// 单独拆出来只为让测试把模板指到临时文件，不必依赖装机路径。
+func load(path string, packagedPath string) (Config, error) {
 	cfg := Default()
+	var warnings []error
+
+	// 包内选中的 profile 模板是"出厂默认值"，优先级高于编译进二进制的常量，
+	// 低于用户配置文件与进程环境。顺序：
+	//   内置常量 < PackagedDefaultsPath < /etc/neu-box/runtime.env < 环境变量。
+	// 这样 Ascend profile 的包不会被硬编码的 NVIDIA 默认值抢走，而站点在
+	// runtime.env 里显式写下的 handler/none 永远赢。
+	if packaged, err := readEnvFile(packagedPath); err != nil {
+		if !errors.Is(err, fs.ErrNotExist) {
+			warnings = append(warnings, fmt.Errorf(
+				"读取包内默认配置 %s 失败（%v），用内置默认值",
+				packagedPath, err))
+		}
+	} else {
+		apply(&cfg, packaged)
+	}
 
 	resolved, err := resolvePath(path)
-	var warnings []error
 	if err != nil {
 		warnings = append(warnings, err)
 	} else {
@@ -133,11 +169,17 @@ func Load(path string) (Config, error) {
 		EnvDriverTimeout: os.Getenv(EnvDriverTimeout),
 	})
 	if !ValidDriverHandler(cfg.DriverHandler) {
+		// 非法值退回"默认值"：优先包内 profile 模板给出的那个，模板也没给
+		// 时才是编译进二进制的 DefaultDriverHandler。
+		fallback := Default()
+		if packaged, err := readEnvFile(packagedPath); err == nil {
+			apply(&fallback, packaged)
+		}
 		warnings = append(warnings, fmt.Errorf(
 			"%s=%q 既不是绝对路径也不是 %q，用默认值 %s",
 			EnvDriverHandler, cfg.DriverHandler, driver_Disabled,
-			DefaultDriverHandler))
-		cfg.DriverHandler = DefaultDriverHandler
+			fallback.DriverHandler))
+		cfg.DriverHandler = fallback.DriverHandler
 	}
 	if _, err := cfg.DriverTimeoutDuration(); err != nil {
 		warnings = append(warnings, err)
@@ -262,7 +304,7 @@ func apply(cfg *Config, values map[string]string) {
 	}
 	if v := strings.TrimSpace(values[EnvDriverHandler]); v != "" {
 		// 空值不覆盖（与其它键一致："没配就是没配"）。想显式停用就写 none，
-		// 不能靠留空 —— 留空会让升级上来的机器在无声无息中失去 Ascend 保护。
+		// 不能靠留空 —— 但留空/缺键回落的默认目标现在是 NVIDIA handler。
 		cfg.DriverHandler = v
 	}
 	if v := values[EnvDriverTimeout]; v != "" {

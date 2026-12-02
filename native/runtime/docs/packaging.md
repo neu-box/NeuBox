@@ -4,7 +4,7 @@
 [`runtime-hook.md`](runtime-hook.md)。
 
 正式发布只使用仓库根目录的 `deploy/build_release.py`，产物是包含 Worker、client、
-runtime 的单个 `neuboxd` RPM。
+runtime 的单个 `neubox` RPM。
 
 ## 构建
 
@@ -62,10 +62,10 @@ gofmt -l .
 uv run --frozen --group build deploy/build_release.py
 ```
 
-它构建一个 `neuboxd` RPM，其中包含 Worker、client、OCI wrapper、登记 hook
+它构建一个 `neubox` RPM，其中包含 Worker、client、OCI wrapper、登记 hook
 与两个驱动处理程序。
 
-正式发布的 RPM 文件清单见 [`../../../deploy/rpm/neuboxd.spec`](../../../deploy/rpm/neuboxd.spec)；
+正式发布的 RPM 文件清单见 [`../../../deploy/rpm/neubox.spec`](../../../deploy/rpm/neubox.spec)；
 本目录中 runtime 的主要安装路径为：
 
 | 路径 | 权限 | 说明 |
@@ -73,11 +73,14 @@ uv run --frozen --group build deploy/build_release.py
 | `/etc/neu-box` | 0750 root:root | `worker.env` 归包；`runtime.env` 由 `neubox node setup` 生成 |
 | `/usr/libexec/neu-box/neu-box-runtime` | 0755 | wrapper |
 | `/usr/libexec/neu-box/neu-box-hook` | 0755 | OCI hook |
-| `/usr/libexec/neu-box/neu-box-ascend-guard` | 0755 | 默认 Ascend 驱动处理程序 |
-| `/usr/libexec/neu-box/neu-box-nvidia-guard` | 0755 | NVIDIA 驱动处理程序 |
+| `/usr/libexec/neu-box/neu-box-nvidia-guard` | 0755 | 默认 NVIDIA 驱动处理程序 |
+| `/usr/libexec/neu-box/neu-box-ascend-guard` | 0755 | Ascend 驱动处理程序（显式选择） |
 
 包里**没有** `runtime.env`：执行 `neubox node setup` 时生成或迁移它。
-键的说明模板安装在 `/usr/share/neu-box/runtime.env.example`。
+键的说明模板安装在 `/usr/share/neu-box/runtime.env.example`，它是**包内选中的
+profile**（`--profile nvidia|ascend`，缺省 `nvidia`）的版本，同时装的还有同一
+profile 的 `/usr/share/neu-box/worker.env.example`（Worker 补缺用）。两个 profile
+的 `Name` 都是 `neubox`，只有默认配置不同；发布文件名带 profile。
 
 ### 私有路径与 Docker 配置
 

@@ -108,7 +108,8 @@ uda_cur_is_admin()  = uda_cur_is_host() || uda_current_is_admin()
   真机复现过申请 2 张卡的容器里 `device_count() == 8`。
 
 对策在 runtime 侧：`neu-box-ascend-guard`（runtime 按
-`NEU_BOX_DRIVER_HANDLER` 调用的外部驱动处理程序）的能力位守卫，默认
+`NEU_BOX_DRIVER_HANDLER` 调用的外部驱动处理程序；Ascend 节点需**显式**选它，
+默认目标是 `neu-box-nvidia-guard`）的能力位守卫，默认
 `NEU_BOX_CAP_GUARD=drop`（这个键由该 handler 自己读，不在通用 runtime 配置里，
 `neubox node setup` 也不读、不校验、不重写它），从
 bounding/permitted/effective/ambient 里剪掉
@@ -119,7 +120,7 @@ bundle 无关。
 
 这条守卫是**昇腾专有知识**，所以它不在 runtime 主路径里，而在独立的
 `neu-box-ascend-guard` 可执行文件里（见 [`native/runtime/docs/runtime-hook.md`](../native/runtime/docs/runtime-hook.md)）。
-NVIDIA 节点用另一份 handler（`neu-box-nvidia-guard`），**不照搬这个掩码**：
+默认 handler 是 NVIDIA 的 `neu-box-nvidia-guard`，**不照搬这个掩码**：
 GPU 的隔离靠官方 Container Toolkit 按 Worker 租约注入设备，见
 [`gpu-nvidia.md`](gpu-nvidia.md)。
 

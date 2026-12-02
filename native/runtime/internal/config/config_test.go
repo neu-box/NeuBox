@@ -48,10 +48,13 @@ func TestDefaults(t *testing.T) {
 	}
 	// 通用 Config 不认识厂咠专属的键（例如 Ascend 的 NEU_BOX_CAP_GUARD）：
 	// 那些键由各自的 handler 通过 Values 自己读，见 internal/ascendguard。
-	// 默认 handler 必须是打包的 Ascend helper：老 runtime.env 里没有
-	// NEU_BOX_DRIVER_HANDLER 这个键，升级上来的机器必须继续受保护。
-	if DefaultDriverHandler != "/usr/libexec/neu-box/neu-box-ascend-guard" {
-		t.Fatalf("默认驱动处理程序 = %q，必须是打包的 Ascend helper（兼容既有部署）", DefaultDriverHandler)
+	// 编译进二进制的 DefaultDriverHandler 只是最后一层兜底：出厂默认值来自
+	// 包内选中的 profile 模板（PackagedDefaultsPath），缺省 profile 是 NVIDIA。
+	if DefaultDriverHandler != "/usr/libexec/neu-box/neu-box-nvidia-guard" {
+		t.Fatalf("内置兜底 = %q，缺省 profile 该是 NVIDIA GPU guard", DefaultDriverHandler)
+	}
+	if PackagedDefaultsPath != "/usr/share/neu-box/runtime.env.example" {
+		t.Fatalf("包内默认模板路径 = %q", PackagedDefaultsPath)
 	}
 }
 
@@ -211,8 +214,95 @@ func TestLoadExplicitPathWinsOverEnv(t *testing.T) {
 
 // ── 驱动处理程序解耦后的配置 ──────────────────────────────────────
 
-func TestOldConfigWithoutDriverKeyKeepsAscendGuard(t *testing.T) {
-	// 升级现场：runtime.env 是旧版写的，没有 NEU_BOX_DRIVER_HANDLER。
+// 包内 profile 模板是出厂默认值的来源：Ascend 包缺 handler 键时不能被二进制的
+// NVIDIA 兜底抢走。
+func TestPackagedAscendTemplateSuppliesTheDefaultHandler(t *testing.T) {
+	cleanEnv(t)
+	packaged := writeEnvFile(t, "NEU_BOX_DRIVER_HANDLER=/usr/libexec/neu-box/neu-box-ascend-guard\n")
+	user := writeEnvFile(t, "NEU_BOX_CONFIG_VERSION=1\n")
+
+	cfg, warn := load(user, packaged)
+	if warn != nil {
+		t.Fatalf("不该有警告：%v", warn)
+	}
+	if cfg.DriverHandler != "/usr/libexec/neu-box/neu-box-ascend-guard" {
+		t.Fatalf("Ascend profile 缺键该得到 Ascend handler，实际 %q", cfg.DriverHandler)
+	}
+}
+
+func TestPackagedNvidiaTemplateSuppliesTheDefaultHandler(t *testing.T) {
+	cleanEnv(t)
+	packaged := writeEnvFile(t, "NEU_BOX_DRIVER_HANDLER=/usr/libexec/neu-box/neu-box-nvidia-guard\n")
+	user := writeEnvFile(t, "NEU_BOX_CONFIG_VERSION=1\n")
+
+	cfg, warn := load(user, packaged)
+	if warn != nil {
+		t.Fatalf("不该有警告：%v", warn)
+	}
+	if cfg.DriverHandler != "/usr/libexec/neu-box/neu-box-nvidia-guard" {
+		t.Fatalf("NVIDIA profile 缺键该得到 NVIDIA handler，实际 %q", cfg.DriverHandler)
+	}
+}
+
+// 用户文件与进程环境都必须压过包内模板。
+func TestUserFileAndEnvironmentBeatThePackagedTemplate(t *testing.T) {
+	cleanEnv(t)
+	packaged := writeEnvFile(t, "NEU_BOX_DRIVER_HANDLER=/usr/libexec/neu-box/neu-box-ascend-guard\n")
+	user := writeEnvFile(t, "NEU_BOX_DRIVER_HANDLER=none\n")
+
+	cfg, warn := load(user, packaged)
+	if warn != nil {
+		t.Fatalf("不该有警告：%v", warn)
+	}
+	if cfg.DriverHandler != "none" {
+		t.Fatalf("runtime.env 的显式 none 必须保留，实际 %q", cfg.DriverHandler)
+	}
+
+	user = writeEnvFile(t, "NEU_BOX_CONFIG_VERSION=1\n")
+	t.Setenv(EnvDriverHandler, "/opt/site/custom-guard")
+	cfg, warn = load(user, packaged)
+	if warn != nil {
+		t.Fatalf("不该有警告：%v", warn)
+	}
+	if cfg.DriverHandler != "/opt/site/custom-guard" {
+		t.Fatalf("环境变量必须压过模板，实际 %q", cfg.DriverHandler)
+	}
+}
+
+// 模板缺失时退回内置兜底（缺省 profile = NVIDIA），且不因此报警。
+func TestMissingPackagedTemplateFallsBackToTheBuiltInDefault(t *testing.T) {
+	cleanEnv(t)
+	cfg, warn := load(
+		writeEnvFile(t, "NEU_BOX_CONFIG_VERSION=1\n"),
+		filepath.Join(t.TempDir(), "absent-runtime.env"),
+	)
+	if warn != nil {
+		t.Fatalf("模板不存在不该报警：%v", warn)
+	}
+	if cfg.DriverHandler != DefaultDriverHandler {
+		t.Fatalf("该退回内置默认值 %q，实际 %q", DefaultDriverHandler, cfg.DriverHandler)
+	}
+}
+
+// 非法值退回的"默认值"也要跟随 profile 模板，而不是硬编码的 NVIDIA。
+func TestInvalidHandlerFallsBackToThePackagedProfileDefault(t *testing.T) {
+	cleanEnv(t)
+	packaged := writeEnvFile(t, "NEU_BOX_DRIVER_HANDLER=/usr/libexec/neu-box/neu-box-ascend-guard\n")
+	user := writeEnvFile(t, "NEU_BOX_DRIVER_HANDLER=relative/guard\n")
+
+	cfg, warn := load(user, packaged)
+	if warn == nil {
+		t.Fatal("相对路径必须有警告")
+	}
+	if cfg.DriverHandler != "/usr/libexec/neu-box/neu-box-ascend-guard" {
+		t.Fatalf("非法值该退回 profile 模板的 handler，实际 %q", cfg.DriverHandler)
+	}
+}
+
+func TestConfigWithoutDriverKeyFallsBackToNvidiaGuard(t *testing.T) {
+	// 升级现场：runtime.env 没有 NEU_BOX_DRIVER_HANDLER。默认目标现在是 NVIDIA
+	// handler —— 旧 Ascend 节点必须显式写 Ascend handler，不能再靠"缺键自动选
+	// Ascend"。残留的 NEU_BOX_CAP_GUARD 由 Ascend handler 自己读，通用层不管。
 	cleanEnv(t)
 	cfg, warn := Load(writeEnvFile(t, `
 NEU_BOX_CONFIG_VERSION=1
@@ -226,7 +316,38 @@ NEU_BOX_CAP_GUARD=drop
 		t.Fatalf("旧配置不该有警告：%v", warn)
 	}
 	if cfg.DriverHandler != DefaultDriverHandler {
-		t.Fatalf("旧配置必须继续启用 Ascend 保护，实际 %q", cfg.DriverHandler)
+		t.Fatalf("缺键配置该回落默认 handler，实际 %q", cfg.DriverHandler)
+	}
+	if cfg.DriverHandler != "/usr/libexec/neu-box/neu-box-nvidia-guard" {
+		t.Fatalf("缺键配置该回落到 NVIDIA handler，实际 %q", cfg.DriverHandler)
+	}
+}
+
+func TestExplicitAscendHandlerIsPreserved(t *testing.T) {
+	// 显式配置的 Ascend handler 原样有效：默认值变了不等于把昇腾节点改掉。
+	cleanEnv(t)
+	cfg, warn := Load(writeEnvFile(t, `
+NEU_BOX_DRIVER_HANDLER=/usr/libexec/neu-box/neu-box-ascend-guard
+NEU_BOX_CAP_GUARD=deny
+`))
+	if warn != nil {
+		t.Fatalf("显式 Ascend 配置不该有警告：%v", warn)
+	}
+	if cfg.DriverHandler != "/usr/libexec/neu-box/neu-box-ascend-guard" {
+		t.Fatalf("显式 Ascend handler 必须保留，实际 %q", cfg.DriverHandler)
+	}
+}
+
+func TestEmptyDriverHandlerFallsBackToNvidiaGuard(t *testing.T) {
+	// 显式空值等于"没配"：同样回落 NVIDIA handler，不是关掉保护。
+	cleanEnv(t)
+	t.Setenv(EnvDriverHandler, "")
+	cfg, warn := Load(writeEnvFile(t, "NEU_BOX_CONFIG_VERSION=1\n"))
+	if warn != nil {
+		t.Fatalf("不该有警告：%v", warn)
+	}
+	if cfg.DriverHandler != DefaultDriverHandler {
+		t.Fatalf("空值该回落默认 handler，实际 %q", cfg.DriverHandler)
 	}
 }
 

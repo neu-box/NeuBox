@@ -2,7 +2,7 @@
 
 本目录是 `neu_box` 仓库的一部分。发布入口为仓库根的
 `deploy/build_release.py`；它在同一次发布中构建 Worker、client 和本目录的 runtime，
-由 `neuboxd` RPM 一起安装。
+由 `neubox` RPM 一起安装。
 
 容器接入 neu-box 沙盒的 **runtime 侧**。合包安装以下四个私有程序：
 
@@ -10,8 +10,8 @@
 |---|---|
 | `neu-box-runtime` | runc wrapper，占 Docker `default-runtime` 的位置：给带 annotation 的容器注入 hook、调用配置的厂商 handler，其余 argv 原样转发给真 runc |
 | `neu-box-hook` | OCI hook：在容器 ENTRYPOINT 之前向 Worker 登记；登记失败或 Worker 不可达时拒绝受管容器启动 |
-| `neu-box-ascend-guard` | 驱动处理程序（默认）：昇腾能力位守卫，剪 `CAP_AUDIT_READ` |
-| `neu-box-nvidia-guard` | 驱动处理程序：按 Worker 租约收敛 `NVIDIA_VISIBLE_DEVICES` 并排好官方 NVIDIA prestart hook（[`../../docs/gpu-nvidia.md`](../../docs/gpu-nvidia.md)） |
+| `neu-box-nvidia-guard` | 驱动处理程序（默认）：按 Worker 租约收敛 `NVIDIA_VISIBLE_DEVICES` 并排好官方 NVIDIA prestart hook（[`../../docs/gpu-nvidia.md`](../../docs/gpu-nvidia.md)） |
+| `neu-box-ascend-guard` | 驱动处理程序（显式选择）：昇腾能力位守卫，剪 `CAP_AUDIT_READ` |
 
 厂商相关的 OCI 处理一律在独立的 handler 里，runtime 主路径只按
 `NEU_BOX_DRIVER_HANDLER` 调用它们（协议见 `internal/driver`）。加一个厂商等于加
@@ -25,7 +25,7 @@
 
 ```bash
 # 单个 RPM 安装 Worker、client、runtime 的程序文件
-sudo dnf install ./neuboxd-<version>-<release>.<arch>.rpm
+sudo dnf install ./neubox-<profile>-<version>-<release>.<arch>.rpm
 sudoedit /etc/neu-box/worker.env  # RPM 已安装默认配置；按需修改
 sudo neubox node setup
 docker info --format '{{.DefaultRuntime}}'   # 应当输出 neu-box-runtime
@@ -42,10 +42,10 @@ docker info --format '{{.DefaultRuntime}}'   # 应当输出 neu-box-runtime
 日常升级用一条固定命令（暂停 → 安装或重装 → 新程序 setup + 健康检查）：
 
 ```bash
-sudo neubox node update ./neuboxd-latest.<arch>.rpm
+sudo neubox node update ./neubox-<profile>-latest.<arch>.rpm
 ```
 
-也可以手工分三步：`neubox node pause`、`sudo dnf install ./neuboxd-<具体版本>.<arch>.rpm`、
+也可以手工分三步：`neubox node pause`、`sudo dnf install ./neubox-<profile>-<具体版本>.<arch>.rpm`、
 `neubox node setup`。Docker 未加载目标配置时，`setup` 会询问是否重启；非交互环境
 可用 `neubox node setup --restart-docker`。
 
@@ -75,8 +75,13 @@ sudo dnf remove neuboxd
 | `NEU_BOX_HOOK` | `/usr/libexec/neu-box/neu-box-hook` | 注入进 config.json 的 hook 路径 |
 | `NEU_BOX_HOOK_PHASE` | `createRuntime` | 注入到哪个 OCI 阶段（`prestart` 是退路） |
 | `NEU_BOX_REAL_RUNC` | `/usr/local/bin/runc` | wrapper 后面真正接的 runtime |
-| `NEU_BOX_DRIVER_HANDLER` | `/usr/libexec/neu-box/neu-box-ascend-guard` | 厂商驱动处理程序（绝对路径 / `none` / 留空用默认值） |
+| `NEU_BOX_DRIVER_HANDLER` | 由包内 profile 模板给出（缺省 `nvidia`） | 厂商驱动处理程序（绝对路径 / `none` / 留空用默认值） |
 | `NEU_BOX_DRIVER_TIMEOUT` | `10` | 单次 handler 调用超时（秒） |
+
+`/usr/share/neu-box/runtime.env.example` 是**包内选中的 profile 模板**：它提供
+出厂默认值，优先级高于编译进二进制的兜底常量，低于 `/etc/neu-box/runtime.env`
+与进程环境变量。RPM 用 `--profile nvidia|ascend` 选择，两个 profile 装的是同一
+份程序。
 
 `NEU_BOX_CAP_GUARD` 不再是通用 runtime 配置：它是 **Ascend handler 自己**的键
 （由 `native/runtime/internal/ascendguard` 通过同一套 dotenv 规则读取，默认

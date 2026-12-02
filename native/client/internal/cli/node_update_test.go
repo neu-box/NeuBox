@@ -16,10 +16,10 @@ import (
 
 // NVR 按本机架构生成；架构不匹配是另一条被单独覆盖的失败路径。
 var (
-	targetNVR = "neuboxd\t0.6.0\t20250101T000000Z\t" + rpmArchitecture() + "\n"
-	sameNVR   = "neuboxd\t0.5.0\t1\t" + rpmArchitecture() + "\n"
+	targetNVR = "neubox\t0.6.0\t20250101T000000Z\t" + rpmArchitecture() + "\n"
+	sameNVR   = "neubox\t0.5.0\t1\t" + rpmArchitecture() + "\n"
 	// 架构故意与本机不同，用来验"错误架构仍然失败"。
-	foreignNVR = "neuboxd\t0.6.0\t20250101T000000Z\t" + foreignArchitecture() + "\n"
+	foreignNVR = "neubox\t0.6.0\t20250101T000000Z\t" + foreignArchitecture() + "\n"
 	// 与包内 NVR 完全相同：只有 reinstall 才会真的替换文件。
 	sameAsTarget = targetNVR
 )
@@ -34,7 +34,9 @@ func foreignArchitecture() string {
 // rpmDatabase 是 rpm 查询的替身：区分"安装包文件"与"已安装包"。
 type rpmDatabase struct {
 	packageFile string // -qp 的输出
-	installed   string // -q 的输出，空表示未安装
+	installed   string // -q neubox 的输出，空表示未安装
+	// legacyInstalled 是 -q neuboxd 的输出（改名前的旧包名）。
+	legacyInstalled string
 	// silentNoop 模拟包管理器返回 0 但什么都没换（同 NVR 却没用 reinstall）。
 	silentNoop bool
 	dnfSeen    bool
@@ -50,6 +52,14 @@ func (database *rpmDatabase) output(installedAfterInstall bool) OutputFn {
 			}
 			return []byte(database.packageFile), nil
 		case strings.HasPrefix(key, "-q --queryformat"):
+			// 包里名是查询的最后一个参数：改名后 neubox 与历史名 neuboxd 是两次
+			// 不同的查询，替身必须分开回答，否则"旧包名仍在"这条路径验不到。
+			if strings.HasSuffix(key, " "+legacyNodePackageName) {
+				if database.legacyInstalled == "" {
+					return nil, errNoPackage
+				}
+				return []byte(database.legacyInstalled), nil
+			}
 			value := database.installed
 			if database.dnfSeen && installedAfterInstall && !database.silentNoop {
 				value = database.packageFile
@@ -67,7 +77,7 @@ type nodeError string
 
 func (err nodeError) Error() string { return string(err) }
 
-const errNoPackage = nodeError("package neuboxd is not installed")
+const errNoPackage = nodeError("package neubox is not installed")
 
 type updateFixture struct {
 	fake        *fakeNode
@@ -82,7 +92,7 @@ func newUpdateFixture(t *testing.T, installed string) *updateFixture {
 	t.Helper()
 	directory := t.TempDir()
 	fake := newFakeNode(t)
-	path := filepath.Join(directory, "neuboxd-0.6.0-20250101T000000Z."+rpmArchitecture()+".rpm")
+	path := filepath.Join(directory, "neubox-nvidia-0.6.0-20250101T000000Z."+rpmArchitecture()+".rpm")
 	if err := os.WriteFile(path, []byte("rpm placeholder"), 0o644); err != nil {
 		t.Fatal(err)
 	}
@@ -302,11 +312,31 @@ func TestNodeUpdateRejectsWrongPackage(t *testing.T) {
 	if code := fixture.application.run([]string{"node", "update", fixture.packagePath}); code != 1 {
 		t.Fatalf("exit=%d", code)
 	}
-	if !strings.Contains(fixture.errOut.String(), "不是 neuboxd") {
+	if !strings.Contains(fixture.errOut.String(), "不是 neubox") {
 		t.Fatalf("缺少包名提示: %s", fixture.errOut.String())
 	}
 	if len(fixture.fake.commands) != 0 {
 		t.Fatalf("非法包不应触发任何动作: %v", fixture.fake.joined())
+	}
+}
+
+// 旧包名 neuboxd 的节点不能被 `node update` 直接改名升级：旧包的 %preun 会在
+// 最终卸载时因 Docker 仍引用 neu-box-runtime 而拒绝，进而中止整个事务。必须在
+// 停服**之前**明确拒绝，并指向一次性人工迁移。
+func TestNodeUpdateRejectsLegacyPackageNameBeforeStoppingTheWorker(t *testing.T) {
+	fixture := newUpdateFixture(t, "")
+	fixture.database.legacyInstalled = "neuboxd\t0.5.0\t1\t" + rpmArchitecture() + "\n"
+
+	if code := fixture.application.run([]string{"node", "update", fixture.packagePath}); code != 1 {
+		t.Fatalf("exit=%d stderr=%s", code, fixture.errOut.String())
+	}
+	message := fixture.errOut.String()
+	if !strings.Contains(message, "neuboxd") || !strings.Contains(message, "preun") &&
+		!strings.Contains(message, "迁移") {
+		t.Fatalf("缺少旧包名迁移提示: %s", message)
+	}
+	if len(fixture.fake.commands) != 0 {
+		t.Fatalf("旧包名必须在停服/安装前拒绝，实际执行了: %v", fixture.fake.joined())
 	}
 }
 
@@ -327,7 +357,7 @@ func TestNodeUpdateRejectsForeignArchitecture(t *testing.T) {
 
 func TestNodeUpdateRejectsMissingPackageOrBadUsage(t *testing.T) {
 	fixture := newUpdateFixture(t, sameAsTarget)
-	if code := fixture.application.run([]string{"node", "update", "/nonexistent/neuboxd.rpm"}); code != 1 {
+	if code := fixture.application.run([]string{"node", "update", "/nonexistent/neubox.rpm"}); code != 1 {
 		t.Fatalf("exit=%d", code)
 	}
 	if !strings.Contains(fixture.errOut.String(), "找不到安装包") {

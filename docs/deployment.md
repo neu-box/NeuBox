@@ -3,18 +3,22 @@
 ## 部署
 
 ```bash
-# 首次安装：一个 RPM 安装两个主要程序 neuboxd（Worker/daemon）与 neubox（客户端）
-# 这时 neubox 还不存在，所以用 dnf 直接装包。
-sudo dnf install ./neuboxd-<version>-<release>.<arch>.rpm
-sudoedit /etc/neu-box/worker.env          # RPM 已装默认配置，按节点需要修改
+# 首次安装：一个 RPM（包名 neubox）装两个主要程序：守护进程 neuboxd 与客户端
+# neubox。这时 neubox 命令还不存在，所以用 dnf 直接装包。
+sudo dnf install ./neubox-<profile>-<version>-<release>.<arch>.rpm
+sudoedit /etc/neu-box/worker.env          # RPM 已装所选 profile 的默认配置，按节点需要修改
 sudo neubox node setup                    # 配置 runtime 与 Docker、迁移数据库、启动 Worker
 docker info --format '{{.DefaultRuntime}}'  # 应为 neu-box-runtime
 curl -fsS http://127.0.0.1:59075/healthz
 sudo neubox node test
 
 # 日常升级：一条固定命令，不需要手改版本号
-sudo neubox node update ./neuboxd-latest.<arch>.rpm
+sudo neubox node update ./neubox-<profile>-latest.<arch>.rpm
 ```
+
+`<profile>` 是 `nvidia`（缺省）或 `ascend`。两个 profile 的包**装的是同一份
+程序**，只有出厂默认配置不同，RPM `Name` 都是 `neubox`，所以同一台机器上只能
+装其中一个。构建命令见[构建打包](#构建打包)。
 
 `neubox node update` 先做不改状态的预检（包、架构、`dnf`/`rpm`、节点组件），
 任何一项缺失都在停服前失败。通过后是有序编排：暂停旧 Worker（排空、备份、清理
@@ -25,42 +29,92 @@ sudo neubox node update ./neuboxd-latest.<arch>.rpm
 配置需要重启而保持暂停，命令以非 0 退出并提示重启 Docker 后执行
 `neubox node resume`，不会假报已就绪。
 
-发版时构建会同时输出带构建号的 `neuboxd-<version>-<release>.<arch>.rpm` 和一份
-稳定别名的 `neuboxd-latest.<arch>.rpm`（内容相同）。日常升级用别名就有一条固定
-命令；带构建号的产物保留用于排错与复现。显式指定包路径同样可用，不会用通配符
-一次传入多个包。
+发版时构建会同时输出带构建号的 `neubox-<profile>-<version>-<release>.<arch>.rpm`
+和一份稳定别名的 `neubox-<profile>-latest.<arch>.rpm`（内容相同）。日常升级用
+别名就有一条固定命令；带构建号的产物保留用于排错与复现。显式指定包路径同样
+可用，不会用通配符一次传入多个包。
 
 `pause` 是升级前必须执行的停服路径：排空任务和沙盒、备份数据库和配置、清理旧 BPF pins 后停止 Worker；`setup` 是唯一启动路径：迁移旧配置和 SQLite schema，加载新版 BPF，`/healthz` 通过后恢复调度。启动和停止统一走 `neubox node setup` / `pause`，只读观察使用 `systemctl status`、`journalctl`；等待超时可用 `--timeout <秒>` 调整。
 
-### 从带 `neuboxctl` 的旧版本迁移
+### 从 `neuboxd` 包名迁移到 `neubox`（一次性，人工）
 
-旧版本把管理命令装成独立的 `neuboxctl` 程序。新包不再包含它，
-但升级路径仍然可用：
+包名从 `neuboxd` 改成了 `neubox`（守护进程、服务与私有目录仍叫 `neuboxd`）。
+旧包可能已经在机器上，**不要**用 `neubox node update` 直接换：旧包的 `%preun`
+在最终卸载时（改名事务也走这条）一旦发现 `/etc/docker/daemon.json` 仍引用
+`neu-box-runtime` 就会拒绝，从而中止整个事务。绕过它只能改 Docker 配置或者
+`--noscripts`，两者都不该由一条更新命令替你决定。所以 `node update` 会在停服
+**之前**识别出"已装的是旧包名"并明确拒绝（`legacy_package_migration_required`）。
+
+`neubox.spec` 里带了 `Provides: neuboxd` / `Obsoletes: neuboxd < 本次版本`，
+依赖解析和 `dnf` 的改名语义都认识这次更名；卡住的只是旧 `%preun` 的
+Docker 引用检查。因此按下面的顺序手工迁移一次（维护窗口，root）：
 
 ```bash
-# 旧 Worker 正在运行时，新客户端的 node update 会自动回退到旧私有入口暂停。
-sudo neubox node update ./neuboxd-latest.<arch>.rpm
-```
+# 1. 先停旧的 Worker（旧客户端，或旧私有入口，见下一节）
+sudo neubox node pause
 
-如果新客户端还没安装，也可以先手工停服再装包。旧包可能把管理命令装在下列
-两条私有路径之一（同一个安装不会两者都有），按**实际存在**的那一个执行，不要
-假设某个版本号对应某一条路径：
+# 2. 备份站点配置 —— remove 不会替你保住它们：
+#    %config(noreplace) 只保证**升级安装**时不覆盖；`dnf remove` 会删掉未被
+#    修改过的 worker.env，被本地修改过的可能被改名为 worker.env.rpmsave。
+sudo install -d -m 0700 /root/neubox-migrate
+sudo cp -a /etc/neu-box/worker.env /root/neubox-migrate/
+# runtime.env 是可选文件（从没跑过 setup 的节点可能没有）：只按存在性判断，
+# 不要用 || true 吞掉真实复制失败。/etc/neu-box 是 0750，所以判断本身也要走
+# sudo。
+if sudo test -f /etc/neu-box/runtime.env; then
+    sudo cp -a /etc/neu-box/runtime.env /root/neubox-migrate/
+fi
 
-```bash
-sudo /usr/libexec/neu-box/bin/neuboxctl pause
-# 上面不存在时改用 bundle 内的入口：
-sudo /usr/libexec/neu-box/neuboxctl/neuboxctl pause
+# 3. 亲自把 Neu Box 从 Docker 里摘掉并重启 dockerd（旧 %preun 的拒绝条件）
+sudo cp /etc/docker/daemon.json /etc/docker/daemon.json.bak
+sudoedit /etc/docker/daemon.json     # 删掉 default-runtime 与 runtimes["neu-box-runtime"]
+# 若 default-runtime 是 neu-box-runtime，改成 runc 再保存
+sudo systemctl restart docker
+docker info --format '{{.DefaultRuntime}}'   # 此时不应再是 neu-box-runtime
 
-sudo dnf install ./neuboxd-latest.<arch>.rpm
+# 4. 卸载旧包，再用新包名安装（Docker 已不引用，旧 %preun 不再拒绝）
+sudo dnf remove neuboxd
+sudo dnf install ./neubox-<profile>-<version>-<release>.<arch>.rpm
+
+# 5. 把第 2 步备份的现有配置恢复到原路径，再跑 setup
+sudo install -m 0640 -o root -g root /root/neubox-migrate/worker.env /etc/neu-box/worker.env
+# 同上：只有当初真有 runtime.env 才恢复，别把"没有这个文件"变成安装失败。
+# /root/neubox-migrate 是 0700（root 私有），普通 shell 的 test -f 看不到里面，
+# 判断同样必须走 sudo。
+if sudo test -f /root/neubox-migrate/runtime.env; then
+    sudo install -m 0640 -o root -g root /root/neubox-migrate/runtime.env /etc/neu-box/runtime.env
+fi
 sudo neubox node setup
 ```
 
-装完新包后这些旧路径都不再存在，所有维护动作统一写 `neubox node ...`。
+数据库（`/var/lib/neu-box/worker/neu_box.db`）、任务日志与备份目录不在这条迁移
+里被卸载删除；`setup` 照常做 schema 迁移。恢复配置这一步是必须的：装上新包后
+`/etc/neu-box/worker.env` 是**新包的默认 profile**，不恢复就会悄悄换掉站点原有
+的 filter/信息脚本/辅助清单。之后同一包名（`neubox`）之间的日常升级继续用
+`neubox node update <package.rpm>`，不需要再碰 Docker 配置。
 
-兼容检测只保留在升级窗口里：`neubox node` 会用真实的维护模式探测判断本机
-daemon 是否支持内嵌维护；只有旧 daemon 不认识它时，才回退到旧私有
-`neuboxctl` 完成**暂停**这一步。装完新包后一律调用新程序的维护模式，且新包
-的安装清单里绝不包含 `neuboxctl`。
+### 旧私有 `neuboxctl` 暂停入口
+
+旧版本把管理命令装成独立的 `neuboxctl` 程序。新包不再包含它，也不会把它作为
+公开命令。
+
+需要注意顺序：**已装旧包名 `neuboxd` 的机器不能直接用 `neubox node update`**
+（见上一节，会在停服前被拒绝）。这种情况请走上一节的一次性人工迁移，`neuboxctl`
+只在其中"停旧 Worker"这一步作为 `neubox node pause` 的替代入口使用：
+
+```bash
+# 只有当旧客户端不可用/还不可信时才需要；按实际存在的那个路径执行，
+# 同一个安装不会两者都有，不要假设版本号与路径的对应关系。
+sudo /usr/libexec/neu-box/bin/neuboxctl pause
+# 上面不存在时改用 bundle 内的入口：
+sudo /usr/libexec/neu-box/neuboxctl/neuboxctl pause
+```
+
+已经装的是新包名 `neubox` 的机器，日常升级直接 `neubox node update
+<package.rpm>` 即可。兼容检测只保留在升级窗口里：`neubox node` 会用真实的
+维护模式探测判断本机 daemon 是否支持内嵌维护；只有旧 daemon 不认识它时，才
+回退到旧私有 `neuboxctl` 完成**暂停**这一步。新包的安装清单里绝不包含
+`neuboxctl`。
 
 `pause` 备份数据库时，也会把现有的 `worker.env` 和 `runtime.env` 复制到同一备份目录；
 runtime 配置备份以 `.runtime.env` 结尾。
@@ -74,10 +128,39 @@ runtime 配置备份以 `.runtime.env` 结尾。
 查看 `/etc/neu-box/runtime.env`。RPM 安装脚本不编辑 Docker 配置、不启动 Worker、
 不重启 dockerd；这些动作由显式的 `neubox node setup` 完成。
 
-旧配置缺少 `NEU_BOX_DRIVER_HANDLER` 时，setup 会补上默认 Ascend handler，
-并验证启用的 handler 存在且可执行。NVIDIA 节点需要显式切换为
-`/usr/libexec/neu-box/neu-box-nvidia-guard`，同时调整 Worker 的设备配置并安装官方
-Toolkit（legacy 模式），见 [NVIDIA 节点说明](gpu-nvidia.md)。
+出厂默认配置随包选择：`nvidia` profile（缺省）装 NVIDIA 那一套，`ascend`
+profile 装昇腾那一套。**新装** ascend profile 时昇腾默认值直接生效：缺
+`NEU_BOX_DRIVER_HANDLER` 由包内 `runtime.env.example` 补成
+`neu-box-ascend-guard`，缺 `NEU_BOX_AUXILIARY_DEVICES` 由包内
+`worker.env.example` 补成三个管理设备；setup 会验证启用的 handler 存在且可执行。
+
+取值顺序按组件区分：Go runtime 是"内置常量 < 包内 `runtime.env.example` <
+`/etc/neu-box/runtime.env` < 该进程环境变量"；`neubox node setup` 只读
+`runtime.env` 的现有值，缺失的 handler 用包内模板补，不把环境变量持久化到
+文件。GPU 节点还需要安装官方 Container Toolkit（legacy 模式），见
+[NVIDIA 节点说明](gpu-nvidia.md)。
+
+> **已有配置不会被 profile 覆盖。** `/etc/neu-box/worker.env` 是
+> `%config(noreplace)`、`runtime.env` 由 setup 保留，所以换 profile 不会自动
+> 改写已存在文件里的显式值：装 `ascend` 包**不会**把运行中的 NVIDIA 节点改成
+> 昇腾。反过来，一个旧昇腾节点如果原来就从没写过 `NEU_BOX_DRIVER_HANDLER`，
+> 它在缺键时得到的是**包内所选 profile** 的默认值 —— 装的是 `nvidia` 包就是
+> NVIDIA handler，装的是 `ascend` 包才是 Ascend handler。所以这种节点要在
+> 升级前显式写上：
+>
+> ```bash
+> # /etc/neu-box/runtime.env
+> NEU_BOX_DRIVER_HANDLER=/usr/libexec/neu-box/neu-box-ascend-guard
+> # /etc/neu-box/worker.env（这两个键没有任何 fallback，必须显式写）
+> NEU_BOX_DEVICE_FILTER=davinci[0-9]+
+> NEU_BOX_DEVICE_INFO_SCRIPT=/usr/share/neu-box/info/npu_info.sh
+> # 装的是 nvidia 包、又不想换包时，辅助清单也要显式写
+> NEU_BOX_AUXILIARY_DEVICES=davinci_manager,devmm_svm,hisi_hdc
+> ```
+>
+> 完整样例见[配置说明](configuration.md)。setup 不会为了兼容去读
+> `NEU_BOX_CAP_GUARD` 猜厂商：它只看 `NEU_BOX_DRIVER_HANDLER`。已经显式写过
+> 的 handler、filter、信息脚本、辅助清单及其注释一律原样保留。
 
 `setup` 自动将下面两个键合并进 `/etc/docker/daemon.json`，保留其他键和值。
 写入前调用 `dockerd --validate`，并备份旧文件。没有 Docker 的节点跳过这一步。
@@ -191,11 +274,27 @@ unset VIRTUAL_ENV
 uv sync --frozen --all-groups
 ```
 
-构建命令：
+构建命令（`--profile` 缺省 `nvidia`；两个 profile 装的是同一份程序，只有
+默认配置不同）：
 
 ```bash
-uv run --frozen --group build deploy/build_release.py
+# NVIDIA 默认（缺省）
+uv run --frozen --group build deploy/build_release.py --output-dir dist/rpm
+
+# 昇腾默认：只需重打一遍包，不必重跑 PyInstaller/Go 构建链
+uv run --frozen --group build deploy/rpm/build_rpm.py \
+    --profile ascend --output-dir dist/rpm \
+    --worker-bundle build/release/pyinstaller-dist/neuboxd \
+    --tests-bundle build/release/pyinstaller-dist/neu-box-deployment-tests \
+    --sandbox-executable build/release/native-sandbox/neu-box-sandbox \
+    --bpf-object build/release/native-sandbox/device_block.o \
+    --client-executable build/release/client/neubox \
+    --runtime-bin-dir build/release/runtime
 ```
+
+两个 profile 用同一个 `--release` 构建时，源档、spec、RPM 文件名与 `latest`
+别名都带 profile，不会互相覆盖。`--source-only` 导出的 spec 已经把 profile
+固化进宏，可以脱离 `--define` 直接 `rpmbuild`。
 
 开发后、构建发布前需确保测试通过，详见[测试文档](testing.md)。
 
@@ -222,14 +321,16 @@ self-check --json`）来确认角色、API、schema 与维护模式，而不是�
 构建完成后检查产物：
 
 ```bash
-ls -l dist/rpm/neuboxd-*.rpm          # 带构建号的产物
-ls -l dist/rpm/neuboxd-latest.*.rpm   # 稳定别名副本（内容相同）
+ls -l dist/rpm/neubox-*.rpm          # 带构建号的产物（文件名带 profile）
+ls -l dist/rpm/neubox-*-latest.*.rpm # 稳定别名副本（内容相同）
 
-rpm -qpi dist/rpm/neuboxd-latest.*.rpm
-rpm -qpl dist/rpm/neuboxd-latest.*.rpm | grep -E 'neubox|neu-box-(runtime|hook|ascend-guard|nvidia-guard|deployment-tests)'
+rpm -qpi dist/rpm/neubox-<profile>-latest.<arch>.rpm
+rpm -qpl dist/rpm/neubox-<profile>-latest.<arch>.rpm | grep -E 'neubox|neu-box-(runtime|hook|ascend-guard|nvidia-guard|deployment-tests)'
+# 包内选中的默认 profile：两份模板必须来自同一个 profile
+rpm -qp --qf '%{NAME} %{VERSION}-%{RELEASE}\n' dist/rpm/neubox-<profile>-latest.<arch>.rpm
 # 新包不应再包含任何独立的管理 CLI 程序
-rpm -qpl dist/rpm/neuboxd-latest.*.rpm | grep -c neuboxctl   # 期望 0
-rpm -qpR dist/rpm/neuboxd-latest.*.rpm
+rpm -qpl dist/rpm/neubox-*-latest.*.rpm | grep -c neuboxctl   # 期望 0
+rpm -qpR dist/rpm/neubox-<profile>-latest.<arch>.rpm
 ```
 
 构建产物本地自检：
@@ -250,8 +351,8 @@ build/release/pyinstaller-dist/neu-box-deployment-tests/neu-box-deployment-tests
 /usr/local/bin/neubox                            Go client，唯一公开命令
 /usr/libexec/neu-box/neu-box-runtime             OCI runtime wrapper
 /usr/libexec/neu-box/neu-box-hook                OCI hook
-/usr/libexec/neu-box/neu-box-ascend-guard        Ascend 驱动处理程序（默认）
-/usr/libexec/neu-box/neu-box-nvidia-guard        NVIDIA 驱动处理程序
+/usr/libexec/neu-box/neu-box-nvidia-guard        NVIDIA 驱动处理程序（默认）
+/usr/libexec/neu-box/neu-box-ascend-guard        Ascend 驱动处理程序（显式选择）
 /usr/lib/systemd/system/neuboxd.service         systemd unit
 
 # 配置：setup 迁移旧键；runtime 的 Worker URL 跟随 NEU_BOX_PORT

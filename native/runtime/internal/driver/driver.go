@@ -10,9 +10,9 @@
 //
 // 所以厂商知识全部下沉到独立可执行文件（handler），runtime 只按配置调用它们：
 //
-//	NEU_BOX_DRIVER_HANDLER=/usr/libexec/neu-box/neu-box-ascend-guard   绝对路径
-//	NEU_BOX_DRIVER_HANDLER=none                                       显式不启用
-//	（未配置 → 默认打包的 Ascend helper，兼容既有部署）
+//	NEU_BOX_DRIVER_HANDLER=/usr/libexec/neu-box/neu-box-nvidia-guard   绝对路径（默认）
+//	NEU_BOX_DRIVER_HANDLER=none                                   显式不启用
+//	（未配置 → 默认打包的 NVIDIA helper）
 //
 // ── 协议 ──────────────────────────────────────────────────────────
 // 一次请求 = 一次 handler 进程调用，请求体从 stdin 读一个 JSON 对象：

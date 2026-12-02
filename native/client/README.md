@@ -79,7 +79,7 @@ neubox node update [--timeout N] [--skip-pause] <package.rpm>
 ### 日常升级
 
 ```bash
-sudo neubox node update ./neuboxd-latest.<arch>.rpm
+sudo neubox node update ./neubox-<profile>-latest.<arch>.rpm
 ```
 
 `node update` 在客户端里编排。开始前先做**不改状态的预检**（安装包、架构、
@@ -181,7 +181,7 @@ docker run --annotation sandbox_cgroup=<沙盒名> --rm -it ubuntu bash
 沙盒名按本进程 PID 反查（`GET /sandbox/status?pid=<自己>`）；查不到直接报错，
 不会退化成"不加 annotation 照样起"。
 
-`neu-box-runtime` 随同一个 `neuboxd` RPM 安装；`neubox node setup` 配置 Worker
+`neu-box-runtime` 随同一个 `neubox` RPM 安装；`neubox node setup` 配置 Worker
 地址，在 Docker 节点查找真正的 runc，并设置 Docker 的 `default-runtime`。
 
 `run` / `start` / `restart` / `status` 以外的 docker 子命令（build / ps / compose / …）不支持，
@@ -338,7 +338,7 @@ sudo install -m 0755 neubox /usr/local/bin/neubox
 ```
 
 正常部署不需要手工构建：仓库根的 `deploy/build_release.py` 会构建静态
-`neubox` 并放入 `neuboxd` RPM。安装后公开的命令是
+`neubox` 并放入 `neubox` RPM。安装后公开的命令是
 `/usr/local/bin/neubox`，与 Worker 一起升级。
 
 | 变量 | 说明 |

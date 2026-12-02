@@ -236,6 +236,16 @@ def main() -> int:
         ),
     )
     parser.add_argument(
+        "--profile",
+        choices=("nvidia", "ascend"),
+        default="nvidia",
+        help=(
+            "which shipped default configuration pair to install as "
+            "/etc/neu-box/worker.env + /usr/share/neu-box/runtime.env.example "
+            "(default: nvidia). Both profiles contain the same programs"
+        ),
+    )
+    parser.add_argument(
         "--source-only",
         action="store_true",
         help="compose the binary payload source archive without rpmbuild",
@@ -269,6 +279,7 @@ def main() -> int:
         "--bpf-object", str(native_build / "device_block.o"),
         "--client-executable", str(client_binary),
         "--runtime-bin-dir", str(runtime_bin_dir),
+        "--profile", args.profile,
     ]
     if args.source_only:
         command.append("--source-only")

@@ -97,14 +97,16 @@ Worker 是授权的唯一事实源。本 handler **不写任何租约账本**，
 
 ## 3. 配置
 
-安装 RPM 后，首次运行 `neubox node setup` 前先写好以下配置；已有 Worker 的节点
-先执行 `sudo neubox node pause`，修改后再用 `sudo neubox node setup` 恢复。
+安装 RPM 后，首次运行 `neubox node setup` 前先确认下面的配置（这些就是默认值，
+通常不用改）；已有 Worker 的节点先执行 `sudo neubox node pause`，修改后再用
+`sudo neubox node setup` 恢复。
 `runtime.env` 由 setup 生成并维护，手工指定的 handler 与厂商配置会保留。
 
-`/etc/neu-box/runtime.env`：
+`/etc/neu-box/runtime.env`（`nvidia` profile 是缺省包，下面只是显式写法）：
 
 ```bash
-# 选 NVIDIA 处理程序（Ascend 是默认值，必须显式改）
+# nvidia profile 的包内默认值就是它；缺键/留空回落包内模板（ascend profile
+# 的同一位置是 neu-box-ascend-guard）
 NEU_BOX_DRIVER_HANDLER=/usr/libexec/neu-box/neu-box-nvidia-guard
 NEU_BOX_DRIVER_TIMEOUT=10
 
@@ -129,12 +131,15 @@ capabilities 隔离 GPU；文件里残留的旧值（哪怕无效）不会拦住
 NEU_BOX_DEVICE_FILTER=nvidia[0-9]+
 NEU_BOX_DEVICE_INFO_SCRIPT=/usr/share/neu-box/info/gpu_info.sh
 # 官方 ToolKit 自己注入 /dev/nvidia* 与驱动库，不需要额外的辅助节点
+# （nvidia profile 的包内模板就是空；不写这个键也等同于空）
 NEU_BOX_AUXILIARY_DEVICES=
 ```
 
 `NEU_BOX_AUXILIARY_DEVICES` 只影响**挂载口径**（容器 `--device` 挂哪些节点），
-永远不影响分配口径（`NEU_BOX_DEVICE_FILTER` 匹配到的才算卡）。缺省值是昇腾的
-`davinci_manager,devmm_svm,hisi_hdc`；GPU 节点上通常留空。
+永远不影响分配口径（`NEU_BOX_DEVICE_FILTER` 匹配到的才算卡）。`nvidia` profile
+的包内模板是空清单，"没有辅助节点"不等于"没有卡"。昇腾节点用 `ascend` profile
+的包（模板里是 `davinci_manager,devmm_svm,hisi_hdc`）或自己显式写这三个节点，
+它们不是引擎的泛用默认值。
 
 eBPF 的受管范围也不用为 NVIDIA 改动：默认 `NEU_BOX_BPF_EXTRA_MAJORS=195` 与
 `NEU_BOX_BPF_SHARED_DEVICES=195:255` 正好是 NVIDIA 的卡 major 和

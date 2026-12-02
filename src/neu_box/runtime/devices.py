@@ -11,6 +11,7 @@ import json
 import logging
 import os
 from os import environ as _process_environ
+from pathlib import Path
 import re
 import stat
 import subprocess
@@ -61,29 +62,65 @@ def scan_nodes(root: str = '/dev') -> List[tuple]:
     return nodes
 
 
-# 容器要挂、但**不是卡**的辅助设备节点。默认值是昇腾驱动的"管理设备"。
+# 容器要挂、但**不是卡**的辅助设备节点。默认是**空**（NVIDIA 口径）。
 #
-# 清单来源是驱动对容器的默认设备集 —— Ascend Docker Runtime 和官方容器示例
-# 都是把这三个和 davinciN 一起 ``--device`` / ``devices:`` 挂进去: 驱动初始化
-# （device manager / DCMI）要 ``davinci_manager``，SVM 内存要 ``devmm_svm``，
-# host-device 通道要 ``hisi_hdc``。缺了它们，容器里的第一次 NPU 初始化就失败
-# （``execution/docker.py`` 模块注释里说的"驱动本身又必须拿到 manager / hdc"）。
+# 空默认是因为新装/未显式指定的机器以 NVIDIA 为目标：官方 Container Toolkit
+# 自己注入 /dev/nvidia* 与驱动库，不需要额外的辅助节点。用
+# ``NEU_BOX_AUXILIARY_DEVICES`` 显式声明（逗号或空白分隔的节点名）。
 #
-# 换厂商时用 ``NEU_BOX_AUXILIARY_DEVICES`` 覆盖（逗号或空白分隔的节点名），
-# 例如 NVIDIA 机器上通常留空 —— 官方 Container Toolkit 自己注入 /dev/nvidia*
-# 与驱动库，不需要额外挂节点（见 docs/gpu-nvidia.md）。
+# 昇腾节点必须**显式**配置下面的清单，它不再是泛用默认值：Ascend Docker Runtime
+# 和官方容器示例都是把这三个和 davinciN 一起 ``--device`` / ``devices:`` 挂进去
+# —— 驱动初始化（device manager / DCMI）要 ``davinci_manager``，SVM 内存要
+# ``devmm_svm``，host-device 通道要 ``hisi_hdc``。缺了它们，容器里的第一次 NPU
+# 初始化就失败（``execution/docker.py`` 模块注释里说的"驱动本身又必须拿到
+# manager / hdc"）。写法：
+#
+#   NEU_BOX_AUXILIARY_DEVICES=davinci_manager,devmm_svm,hisi_hdc
 #
 # 它们**不能**进 ``NEU_BOX_DEVICE_FILTER``: 那个 filter 同时是分配口径，
 # ``davinci_manager`` 会被记成多出来的一张卡。
-AUXILIARY_DEVICE_NAMES = ('davinci_manager', 'devmm_svm', 'hisi_hdc')
+AUXILIARY_DEVICE_NAMES: tuple = ()
+
+# 包里选中的 Worker 默认配置模板（RPM 按 profile 装这一份）。它只用来给**没有
+# 显式配置**的键补默认值，绝不写回 os.environ：旧 worker.env 的小写别名迁移
+# 由 setup 的 migrate_config 负责，先把 canonical 默认值塞进环境会挡住它。
+PACKAGED_WORKER_DEFAULT = Path('/usr/share/neu-box/worker.env.example')
+
+
+def _packaged_worker_default(key: str) -> str | None:
+    """从包内选中的 Worker 默认模板里取一个键；文件不在/没有这个键返回 None。"""
+    try:
+        text = PACKAGED_WORKER_DEFAULT.read_text(encoding='utf-8')
+    except (OSError, UnicodeError):
+        return None
+    for line in text.splitlines():
+        stripped = line.strip()
+        if not stripped or stripped.startswith('#') or '=' not in stripped:
+            continue
+        name, value = stripped.split('=', 1)
+        if name.strip() != key:
+            continue
+        return value.strip().strip('"').strip("'")
+    return None
 
 
 def auxiliary_device_names() -> tuple:
     """返回生效的辅助节点名清单。
 
-    ``NEU_BOX_AUXILIARY_DEVICES`` 是**可替换机制**: 不设时用上面那三个默认值
-    （兼容既有部署）；设成空串表示"这台机器不需要辅助节点"（NVIDIA 的常见
-    配置）；否则按逗号/空白分隔解析。
+    ``NEU_BOX_AUXILIARY_DEVICES`` 是**可替换机制**，取值顺序：
+
+      1. 进程环境/生效的 worker.env（``load_role_environment`` 已经把它加载
+         进来）；
+      2. 都没有时，用包里**选中的** Worker 默认模板
+         （``/usr/share/neu-box/worker.env.example``，RPM 按 profile 装）；
+      3. 模板也不可用时，模块自己的默认值（空）。
+
+    所以 NVIDIA profile 的机器缺这个键 = 空清单，Ascend profile 的机器缺这个键
+    = 三个管理设备。昇腾节点仍应显式写它（升级时旧 worker.env 被
+    %config(noreplace) 保留，不会自动获得新默认值）。
+
+    第 2 层只读文件、不写 os.environ：旧 worker.env 的小写别名迁移不能先被
+    canonical 默认值挡住。
 
     这里的值只影响**挂载口径**（容器 ``--device`` 挂哪些节点），不影响分配口径
     （``scan_nodes`` / ``discover_nodes`` 只认 filter 匹配到的卡）。辅助节点永远
@@ -92,6 +129,8 @@ def auxiliary_device_names() -> tuple:
     # 直接读进程环境，不走本模块的 ``os``：测试会把这个模块的 ``os`` 换成只实现
     # listdir/stat 的替身，而"配没配这个键"是真实环境的事。
     raw = _process_environ.get('NEU_BOX_AUXILIARY_DEVICES')
+    if raw is None:
+        raw = _packaged_worker_default('NEU_BOX_AUXILIARY_DEVICES')
     if raw is None:
         return AUXILIARY_DEVICE_NAMES
     raw = raw.strip().strip('"').strip("'")

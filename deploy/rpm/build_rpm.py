@@ -33,8 +33,82 @@ DRIVER_HANDLERS = (
     "neu-box-nvidia-guard",
 )
 
+# 默认配置 profile：成对选择 Worker 与 runtime 模板，避免跨 profile 错配。
+# 两个 profile 装的是**同一份程序**（Worker/client/runtime/两个 handler 全都在），
+# 只有这里选中的两份默认配置不同。
+PROFILES = ("nvidia", "ascend")
+DEFAULT_PROFILE = "nvidia"
+CONFIG_DIR = ROOT / "deploy" / "config"
+PACKAGE_NAME = "neubox"
+# 旧包名（RPM Name 改成 neubox 之前）。只用于生成 Provides/Obsoletes 与
+# `neubox node update` 的预检提示；不回退、不自动迁移 Docker 配置。
+FORMER_PACKAGE_NAME = "neuboxd"
+
 # RPM 的 Version/Release 必须路径安全且不含 '-'（版本分隔符）。
 _RELEASE_PATTERN = re.compile(r"[A-Za-z0-9][A-Za-z0-9._+~]*")
+
+
+def profile_config(profile: str, role: str) -> Path:
+    """该 profile 下的默认配置文件（role 是 worker / runtime）。"""
+    return CONFIG_DIR / profile / f"{role}.env.example"
+
+
+def resolve_profile(args: argparse.Namespace) -> tuple[Path, Path]:
+    """返回成对的 (worker 模板, runtime 模板)，并拒绝跨 profile 错配。
+
+    默认就取 ``--profile`` 选中的那一对。显式 ``--config`` /
+    ``--runtime-config`` 必须**同时**给出，并且只有两种合法形态：
+
+      * 两个都正好是仓库里同一个 profile 的模板（届时 ``--profile`` 必须与它们
+        一致，否则就是"包名标着 NVIDIA、默认值却是 Ascend"）；
+      * 两个都是仓库之外的站点文件（需显式 ``--allow-external-inputs``）。
+
+    一个仓库模板配一个仓库模板但 profile 不同、或者仓库模板配站点文件，都在
+    这里直接拒绝 —— 那就是跨 profile 错配的入口。
+    """
+    explicit_worker = getattr(args, "config", None)
+    explicit_runtime = getattr(args, "runtime_config", None)
+    if explicit_worker is None and explicit_runtime is None:
+        return profile_config(args.profile, "worker"), profile_config(
+            args.profile, "runtime")
+    if explicit_worker is None or explicit_runtime is None:
+        raise SystemExit(
+            "--config and --runtime-config must be given together: the "
+            "Worker and runtime defaults have to come from the same profile"
+        )
+
+    profiles = {}
+    for profile in PROFILES:
+        pair = (profile_config(profile, "worker"), profile_config(profile, "runtime"))
+        profiles[pair] = profile
+    resolved = (explicit_worker.resolve(), explicit_runtime.resolve())
+    known = {pair[0].resolve(): pair[1].resolve() for pair in profiles}
+    repository_present = [
+        path for path in resolved
+        if path in set(known) | set(known.values())
+    ]
+    if repository_present:
+        if len(repository_present) == 1:
+            raise SystemExit(
+                "refusing to mix a repository default with an arbitrary file: "
+                "give both files from the same profile, or both as external "
+                "inputs (with --allow-external-inputs)"
+            )
+        matching = [
+            name for pair, name in profiles.items()
+            if (pair[0].resolve(), pair[1].resolve()) == resolved
+        ]
+        if not matching:
+            raise SystemExit(
+                "refusing a Worker/runtime default pair from different "
+                f"profiles: {explicit_worker} + {explicit_runtime}"
+            )
+        if matching[0] != args.profile:
+            raise SystemExit(
+                f"--profile {args.profile} does not match the given default "
+                f"files, which belong to the {matching[0]} profile"
+            )
+    return explicit_worker, explicit_runtime
 
 
 def _api_version() -> int:
@@ -547,9 +621,31 @@ def _parser() -> argparse.ArgumentParser:
         default=ROOT / "src" / "neu_box" / "resources" / "info",
     )
     parser.add_argument(
+        "--profile",
+        choices=PROFILES,
+        default=DEFAULT_PROFILE,
+        help=(
+            "default configuration profile installed as /etc/neu-box/worker.env "
+            "and /usr/share/neu-box/runtime.env.example (default: nvidia). The "
+            "program payload is identical in both profiles"
+        ),
+    )
+    parser.add_argument(
         "--config",
         type=_path,
-        default=ROOT / "deploy" / "config" / "worker.env.example",
+        default=None,
+        help=(
+            "explicit Worker default file; must be given together with "
+            "--runtime-config (default: --profile's deploy/config/<profile>/worker.env.example)"
+        ),
+    )
+    parser.add_argument(
+        "--runtime-config",
+        type=_path,
+        default=None,
+        help=(
+            "explicit runtime.env.example; must be given together with --config"
+        ),
     )
     parser.add_argument(
         "--unit",
@@ -578,7 +674,7 @@ def _parser() -> argparse.ArgumentParser:
         dest="latest_alias",
         action="store_false",
         help=(
-            "do not publish the stable neuboxd-latest.<arch>.rpm copy next to "
+            "do not publish the stable neubox-<profile>-latest.<arch>.rpm copy next to "
             "the versioned RPM (default: publish it, so `neubox node update` "
             "has one fixed path)"
         ),
@@ -602,14 +698,22 @@ def _validate_args(args: argparse.Namespace) -> None:
     if platform.machine() not in {"x86_64", "aarch64"}:
         raise SystemExit(f"unsupported build architecture: {platform.machine()}")
 
+    worker_config, runtime_config = resolve_profile(args)
+    args.resolved_config = worker_config
+    args.resolved_runtime_config = runtime_config
+
+    # resolve_profile 已经保证这一对来自同一个 profile（且与 --profile 一致），
+    # 这里只判断它们是不是仓库自带的模板：是就不算外部输入，不是就必须显式
+    # 打开 --allow-external-inputs。
+    repository_pair = {
+        (profile_config(profile, "worker").resolve(),
+         profile_config(profile, "runtime").resolve())
+        for profile in PROFILES
+    }
     repository_inputs = {
         "device info script directory": (
             args.info_dir,
             ROOT / "src" / "neu_box" / "resources" / "info",
-        ),
-        "Worker configuration": (
-            args.config,
-            ROOT / "deploy" / "config" / "worker.env.example",
         ),
         "systemd unit": (
             args.unit,
@@ -621,6 +725,8 @@ def _validate_args(args: argparse.Namespace) -> None:
         for description, (observed, expected) in repository_inputs.items()
         if observed.resolve() != expected.resolve()
     ]
+    if (worker_config.resolve(), runtime_config.resolve()) not in repository_pair:
+        external_inputs.append("Worker and runtime configuration")
     if external_inputs and not getattr(args, "allow_external_inputs", False):
         raise SystemExit(
             "production packaging requires repository-owned inputs; "
@@ -677,21 +783,19 @@ def _validate_args(args: argparse.Namespace) -> None:
     info_scripts = list(args.info_dir.glob("*_info.sh"))
     if not info_scripts:
         raise SystemExit(f"no *_info.sh scripts found in {args.info_dir}")
-    _require_file(args.config, "Worker configuration")
+    _require_file(worker_config, f"Worker configuration ({args.profile})")
+    _require_file(runtime_config, f"runtime configuration example ({args.profile})")
     _require_file(args.unit, "systemd unit")
-    _require_file(
-        ROOT / "deploy" / "config" / "runtime.env.example",
-        "runtime configuration example",
-    )
     _require_dir(args.tests_bundle, "deployment acceptance suite bundle")
     _validate_deployment_tests(args.tests_bundle)
     _require_file(ROOT / "LICENSE", "license")
-    _require_file(RPM_DIR / "neuboxd.spec", "RPM spec")
+    _require_file(RPM_DIR / "neubox.spec", "RPM spec")
 
     if not external_inputs:
         repository_paths = [
             args.info_dir,
-            args.config,
+            worker_config,
+            runtime_config,
             args.unit,
         ]
         repository_paths.extend(info_scripts)
@@ -705,7 +809,7 @@ def _validate_args(args: argparse.Namespace) -> None:
 
 def _compose_source(args: argparse.Namespace, topdir: Path) -> tuple[Path, Path]:
     api_version = _api_version()
-    name = f"neuboxd-{args.version}"
+    name = f"{PACKAGE_NAME}-{args.version}"
     source_root = topdir / "source" / name
     rootfs = source_root / "rootfs"
 
@@ -731,9 +835,18 @@ def _compose_source(args: argparse.Namespace, topdir: Path) -> tuple[Path, Path]
             rootfs / "usr" / "libexec" / "neu-box" / runtime_name,
             0o755,
         )
+    # 包里选中的两份默认配置：runtime.env.example 是 Go runtime 的 profile
+    # 默认值，worker.env.example 是 Worker 补缺用的同一 profile 模板
+    # （src/neu_box/runtime/devices.py 的 PACKAGED_WORKER_DEFAULT）。两者必须
+    # 来自同一个 --profile，否则就是跨 profile 错配。
     _copy_file(
-        ROOT / "deploy" / "config" / "runtime.env.example",
+        args.resolved_runtime_config,
         rootfs / "usr" / "share" / "neu-box" / "runtime.env.example",
+        0o644,
+    )
+    _copy_file(
+        args.resolved_config,
+        rootfs / "usr" / "share" / "neu-box" / "worker.env.example",
         0o644,
     )
     _copy_tree(args.info_dir, rootfs / "usr" / "share" / "neu-box" / "info")
@@ -758,7 +871,7 @@ def _compose_source(args: argparse.Namespace, topdir: Path) -> tuple[Path, Path]
         rootfs / "usr" / "lib" / "systemd" / "system" / "neuboxd.service",
         0o644,
     )
-    _copy_file(args.config, rootfs / "etc" / "neu-box" / "worker.env", 0o640)
+    _copy_file(args.resolved_config, rootfs / "etc" / "neu-box" / "worker.env", 0o640)
     migration_files = sorted(
         path.name for path in (ROOT / "src" / "neu_box" /
                                "migrations").iterdir()
@@ -779,7 +892,10 @@ def _compose_source(args: argparse.Namespace, topdir: Path) -> tuple[Path, Path]
         )
 
     manifest = {
-        "component": "neuboxd",
+        "component": PACKAGE_NAME,
+        "package": PACKAGE_NAME,
+        # 只是默认配置的选组标记；两个 profile 装的是同一份程序。
+        "config_profile": args.profile,
         "bundled_components": ["worker", "client", "runtime"],
         # version/release 是排错用的展示信息；兼容性只看 api_version、
         # schema_version、compatibility 里列出的真实能力与 ABI。
@@ -832,7 +948,10 @@ def _compose_source(args: argparse.Namespace, topdir: Path) -> tuple[Path, Path]
     specs = topdir / "SPECS"
     sources.mkdir(parents=True)
     specs.mkdir(parents=True)
-    archive = sources / f"{name}-{args.release}.tar.gz"
+    # 源档名带 profile：两个 profile 用同一个 --release 构建时，源档与 spec 都不
+    # 能互相覆盖。spec 里的 Source0 用同一个文件名，%autosetup 解出来的顶层目录
+    # 仍是上面的 name（= neubox-<version>），与源档文件名无关。
+    archive = sources / _profile_source_name(name, args.profile, args.release)
     with archive.open("wb") as raw_archive:
         with gzip.GzipFile(
             filename="",
@@ -855,10 +974,13 @@ def _compose_source(args: argparse.Namespace, topdir: Path) -> tuple[Path, Path]
                     return member
 
                 tar.add(source_root, arcname=name, filter=normalize)
-    spec = specs / "neuboxd.spec"
-    spec_template = (RPM_DIR / "neuboxd.spec").read_text(
+    spec = specs / f"{PACKAGE_NAME}-{args.profile}.spec"
+    spec_template = (RPM_DIR / "neubox.spec").read_text(
         encoding="utf-8"
     )
+    # 三个宏都在生成的 spec 里固化：`--source-only` 导出的 spec 必须能脱离
+    # 命令行 --define 独立 rpmbuild，否则 Ascend 的 spec 会退回缺省 nvidia 去找
+    # 一份不存在的源档。
     spec.write_text(
         spec_template.replace(
             "%{!?neu_box_version:%global neu_box_version 0.0.0}",
@@ -868,10 +990,37 @@ def _compose_source(args: argparse.Namespace, topdir: Path) -> tuple[Path, Path]
             "%{!?neu_box_release:%global neu_box_release 1}",
             f"%global neu_box_release {args.release}",
             1,
+        ).replace(
+            "%{!?neu_box_profile:%global neu_box_profile nvidia}",
+            f"%global neu_box_profile {args.profile}",
+            1,
         ),
         encoding="utf-8",
     )
     return archive, spec
+
+
+def _profile_source_name(name: str, profile: str, release: str) -> str:
+    """``neubox-<ver>`` → ``neubox-<profile>-<ver>-<release>.tar.gz``。
+
+    与 spec 里的 ``Source0`` 逐字一致；顶层目录仍是 ``name``。
+    """
+    prefix = f"{PACKAGE_NAME}-"
+    if not name.startswith(prefix):
+        raise SystemExit(f"unexpected source name: {name}")
+    return f"{prefix}{profile}-{name[len(prefix):]}-{release}.tar.gz"
+
+
+def _profile_package_name(name: str, profile: str) -> str:
+    """把 ``neubox-<ver>-<rel>.<arch>.rpm`` 变成 ``neubox-<profile>-...``。
+
+    RPM Name 本身不随 profile 变（同一个软件包，不允许并装），只有发布的文件名
+    带 profile，避免两个 profile 的构建互相覆盖。
+    """
+    prefix = f"{PACKAGE_NAME}-"
+    if not name.startswith(prefix):
+        raise SystemExit(f"unexpected RPM file name: {name}")
+    return f"{prefix}{profile}-{name[len(prefix):]}"
 
 
 def main() -> int:
@@ -895,7 +1044,7 @@ def main() -> int:
         if args.source_only:
             output_archive = args.output_dir / archive.name
             output_spec = args.output_dir / (
-                f"neuboxd-{args.version}-{args.release}.spec"
+                f"{PACKAGE_NAME}-{args.profile}-{args.version}-{args.release}.spec"
             )
             _publish_file(archive, output_archive)
             _publish_file(spec, output_spec)
@@ -912,6 +1061,8 @@ def main() -> int:
             f"neu_box_version {args.version}",
             "--define",
             f"neu_box_release {args.release}",
+            "--define",
+            f"neu_box_profile {args.profile}",
         ]
         command.append(str(spec))
         _run(command)
@@ -920,13 +1071,20 @@ def main() -> int:
         if not packages:
             raise SystemExit("rpmbuild completed without producing an RPM")
         for package in packages:
-            destination = args.output_dir / package.name
+            # 两个 profile 的 RPM Name 都是 neubox（不可能并装），只有默认配置
+            # 不同，所以产物文件名必须带上 profile，否则同版本的两个构建会互相
+            # 覆盖。
+            destination = args.output_dir / _profile_package_name(
+                package.name, args.profile)
             _publish_file(package, destination)
             if args.latest_alias:
                 # 稳定别名：`neubox node update` 有一条固定命令，不用手抄构建
-                # 号，也不会让 shell 通配符展开成多个参数。真实带构建号的产物
-                # 仍然保留，用于排错和复现。
-                alias = args.output_dir / f"neuboxd-latest.{platform.machine()}.rpm"
+                # 号，也不会让 shell 通配符展开成多个参数。别名同样按 profile
+                # 区分。真实带构建号的产物仍然保留，用于排错和复现。
+                alias = args.output_dir / (
+                    f"{PACKAGE_NAME}-{args.profile}-latest."
+                    f"{platform.machine()}.rpm"
+                )
                 _publish_latest(destination, alias)
     return 0
 

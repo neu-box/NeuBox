@@ -155,6 +155,8 @@ submit 选项:
     动作前或后，默认 /etc/neu-box/worker.env。
     日常升级用 neubox node update <package.rpm>：暂停旧 Worker → 安装或同版本
     重装 → 用新程序 setup 并健康检查。本机尚未安装时用 dnf install 装第一次。
+    旧包名 neuboxd 的节点不能直接改名升级，node update 会在停服前拒绝并提示
+    按部署手册做一次性人工迁移。
     目前只有 status 支持 --json；其他 node 动作会明确拒绝而不是输出伪 JSON。
 
 完整示例: neubox help
@@ -186,7 +188,7 @@ func (a *app) printNodeHelp() {
 需要 root 的动作请自己加 sudo；客户端不会自动提权。node 命令不会访问
 NEU_BOX_URL 指向的远端节点。
 
-首次安装时 neubox 尚不存在，先用 dnf install 安装 neuboxd RPM，再用
+首次安装时 neubox 尚不存在，先用 dnf install 安装 neubox RPM，再用
 neubox node setup 启动。日常升级用 neubox node update，不需要手改版本号。
 `)
 }

@@ -97,7 +97,7 @@ def test_build_rpm_does_not_bind_component_versions_to_rpm_version():
 
 
 def test_version_comparison_is_not_a_release_gate_in_rpm_spec():
-    spec = (DEPLOY / "rpm" / "neuboxd.spec").read_text(encoding="utf-8")
+    spec = (DEPLOY / "rpm" / "neubox.spec").read_text(encoding="utf-8")
     # 包格式要求的 Version/Release 仍然存在。
     assert "Version:        %{neu_box_version}" in spec
     assert "Release:        %{neu_box_release}" in spec
@@ -131,7 +131,7 @@ def test_no_neuboxctl_packaging_left():
     for path in (
         DEPLOY / "build_release.py",
         DEPLOY / "rpm" / "build_rpm.py",
-        DEPLOY / "rpm" / "neuboxd.spec",
+        DEPLOY / "rpm" / "neubox.spec",
         ROOT / "pyproject.toml",
     ):
         source = path.read_text(encoding="utf-8")
@@ -142,7 +142,7 @@ def test_no_neuboxctl_packaging_left():
 
 
 def test_rpm_spec_rejects_a_shipped_neuboxctl():
-    spec = (DEPLOY / "rpm" / "neuboxd.spec").read_text(encoding="utf-8")
+    spec = (DEPLOY / "rpm" / "neubox.spec").read_text(encoding="utf-8")
     assert "test ! -e %{buildroot}/usr/local/bin/neuboxctl" in spec
     assert "test ! -e %{buildroot}%{_libexecdir}/neu-box/bin" in spec
     assert "test ! -e %{buildroot}%{_libexecdir}/neu-box/ctl" in spec
@@ -154,7 +154,7 @@ def test_rpm_spec_rejects_a_shipped_neuboxctl():
 
 
 def test_rpm_spec_user_hints_use_neubox_node():
-    spec = (DEPLOY / "rpm" / "neuboxd.spec").read_text(encoding="utf-8")
+    spec = (DEPLOY / "rpm" / "neubox.spec").read_text(encoding="utf-8")
     assert "sudo neubox node setup" in spec
     assert "sudo neubox node test" in spec
     assert "sudo neubox node pause" in spec
@@ -163,7 +163,7 @@ def test_rpm_spec_user_hints_use_neubox_node():
 
 
 def test_rpm_pre_refuses_install_while_maintenance_child_runs():
-    spec = (DEPLOY / "rpm" / "neuboxd.spec").read_text(encoding="utf-8")
+    spec = (DEPLOY / "rpm" / "neubox.spec").read_text(encoding="utf-8")
     pre = spec[spec.index("%pre\n"):spec.index("%post")]
     # 替换 onedir 之前不能有 Python 维护子进程还在加载模块。
     assert "__node_maintenance__" in pre
@@ -281,10 +281,14 @@ def test_probe_invokes_the_hidden_maintenance_self_check(monkeypatch, tmp_path):
 def test_latest_alias_is_a_stable_single_argument():
     """发布后有一个固定路径的包，`node update` 不必手抄构建号也不会被通配符展开。"""
     source = (DEPLOY / "rpm" / "build_rpm.py").read_text(encoding="utf-8")
-    assert "neuboxd-latest." in source
+    # 别名按 profile 区分：两个 profile 的包名相同（都是 neubox），只有文件名
+    # 带 profile，否则同 release 的两次构建会互相覆盖。
+    assert '{PACKAGE_NAME}-{args.profile}-latest.' in source or \
+        "neubox-{args.profile}-latest." in source or \
+        'f"{PACKAGE_NAME}-{args.profile}-latest."' in source
     assert "_publish_latest(" in source
     # 带版本号的产物仍然保留，用于排错与复现。
-    assert "args.output_dir / package.name" in source
+    assert "_profile_package_name(" in source
 
 
 def test_docs_do_not_use_a_glob_that_expands_to_many_packages():
@@ -294,11 +298,174 @@ def test_docs_do_not_use_a_glob_that_expands_to_many_packages():
         assert "node update dist/rpm/*.rpm" not in text, path
 
 
+# ── 默认驱动目标：NVIDIA ────────────────────────────────────────
+
+
+def _env_values(path: Path) -> dict[str, str]:
+    values = {}
+    for line in path.read_text(encoding="utf-8").splitlines():
+        stripped = line.strip()
+        if not stripped or stripped.startswith("#") or "=" not in stripped:
+            continue
+        key, value = stripped.split("=", 1)
+        values[key.strip()] = value.strip()
+    return values
+
+
+CONFIG = DEPLOY / "config"
+
+
+def test_nvidia_profile_defaults():
+    """nvidia profile（缺省）: NVIDIA 设备口径 + NVIDIA handler。"""
+    worker = _env_values(CONFIG / "nvidia" / "worker.env.example")
+    assert worker["NEU_BOX_DEVICE_FILTER"] == "nvidia[0-9]+"
+    assert worker["NEU_BOX_DEVICE_INFO_SCRIPT"] == "/usr/share/neu-box/info/gpu_info.sh"
+    # 空清单：官方 Container Toolkit 自己注入设备；辅助节点永不等于卡。
+    assert worker["NEU_BOX_AUXILIARY_DEVICES"] == ""
+    # 这两个已经是兼容 NVIDIA 的值，保持不动。
+    assert worker["NEU_BOX_BPF_EXTRA_MAJORS"] == "195"
+    assert worker["NEU_BOX_BPF_SHARED_DEVICES"] == "195:255"
+
+    runtime = _env_values(CONFIG / "nvidia" / "runtime.env.example")
+    assert runtime["NEU_BOX_DRIVER_HANDLER"] == (
+        "/usr/libexec/neu-box/neu-box-nvidia-guard"
+    )
+    assert runtime["NEU_BOX_DRIVER_TIMEOUT"] == "10"
+    # Ascend 的私有键不进模板，也不是 setup 的职责。
+    assert "NEU_BOX_CAP_GUARD" not in runtime
+
+
+def test_ascend_profile_defaults():
+    """ascend profile 必须显式写全昇腾口径，不能靠引擎的 NVIDIA 默认。"""
+    worker = _env_values(CONFIG / "ascend" / "worker.env.example")
+    assert worker["NEU_BOX_DEVICE_FILTER"] == "davinci[0-9]+"
+    assert worker["NEU_BOX_DEVICE_INFO_SCRIPT"] == (
+        "/usr/share/neu-box/info/npu_info.sh"
+    )
+    assert worker["NEU_BOX_AUXILIARY_DEVICES"] == (
+        "davinci_manager,devmm_svm,hisi_hdc"
+    )
+    # BPF 受管范围两个 profile 相同（旧硬编码行为等价）。
+    assert worker["NEU_BOX_BPF_EXTRA_MAJORS"] == "195"
+    assert worker["NEU_BOX_BPF_SHARED_DEVICES"] == "195:255"
+
+    runtime = _env_values(CONFIG / "ascend" / "runtime.env.example")
+    assert runtime["NEU_BOX_DRIVER_HANDLER"] == (
+        "/usr/libexec/neu-box/neu-box-ascend-guard"
+    )
+    assert runtime["NEU_BOX_DRIVER_TIMEOUT"] == "10"
+    assert "NEU_BOX_CAP_GUARD" not in runtime
+
+
+def test_profiles_only_differ_in_the_vendor_specific_keys():
+    """两个 profile 是同一套程序的默认配置：不能悄悄改端口/路径/BPF。"""
+    nvidia = _env_values(CONFIG / "nvidia" / "worker.env.example")
+    ascend = _env_values(CONFIG / "ascend" / "worker.env.example")
+    vendor_keys = {
+        "NEU_BOX_DEVICE_FILTER",
+        "NEU_BOX_DEVICE_INFO_SCRIPT",
+        "NEU_BOX_AUXILIARY_DEVICES",
+    }
+    assert set(nvidia) == set(ascend)
+    assert {key for key in nvidia if nvidia[key] != ascend[key]} <= vendor_keys
+
+
+# ── profile 选组（构建入口与 clone 前的成对校验） ────────────────
+
+
+def test_profile_defaults_to_nvidia_on_both_entry_points():
+    for script in (DEPLOY / "build_release.py", DEPLOY / "rpm" / "build_rpm.py"):
+        source = script.read_text(encoding="utf-8")
+        assert 'choices=("nvidia", "ascend")' in source or \
+            'choices=PROFILES' in source, script
+        assert 'default="nvidia"' in source or 'DEFAULT_PROFILE = "nvidia"' in source, script
+
+
+def _build_args(**overrides):
+    args = build_rpm._parser().parse_args([])
+    for key, value in overrides.items():
+        setattr(args, key, value)
+    return args
+
+
+def test_profile_selection_is_a_pair_of_files_from_one_profile():
+    for profile in build_rpm.PROFILES:
+        worker, runtime = build_rpm.resolve_profile(_build_args(profile=profile))
+        assert worker == build_rpm.profile_config(profile, "worker")
+        assert runtime == build_rpm.profile_config(profile, "runtime")
+
+
+def test_mixing_profiles_is_rejected_before_composing():
+    """显式给 Worker 与 runtime 默认文件时，混搭两个 profile 必须直接失败。"""
+    args = _build_args(
+        profile="nvidia",
+        config=build_rpm.profile_config("nvidia", "worker"),
+        runtime_config=build_rpm.profile_config("ascend", "runtime"),
+    )
+    with pytest.raises(SystemExit, match="different profiles|same profile"):
+        build_rpm.resolve_profile(args)
+
+    # 仓库模板 + 站点文件同样拒绝（跨来源混搭）。
+    args = _build_args(
+        profile="nvidia",
+        config=build_rpm.profile_config("nvidia", "worker"),
+        runtime_config=DEPLOY / "config" / "nvidia" / "worker.env.example",
+    )
+    with pytest.raises(SystemExit):
+        build_rpm.resolve_profile(args)
+
+    # 只给一个也不行：无法保证成对。
+    args = _build_args(profile="nvidia", config=build_rpm.profile_config("nvidia", "worker"))
+    with pytest.raises(SystemExit, match="together"):
+        build_rpm.resolve_profile(args)
+
+
+def test_explicit_profile_label_must_match_the_given_files():
+    args = _build_args(
+        profile="nvidia",
+        config=build_rpm.profile_config("ascend", "worker"),
+        runtime_config=build_rpm.profile_config("ascend", "runtime"),
+    )
+    with pytest.raises(SystemExit, match="does not match"):
+        build_rpm.resolve_profile(args)
+
+
+def test_same_release_two_profiles_do_not_overwrite_each_other():
+    """同一 --release 打两个 profile：源档、spec 与 RPM 文件名都要区分。"""
+    source_names = {
+        build_rpm._profile_source_name("neubox-0.6.0", profile, "RELEASE")
+        for profile in build_rpm.PROFILES
+    }
+    assert len(source_names) == len(build_rpm.PROFILES)
+    assert source_names == {
+        "neubox-nvidia-0.6.0-RELEASE.tar.gz",
+        "neubox-ascend-0.6.0-RELEASE.tar.gz",
+    }
+
+    package_names = {
+        build_rpm._profile_package_name("neubox-0.6.0-RELEASE.aarch64.rpm", profile)
+        for profile in build_rpm.PROFILES
+    }
+    assert package_names == {
+        "neubox-nvidia-0.6.0-RELEASE.aarch64.rpm",
+        "neubox-ascend-0.6.0-RELEASE.aarch64.rpm",
+    }
+
+
+def test_spec_source0_matches_the_profile_source_archive():
+    spec = (DEPLOY / "rpm" / "neubox.spec").read_text(encoding="utf-8")
+    # Source0 与 _compose_source 生成的文件名必须逐字一致，否则 rpmbuild 找不到源档。
+    assert "Source0:        %{name}-%{neu_box_profile}-%{version}-%{release}.tar.gz" in spec
+    # 解包后的顶层目录仍是 %{name}-%{version}（%autosetup 用它）。
+    assert "%setup" not in spec  # 用的是 %autosetup
+    assert "%autosetup -p1" in spec
+
+
 # ── 驱动处理程序（driver handler）打包契约 ──────────────────────
 
 
 def test_rpm_packages_and_verifies_both_handlers():
-    spec = (DEPLOY / "rpm" / "neuboxd.spec").read_text(encoding="utf-8")
+    spec = (DEPLOY / "rpm" / "neubox.spec").read_text(encoding="utf-8")
     files = spec[spec.index("%files"):]
     for name in ("neu-box-ascend-guard", "neu-box-nvidia-guard"):
         assert f"%attr(0755,root,root) %{{_libexecdir}}/neu-box/{name}" in files, name

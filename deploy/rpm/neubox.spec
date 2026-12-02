@@ -1,17 +1,37 @@
 %{!?neu_box_version:%global neu_box_version 0.0.0}
 %{!?neu_box_release:%global neu_box_release 1}
+# 默认配置 profile：只影响哪两份默认配置文件装进包里，以及源档文件名。
+# 两个 profile 装的是同一份程序，Name 相同（不能并装）。
+%{!?neu_box_profile:%global neu_box_profile nvidia}
 
-Name:           neuboxd
+# 包名是 neubox（对外唯一的软件包）；里面的守护进程仍然叫 neuboxd，单元
+# neuboxd.service，私有目录 /usr/libexec/neu-box/neuboxd 都不改名。
+Name:           neubox
 Version:        %{neu_box_version}
 Release:        %{neu_box_release}
 Summary:        Neu Box Worker, client, and OCI runtime
 License:        MIT
 URL:            https://github.com/neu-box/NeuBox
-Source0:        %{name}-%{version}-%{release}.tar.gz
+# 源档名带 profile：两个 profile 用同一个 --release 构建时不能互相覆盖。
+# autosetup 解包后的顶层目录仍是 name-version（见 _compose_source 的 arcname），
+# 与这里的文件名无关。
+Source0:        %{name}-%{neu_box_profile}-%{version}-%{release}.tar.gz
 
 ExclusiveArch:  x86_64 aarch64
 Requires:       /bin/bash
 Requires:       systemd
+
+# 旧包名是 neuboxd。Provides 让"要求 neuboxd"的依赖仍然满足；Obsoletes 让 dnf
+# 知道这是一次改名而不是另一个软件包。
+#
+# 已知限制：**不能靠它自动升级旧节点**。旧 neuboxd 的 %preun 在最终卸载时
+# （$1 = 0，Obsoletes 事务也走这条）会因为 /etc/docker/daemon.json 仍引用
+# neu-box-runtime 而拒绝，从而中止事务。那条 %preun 的检查是对的：卸载前要
+# 先人工移除 Docker 里的 runtime 引用。所以旧 neuboxd 节点必须走
+# docs/deployment.md「从 neuboxd 包名迁移」里的一次性人工步骤；`neubox node
+# update` 会在停服前识别这种情况并明确拒绝，不做自动迁移。
+Provides:       neuboxd = %{version}-%{release}
+Obsoletes:      neuboxd < %{version}-%{release}
 
 # PyInstaller resolves libraries below _internal itself. Do not advertise those
 # private copies as system capabilities or turn their internal edges into host
@@ -33,6 +53,11 @@ ships two user-facing programs, the Worker daemon (neuboxd) and the client
 (neubox), together with the OCI runtime wrapper, hook, vendor driver handlers
 (Ascend capability guard, NVIDIA GPU guard), native sandbox, BPF object,
 deployment tests, and systemd unit.
+
+The package is built with one default configuration profile (nvidia by
+default, or ascend). Both profiles install the same programs and both driver
+handlers; only the shipped default /etc/neu-box/worker.env and
+/usr/share/neu-box/runtime.env.example differ.
 
 neuboxd serves the Worker HTTP API. The same binary also carries a hidden,
 single-shot local maintenance mode (__node_maintenance__) that neubox node ...
@@ -73,6 +98,7 @@ test ! -e %{buildroot}/usr/local/bin/neu-box-nvidia-guard
 test -f %{buildroot}%{_unitdir}/neuboxd.service
 test -f %{buildroot}%{_sysconfdir}/neu-box/worker.env
 test -f %{buildroot}%{_datadir}/neu-box/runtime.env.example
+test -f %{buildroot}%{_datadir}/neu-box/worker.env.example
 test ! -e %{buildroot}%{_sysconfdir}/neu-box/runtime.env
 
 %pre
@@ -105,7 +131,7 @@ cat <<'EOF'
  启用  sudo neubox node setup
  验收  sudo neubox node test
  升级  sudo neubox node update <新包.rpm>（日常更新，无需手改版本号）
- 文档  rpm -qd neuboxd
+ 文档  rpm -qd neubox
 ================================================================
 EOF
 
@@ -146,6 +172,9 @@ fi
 %dir %{_datadir}/neu-box
 %{_datadir}/neu-box/info
 %attr(0644,root,root) %{_datadir}/neu-box/runtime.env.example
+# 与 runtime.env.example 同一 profile 的 Worker 默认模板：Worker 只拿它给
+# 缺失的键找默认值（不写入 os.environ，也不覆盖旧配置）。
+%attr(0644,root,root) %{_datadir}/neu-box/worker.env.example
 %attr(0644,root,root) %{_datadir}/neu-box/manifest.json
 %attr(0644,root,root) %{_unitdir}/neuboxd.service
 %config(noreplace) %attr(0640,root,root) %{_sysconfdir}/neu-box/worker.env

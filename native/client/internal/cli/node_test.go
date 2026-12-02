@@ -356,7 +356,7 @@ func TestNodeStatusHealthIsLocalOnly(t *testing.T) {
 		t.Fatal(err)
 	}
 	application, out, _ := nodeApplication(t, fake, map[string]string{
-		"-q --queryformat": "neuboxd\t0.5.0\t1\t" + rpmArchitecture() + "\n",
+		"-q --queryformat": "neubox\t0.5.0\t1\t" + rpmArchitecture() + "\n",
 		"is-active":        "active\n",
 	})
 	// 远端地址是另一个真实服务：如果实现偷用 NEU_BOX_URL，这里会被命中。
@@ -375,6 +375,30 @@ func TestNodeStatusHealthIsLocalOnly(t *testing.T) {
 		"local（只管理本机）", fake.daemon, "0.5.0-1." + rpmArchitecture(), "active",
 		"embedded", "api_version 2", "schema_version 8", "local-worker-port",
 	} {
+		if !strings.Contains(rendered, expected) {
+			t.Fatalf("node status 缺少 %q:\n%s", expected, rendered)
+		}
+	}
+}
+
+// 仍装在旧包名 neuboxd 下的节点：node status 不能报"未安装"，必须显示旧包并
+// 提示一次性迁移（改名升级不被 node update 接受）。
+func TestNodeStatusShowsTheLegacyPackageName(t *testing.T) {
+	fake := newFakeNode(t)
+	legacy := "neuboxd\t0.5.0\t1\t" + rpmArchitecture() + "\n"
+	application, out, errOut := nodeApplication(t, fake, map[string]string{
+		"-q --queryformat " + nodeRPMQueryFormat + " " + legacyNodePackageName: legacy,
+		"is-active": "inactive\n",
+	})
+
+	if code := application.run([]string{"node", "status"}); code != 0 {
+		t.Fatalf("exit=%d stderr=%s", code, errOut.String())
+	}
+	rendered := out.String()
+	if strings.Contains(rendered, "未安装 ") {
+		t.Fatalf("旧包名被报成未安装:\n%s", rendered)
+	}
+	for _, expected := range []string{"neuboxd", "0.5.0-1.", "迁移"} {
 		if !strings.Contains(rendered, expected) {
 			t.Fatalf("node status 缺少 %q:\n%s", expected, rendered)
 		}

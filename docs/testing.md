@@ -56,7 +56,7 @@ uv run --frozen --group build deploy/build_release.py
 ```
 
 构建不需要手工改版本号：RPM Release 默认是自动生成的 UTC 构建标识，产物里还会
-有一份 `neuboxd-latest.<arch>.rpm` 稳定别名。打包会用只读自检探测实际待打包的
+有一份 `neubox-<profile>-latest.<arch>.rpm` 稳定别名。打包会用只读自检探测实际待打包的
 Worker（角色、API、schema、维护模式），所以错误的 Worker bundle 或 `/bin/true`
 这类同架构可执行文件都会被拒绝。
 

@@ -35,8 +35,12 @@ _KEYS = (
 
 # 驱动处理程序（driver handler）的取值契约，必须与 Go 侧
 # native/runtime/internal/config 一致：
-#   绝对路径 = 启用；"none" = 显式停用；空 = 用打包的默认值（Ascend helper）。
-_DEFAULT_DRIVER_HANDLER = str(Path("/usr/libexec/neu-box/neu-box-ascend-guard"))
+#   绝对路径 = 启用；"none" = 显式停用；空 = 用打包的默认值（NVIDIA guard）。
+_DEFAULT_DRIVER_HANDLER = str(Path("/usr/libexec/neu-box/neu-box-nvidia-guard"))
+# 包里**选中的**默认配置模板（RPM 按 profile 装）。setup 只读它给缺失的键找
+# 默认值，不把它拷进 runtime.env，也不拿它猜厂商。模板不在（非 RPM 环境）时
+# 退回上面的内置常量。
+_PACKAGED_DEFAULTS = Path("/usr/share/neu-box/runtime.env.example")
 _DISABLED_DRIVER_HANDLER = "none"
 _DEFAULT_DRIVER_TIMEOUT = "10"
 _HEADER = (
@@ -176,28 +180,63 @@ def _render(lines: list[str], updates: dict[str, str]) -> str:
     return "".join(output)
 
 
+def _packaged_default(key: str) -> str | None:
+    """从包内选中的默认模板里取一个键；模板不在或没有这个键返回 None。"""
+    try:
+        text = _PACKAGED_DEFAULTS.read_text(encoding="utf-8")
+    except (OSError, UnicodeError):
+        return None
+    for line in text.splitlines():
+        parsed = _assignment(line)
+        if parsed is not None and parsed[0] == key:
+            return parsed[1]
+    return None
+
+
+def _default_driver_handler() -> str:
+    """缺失 handler 键时的默认值：包内 profile 模板优先，其次内置常量。
+
+    取值契约与 Go 侧 ``config.ValidDriverHandler`` 一致：绝对路径启用、``none``
+    显式停用。模板里写 ``none`` 是合法的站点配置，不能被当成"没有默认值"再回落
+    到 NVIDIA —— 那会让同一个 runtime.env 在 Go 与 setup 眼里含义不同。
+    """
+    packaged = (_packaged_default("NEU_BOX_DRIVER_HANDLER") or "").strip()
+    if packaged == _DISABLED_DRIVER_HANDLER or (
+        packaged and os.path.isabs(packaged)
+    ):
+        return packaged
+    return _DEFAULT_DRIVER_HANDLER
+
+
 def _driver_settings(values: dict[str, str]) -> tuple[str, str]:
     """解析 ``NEU_BOX_DRIVER_HANDLER`` / ``NEU_BOX_DRIVER_TIMEOUT``。
 
-    规则与 Go 侧一致，并且**老配置必须继续受保护**：
+    规则与 Go 侧一致：
 
-      - 键不存在（升级现场）→ 写入打包的 Ascend helper；行为不变；
-      - 空串 → 同上（"没配就是没配"，不能因为留空就悄悄关掉保护）；
+      - 键不存在（新装或未显式指定的旧配置）→ 写入打包的 NVIDIA guard；
+      - 空串 → 同上（"没配就是没配"，不能因为留空就默默关掉 handler）；
       - "none" → 显式停用，原样保留；
-      - 绝对路径 → 原样保留（站点自定义的 helper 不能被我们改掉）；
+      - 绝对路径 → 原样保留（站点自定义的 helper，或显式选择的 Ascend
+        handler，都不能被我们改掉）；
       - 其它值 → 拒绝写配置（和 REAL_RUNC 一样：写进去等于埋一个必然失败的
         容器创建路径）。
+
+    缺键时的默认值来自**包内所选 profile 的模板**
+    （``/usr/share/neu-box/runtime.env.example``，RPM 用 --profile 选），
+    模板不在才退回内置的 NVIDIA 常量。setup **不会**为了兼容旧 Ascend 节点去
+    猜厂商：原来没有写这个键的昇腾节点必须在升级前显式写入 Ascend handler（见
+    docs/deployment.md），setup 不读 CAP_GUARD 之类的厂商键。
     """
     raw_handler = values.get("NEU_BOX_DRIVER_HANDLER")
     if raw_handler is None or not raw_handler.strip():
-        handler = _DEFAULT_DRIVER_HANDLER
+        handler = _default_driver_handler()
     else:
         handler = raw_handler.strip()
         if handler != _DISABLED_DRIVER_HANDLER and not os.path.isabs(handler):
             raise RuntimeError(
                 f"无效的 NEU_BOX_DRIVER_HANDLER: {raw_handler!r}"
                 f"（必须是绝对路径或 {_DISABLED_DRIVER_HANDLER!r}；"
-                f"留空表示使用打包的 {_DEFAULT_DRIVER_HANDLER}）",
+                f"留空表示使用打包的 {_default_driver_handler()}）",
             )
     # 默认值和自定义路径都需要校验，在写入配置前发现缺失或不可执行的文件。
     if handler != _DISABLED_DRIVER_HANDLER:

@@ -107,9 +107,11 @@ NVIDIA handler 跳过普通 CPU 容器，拒绝没有 Neu Box 授权声明的 GP
   文件，runtime 主路径只按 `NEU_BOX_DRIVER_HANDLER` 调用它们。**所有**
   `create`/`run`/`exec` 都会调用（包括没有 annotation 的容器）：要不要处理由
   handler 自己判断（见 `internal/driver` 的协议说明）。
-  - `NEU_BOX_DRIVER_HANDLER` 未配置/空 → 用打包的默认值
-    `/usr/libexec/neu-box/neu-box-ascend-guard`（**升级上来的机器行为不变**）；
-    `none` → 显式停用；其它值必须是绝对路径。
+  - `NEU_BOX_DRIVER_HANDLER` 未配置/空 → 用**包内所选 profile** 的默认值
+    （`/usr/share/neu-box/runtime.env.example`，由 `--profile` 决定：缺省
+    `nvidia` → `neu-box-nvidia-guard`，`ascend` → `neu-box-ascend-guard`）；
+    `none` → 显式停用；其它值必须是绝对路径。旧 Ascend 节点若原来没写这个键，
+    必须在升级前显式写上 `neu-box-ascend-guard`（缺键不再选 Ascend）。
   - handler 从 stdin 读一个 JSON 请求（`phase` 是 `prepare`（给 bundle 目录）或
     `exec`（给 Process JSON 路径）），往 stdout 写一个 JSON 答复
     （`ok`/`skip`/`deny`），日志走 stderr。**不经过 shell**。
@@ -123,8 +125,8 @@ NVIDIA handler 跳过普通 CPU 容器，拒绝没有 Neu Box 授权声明的 GP
 
 | handler | 管什么 |
 |---|---|
-| `neu-box-ascend-guard` | 昇腾能力位守卫（下面的「能力位守卫」），键 `NEU_BOX_CAP_GUARD` |
-| `neu-box-nvidia-guard` | NVIDIA 按 Worker 租约收敛 `NVIDIA_VISIBLE_DEVICES` 并排好官方 prestart hook，见 [`../../../docs/gpu-nvidia.md`](../../../docs/gpu-nvidia.md) |
+| `neu-box-nvidia-guard` | **默认**。NVIDIA 按 Worker 租约收敛 `NVIDIA_VISIBLE_DEVICES` 并排好官方 prestart hook，见 [`../../../docs/gpu-nvidia.md`](../../../docs/gpu-nvidia.md) |
+| `neu-box-ascend-guard` | 昇腾能力位守卫（下面的「能力位守卫」，必须显式选择），键 `NEU_BOX_CAP_GUARD` |
 
 外部 handler 的 prepare 请求示例（JSON 通过 stdin 传入）：
 
@@ -192,7 +194,7 @@ runc 杀掉 hook 时连错误信息都拿不到。
 `/etc/neu-box/runtime.env`（角色约定：`/etc/neu-box/<role>.env`，dotenv 格式，
 键一律 `NEU_BOX_*` 前缀）。这份文件由 `neubox node setup`
 生成和迁移，**不由 RPM 安装**。仓库里的
-`../../../deploy/config/runtime.env.example` 只是键的文档：
+`../../../deploy/config/<profile>/runtime.env.example` 只是键的文档：
 
 | 键 | 默认值 | 说明 |
 |---|---|---|
@@ -200,7 +202,7 @@ runc 杀掉 hook 时连错误信息都拿不到。
 | `NEU_BOX_HOOK` | `/usr/libexec/neu-box/neu-box-hook` | 注入进 config.json 的 hook 路径 |
 | `NEU_BOX_HOOK_PHASE` | `createRuntime` | 注入到哪个 OCI hook 阶段（`prestart` 可切回，见下面「phase 验证记录」） |
 | `NEU_BOX_REAL_RUNC` | `/usr/local/bin/runc` | wrapper 后面真正接的 runtime |
-| `NEU_BOX_DRIVER_HANDLER` | `/usr/libexec/neu-box/neu-box-ascend-guard` | 厂商驱动处理程序：绝对路径、`none`（显式停用）或留空（用默认值） |
+| `NEU_BOX_DRIVER_HANDLER` | 由包内 profile 模板给出（缺省 `nvidia` → `/usr/libexec/neu-box/neu-box-nvidia-guard`） | 厂商驱动处理程序：绝对路径、`none`（显式停用）或留空（用默认值） |
 | `NEU_BOX_DRIVER_TIMEOUT` | `10` | 单次 handler 调用的超时（秒，1..300） |
 | `NEU_BOX_NVIDIA_HOOK` | `/usr/bin/nvidia-container-runtime-hook` | **NVIDIA handler** 用的官方 prestart hook |
 | `NEU_BOX_NVIDIA_PROC_ROOT` | `/proc/driver/nvidia` | NVIDIA 驱动 procfs（读 `Device Minor` 与 `GPU UUID`） |
@@ -218,6 +220,11 @@ runc 杀掉 hook 时连错误信息都拿不到。
 `internal/nvidiaguard` 的 `Settings`）。`neubox node setup` 不读、不校验、
 不重写它们：文件里已有的值（含注释）按站点配置原样保留，新配置不会补上它们；
 Ascend handler 没配时自己默认 `drop`。
+
+取值顺序是 **内置兜底常量 < 包内 profile 模板 < `/etc/neu-box/runtime.env`
+< 进程环境变量**。包内模板是出厂默认值，不是覆盖层：站点在文件里显式写下的
+`NEU_BOX_DRIVER_HANDLER`（含 `none`）永远赢，所以同一个二进制配 NVIDIA 或
+Ascend 的默认包都不会改掉已有配置。
 
 文件里另有一个 `NEU_BOX_CONFIG_VERSION`，标记配置文件格式，与软件版本分开。
 `neubox node setup` 接受当前的版本 1，也接受未标版本的文件（视为版本 0），补齐

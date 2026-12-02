@@ -1280,7 +1280,7 @@ class Deployment:
         if not os.access(self.neubox_binary, os.X_OK):
             pytest.fail(
                 f"前置缺失：找不到可执行的 neubox {self.neubox_binary!r}；"
-                f"起服走 `neubox node setup`，该文件由 neuboxd RPM 装在 "
+                f"起服走 `neubox node setup`，该文件由 neubox RPM 装在 "
                 f"{DEFAULT_NEUBOX}。路径不同时用 --deployment-neubox 指定",
                 pytrace=False,
             )

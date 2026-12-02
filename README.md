@@ -22,9 +22,12 @@ Worker，同时提供 WebUI、命令行客户端和面向 Agent 的标准 HTTP �
 本仓库同时维护 Worker、Go 客户端和 OCI runtime；WebUI 独立维护。
 
 OCI runtime 通过 `NEU_BOX_DRIVER_HANDLER` 调用独立的驱动处理程序：默认使用
-Ascend 能力位守卫，NVIDIA 节点选择 `neu-box-nvidia-guard`。两者随同一个 RPM
-安装。NVIDIA 容器目前支持 Container Toolkit **legacy 模式的整卡分配**，配置与
-实机验收步骤见 [NVIDIA 节点说明](docs/gpu-nvidia.md)。
+`neu-box-nvidia-guard`（NVIDIA），昇腾节点显式选 `neu-box-ascend-guard`
+（Ascend 能力位守卫）。两者随同一个 RPM 安装。默认驱动目标是 NVIDIA：新装与
+未显式指定 handler 时均回落 `neu-box-nvidia-guard`；旧昇腾节点若原来没写这个键，
+升级前必须先补上 Ascend 配置（见[部署手册](docs/deployment.md)）。NVIDIA 容器
+目前支持 Container Toolkit **legacy 模式的整卡分配**，配置与实机验收步骤见
+[NVIDIA 节点说明](docs/gpu-nvidia.md)。
 
 ## 核心能力
 
@@ -54,7 +57,7 @@ Neu Box 由本仓库和 WebUI 仓库组成：
 
 | 仓库 | 职责 | 部署方式 |
 |---|---|---|
-| **[NeuBox](https://github.com/neu-box/NeuBox)** | Worker、设备沙盒、`neubox` 客户端、OCI runtime 与聚合测试 | 单个 `neuboxd` RPM |
+| **[NeuBox](https://github.com/neu-box/NeuBox)** | Worker、设备沙盒、`neubox` 客户端、OCI runtime 与聚合测试 | 单个 `neubox` RPM |
 | **[NeuOps](https://github.com/neu-box/NeuOps)** | 节点池、任务转发、实验记录与 Web 界面 | Python 3.11+ 源码运行 |
 
 本仓库通过 `thirds/webui` submodule 固定已验证的 WebUI 提交。
@@ -74,10 +77,12 @@ Neu Box 由本仓库和 WebUI 仓库组成：
 ### 安装节点组件
 
 从 [GitHub Releases](https://github.com/neu-box/NeuBox/releases) 下载与目标机器
-架构匹配的 `neuboxd` RPM 包含 Worker、client 和 runtime：
+架构匹配的 `neubox` RPM（包名 `neubox`，文件名带默认配置 profile）包含 Worker、
+client 和 runtime。`<profile>` 是 `nvidia`（缺省）或 `ascend`：两者程序完全相同，
+只有出厂默认配置不同：
 
 ```bash
-sudo dnf install ./neuboxd-<version>-<release>.<arch>.rpm
+sudo dnf install ./neubox-<profile>-<version>-<release>.<arch>.rpm
 sudoedit /etc/neu-box/worker.env  # RPM 已提供默认配置；按节点需要修改
 sudo neubox node setup
 curl -fsS http://127.0.0.1:59075/healthz
@@ -132,12 +137,16 @@ systemd 拒绝，因为直接停服务会跳过排空、备份和旧 BPF 清理�
 日常升级用一条固定命令，它按顺序完成暂停、安装或重装、setup 和健康检查：
 
 ```bash
-sudo neubox node update ./neuboxd-latest.<arch>.rpm
+sudo neubox node update ./neubox-<profile>-latest.<arch>.rpm
 ```
 
-发版产物同时包含带构建号的 `neuboxd-<version>-<release>.<arch>.rpm` 与稳定别名
-`neuboxd-latest.<arch>.rpm`，用别名就不必手抄构建号。也可以显式给出任意包的
+发版产物同时包含带构建号的 `neubox-<profile>-<version>-<release>.<arch>.rpm` 与稳定别名
+`neubox-<profile>-latest.<arch>.rpm`，用别名就不必手抄构建号。也可以显式给出任意包的
 路径；不要用 `*.rpm` 通配符，它会一次展开成多个参数。
+
+从旧包名 `neuboxd` 迁移到 `neubox` 不能直接 `node update`（旧包的 `%preun` 会
+因 Docker 仍引用 `neu-box-runtime` 拒绝卸载，进而中止改名事务）：`node update`
+会在停服前明确拒绝，按[部署手册](docs/deployment.md)做一次性人工迁移。
 
 从带独立 `neuboxctl` 的旧包升级时，`node update` 会自动识别旧 daemon 并用旧
 私有入口完成暂停这一步（旧入口可能是 `/usr/libexec/neu-box/bin/neuboxctl` 或
@@ -164,7 +173,7 @@ neubox check
 
 # 本机节点维护（只管理运行命令的这台机器）
 sudo neubox node status
-sudo neubox node update ./neuboxd-latest.<arch>.rpm
+sudo neubox node update ./neubox-<profile>-latest.<arch>.rpm
 
 # 当前终端独占两张设备卡
 neubox acquire --device-num 2
@@ -305,10 +314,12 @@ thirds/webui/         WebUI submodule
 - `API_VERSION` 与数据库 schema 版本是真正的兼容性依据
 - 构建入口为 `deploy/build_release.py`，产物写入 `dist/rpm/`
 - RPM Release 默认自动生成 UTC 构建标识，无需手工改号；`--release` 用于复现
-- 产物包含带构建号的包和一份 `neuboxd-latest.<arch>.rpm` 稳定别名
+- 产物包含带构建号的包和一份 `neubox-<profile>-latest.<arch>.rpm` 稳定别名
+- 默认配置 profile 用 `--profile nvidia|ascend` 选择（缺省 `nvidia`），
+  Worker/runtime 两份默认模板成对装进包；包名都是 `neubox`，不能并装
 - 构建不会因为 Worker、客户端与 RPM 展示版本不同而拒绝工作；`manifest.json`
   记录实际值用于排错
-- GitHub Release 使用 `v<version>` tag，并为 x86_64、aarch64 分别发布一个 RPM
+- GitHub Release 使用 `v<version>` tag，并为每个架构、每个 profile 各发布一个 RPM
 
 ## 参与项目
 

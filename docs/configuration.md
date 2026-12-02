@@ -9,14 +9,14 @@ Worker 从 `/etc/neu-box/worker.env` 读取配置，读取 `NEU_BOX_*` 变量和
 | `NEU_BOX_PORT` | `59075` | Worker 监听端口 |
 | `NEU_BOX_LISTEN` | `0.0.0.0` | Worker 监听地址 |
 | `NEU_BOX_HTTP_THREADS` | `8` | Waitress HTTP 线程数 |
-| `NEU_BOX_DEVICE_FILTER` | `davinci[0-9]+` | 设备名完整匹配正则；GPU 可设为 `nvidia[0-9]+` |
+| `NEU_BOX_DEVICE_FILTER` | `nvidia[0-9]+` | 设备名完整匹配正则；昇腾 NPU 节点设为 `davinci[0-9]+` |
 | `NEU_BOX_DB_PATH` | `/var/lib/neu-box/worker/neu_box.db` | SQLite 数据库 |
 | `NEU_BOX_TASK_LOG_DIR` | `/var/lib/neu-box/worker/task-logs` | 任务日志目录 |
 | `NEU_BOX_LOG_DIR` | `/var/log/neu-box` | 服务日志目录 |
 | `NEU_BOX_BACKUP_DIR` | `/var/backups/neu-box` | 数据库及维护时的配置备份目录 |
 | `NEU_BOX_SANDBOX_EXECUTABLE` | `/usr/libexec/neu-box/neu-box-sandbox` | 沙盒管理 CLI |
-| `NEU_BOX_DEVICE_INFO_SCRIPT` | `/usr/share/neu-box/info/npu_info.sh` | 设备状态脚本；GPU 节点改为 `gpu_info.sh` |
-| `NEU_BOX_AUXILIARY_DEVICES` | `davinci_manager,devmm_svm,hisi_hdc` | 容器要额外挂载、但**不算卡**的辅助设备节点名（逗号/空白分隔）。换厂商时替换它，设成空值表示没有辅助节点。它只影响挂载口径，分配口径永远只认 `NEU_BOX_DEVICE_FILTER` |
+| `NEU_BOX_DEVICE_INFO_SCRIPT` | `/usr/share/neu-box/info/gpu_info.sh` | 设备状态脚本；昇腾 NPU 节点设为 `npu_info.sh` |
+| `NEU_BOX_AUXILIARY_DEVICES` | 空 | 容器要额外挂载、但**不算卡**的辅助设备节点名（逗号/空白分隔）。默认空（NVIDIA：官方 Container Toolkit 自己注入设备与驱动库）。昇腾节点显式写 `davinci_manager,devmm_svm,hisi_hdc`。它只影响挂载口径，分配口径永远只认 `NEU_BOX_DEVICE_FILTER` |
 | `NEU_BOX_BPF_EXTRA_MAJORS` | `195` | eBPF 额外管控的设备 major（逗号/空白分隔）。见下方「eBPF 受管范围」 |
 | `NEU_BOX_BPF_SHARED_DEVICES` | `195:255` | 精确共享（不隔离）的设备 `major:minor` 清单，无通配。见下方「eBPF 受管范围」 |
 | `NEU_BOX_SANDBOX_REAPER_INTERVAL` | `30` | Reaper 扫描间隔（秒） |
@@ -25,7 +25,52 @@ Worker 从 `/etc/neu-box/worker.env` 读取配置，读取 `NEU_BOX_*` 变量和
 | `NEU_BOX_COMMAND_QUEUE_RECENT` | `30` | 状态接口返回的近期任务上限 |
 | `LOG_LEVEL` | `INFO` | 日志级别 |
 
-RPM 默认配置模板见 `deploy/config/worker.env.example`。
+## 默认配置 profile（nvidia / ascend）
+
+默认配置模板按 profile 分成两份，各含一对 `worker.env.example` +
+`runtime.env.example`：
+
+```
+deploy/config/nvidia/{worker,runtime}.env.example   # 缺省 profile
+deploy/config/ascend/{worker,runtime}.env.example
+```
+
+构建入口 `deploy/build_release.py --profile nvidia|ascend`（缺省 `nvidia`，
+`deploy/rpm/build_rpm.py` 同样支持）选一组**成对**装进包。选中 profile 的
+**两份模板**被装到三个路径：
+
+- `/etc/neu-box/worker.env`（同一份 worker 模板；`%config(noreplace)`，升级
+  安装时保留现有文件）
+- `/usr/share/neu-box/worker.env.example`（Worker 补缺用）
+- `/usr/share/neu-box/runtime.env.example`（runtime 补缺用）
+
+两个 profile 装的是**同一份程序**（Worker、client、wrapper、hook、两个
+handler 全都在），只有装进去的默认配置不同，RPM `Name` 都是 `neubox`，
+不能并装。发布文件名带 profile（`neubox-<profile>-<ver>-<rel>.<arch>.rpm`），
+稳定别名是 `neubox-<profile>-latest.<arch>.rpm`，两个 profile 用同一个
+`--release` 构建也不会互相覆盖。
+
+取值顺序按组件区分（不要当成一套统一规则）：
+
+- **Go runtime**（wrapper/hook/两个 handler，`config.Load`）：内置兜底常量
+  < 包内 `runtime.env.example` < `/etc/neu-box/runtime.env` < 该进程的环境
+  变量。所以 Ascend profile 的包在没有任何显式配置时得到 Ascend handler，
+  而环境变量或文件里显式写的 `NEU_BOX_DRIVER_HANDLER`（含 `none`）永远赢。
+- **Python setup**（`neubox node setup`）：只读 `/etc/neu-box/runtime.env` 的
+  现有值；缺失的 handler 用包内 `runtime.env.example` 补，再没有才用内置
+  常量。它不把对应的进程环境变量持久化进文件，`NEU_BOX_WORKER_URL` 仍然由
+  `NEU_BOX_PORT` 算出来。文件里已有的 handler/超时（含 `none`、自定义路径、
+  注释）原样保留。
+- **Worker**（`src/neu_box/config.py`）：仍是 `load_role_environment`
+  （`/etc/neu-box/worker.env`，环境变量优先且不覆盖已存在值）。唯一的例外是
+  `NEU_BOX_AUXILIARY_DEVICES`：进程环境/worker.env 都没给时才读
+  `/usr/share/neu-box/worker.env.example`，**不写回** `os.environ` —— 旧
+  `worker.env` 的小写别名迁移由 `setup` 的 `migrate_config` 负责，先塞
+  canonical 默认值进去会挡住它。
+
+`NEU_BOX_DEVICE_FILTER` 与 `NEU_BOX_DEVICE_INFO_SCRIPT` **没有**运行时补缺层：
+它们只来自 `/etc/neu-box/worker.env`。旧文件里缺这两个键的节点（无论装哪个
+profile）都要自己补上，否则受管设备集合为空。
 
 ## eBPF 受管范围
 
@@ -59,12 +104,39 @@ BPF 程序本身不认识任何厂商常量：加载时把两份规范化清单�
 `neubox node setup`。已经 pin 的 BPF 程序如果携带旧布局或与当前配置不同的
 策略，会被明确拒绝并要求重载，而不是就地替换或自动 detach。
 
-## GPU 节点
+## GPU 节点（nvidia profile）与昇腾 NPU 节点（ascend profile）
 
-NVIDIA 机器需要改几个键（`NEU_BOX_DEVICE_FILTER=nvidia[0-9]+`、设备脚本换成
-`gpu_info.sh`、`NEU_BOX_AUXILIARY_DEVICES=` 留空），并在 `runtime.env` 里把
-`NEU_BOX_DRIVER_HANDLER` 指向 `neu-box-nvidia-guard`。完整步骤与边界见
-[`gpu-nvidia.md`](gpu-nvidia.md)。
+`nvidia` profile（缺省）：`NEU_BOX_DEVICE_FILTER=nvidia[0-9]+`、设备信息脚本
+`gpu_info.sh`、`NEU_BOX_AUXILIARY_DEVICES=` 空，`NEU_BOX_DRIVER_HANDLER`
+指向 `neu-box-nvidia-guard`。完整步骤与边界见 [`gpu-nvidia.md`](gpu-nvidia.md)。
+
+`ascend` profile 的包已经带着昇腾默认值（filter、`npu_info.sh`、三个辅助
+节点、Ascend handler）。**新装** ascend profile 时这些值直接可用：
+
+- `NEU_BOX_DRIVER_HANDLER` 缺键 → 由包内 `runtime.env.example` 补成
+  `neu-box-ascend-guard`；
+- `NEU_BOX_AUXILIARY_DEVICES` 缺键 → 由包内 `worker.env.example` 补成三个
+  昇腾管理设备。
+
+已有配置不会被 profile 覆盖：`/etc/neu-box/worker.env` 是
+`%config(noreplace)`，`runtime.env` 由 setup 保留，所以从 `nvidia` profile 换
+到 `ascend`（或反过来）**不会**自动改写一个已经存在的文件里的显式值。旧
+`worker.env` 里没写 `NEU_BOX_DEVICE_FILTER` / `NEU_BOX_DEVICE_INFO_SCRIPT` 的
+节点，这两个键没有任何 fallback，必须自己补。完整样例：
+
+```bash
+# /etc/neu-box/worker.env
+NEU_BOX_DEVICE_FILTER=davinci[0-9]+
+NEU_BOX_DEVICE_INFO_SCRIPT=/usr/share/neu-box/info/npu_info.sh
+NEU_BOX_AUXILIARY_DEVICES=davinci_manager,devmm_svm,hisi_hdc
+
+# /etc/neu-box/runtime.env
+NEU_BOX_DRIVER_HANDLER=/usr/libexec/neu-box/neu-box-ascend-guard
+# 可选：NEU_BOX_CAP_GUARD=drop|deny|off（Ascend handler 私有，默认 drop）
+```
+
+`NEU_BOX_BPF_EXTRA_MAJORS=195` / `NEU_BOX_BPF_SHARED_DEVICES=195:255` 两种节点
+都保持默认值，不需要改。
 
 ## 旧配置迁移
 

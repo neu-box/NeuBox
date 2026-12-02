@@ -10,6 +10,7 @@
 """
 
 import os
+from pathlib import Path
 import re
 import stat
 
@@ -24,6 +25,10 @@ _AUXILIARY = {
     'devmm_svm': (511, 0),
     'hisi_hdc': (510, 0),
 }
+# 昇腾节点必须**显式**配置的辅助节点。测试自带的局部清单（不引用生产常量，
+# 否则就成了拿实现自证）：通过 NEU_BOX_AUXILIARY_DEVICES 注入模块。
+ASCEND_AUXILIARY_NAMES = ('davinci_manager', 'devmm_svm', 'hisi_hdc')
+ASCEND_AUXILIARY = ','.join(ASCEND_AUXILIARY_NAMES)
 
 
 class _FakeStat:
@@ -57,7 +62,7 @@ def _char(major, minor):
     return _FakeStat(stat.S_IFCHR | 0o660, os.makedev(major, minor))
 
 
-def _fake_dev(monkeypatch, filter_pattern, extra=None, absent=()):
+def _fake_dev(monkeypatch, filter_pattern, extra=None, absent=(), auxiliary=None):
     entries = {name: _char(*spec) for name, spec in _CARDS.items()}
     entries.update({name: _char(*spec) for name, spec in _AUXILIARY.items()})
     entries.update(dict(extra or {}))
@@ -68,6 +73,13 @@ def _fake_dev(monkeypatch, filter_pattern, extra=None, absent=()):
         devices, 'env_text', lambda key: filter_pattern if key ==
         'NEU_BOX_DEVICE_FILTER' else '',
     )
+    # 辅助清单没有内置的厂商默认值（默认是空）：测试要固定环境，否则会读到
+    # 跑测试这台机器上的真实 worker.env 或包内 profile 模板。
+    monkeypatch.setattr(
+        devices, 'PACKAGED_WORKER_DEFAULT',
+        Path('/nonexistent/worker.env.example'),
+    )
+    monkeypatch.setenv('NEU_BOX_AUXILIARY_DEVICES', auxiliary or '')
 
 
 # ── 分配口径: 只有卡 ─────────────────────────────────────────────
@@ -113,18 +125,18 @@ def test_card_major_is_the_only_major_in_the_allocation_set(monkeypatch):
 
 # ── 挂载口径: 卡 + 驱动管理设备 ─────────────────────────────────
 
-def test_node_paths_adds_the_driver_auxiliary_nodes(monkeypatch):
-    """容器 ``--device`` 必须带上 manager / hdc / svm，否则驱动初始化不了。
+def test_node_paths_adds_the_explicitly_configured_auxiliary_nodes(monkeypatch):
+    """显式配了昇腾清单时，容器 ``--device`` 必须带上 manager / hdc / svm。
 
     变异: ``node_paths`` 退回成 ``scan_nodes`` 的纯路径投影（就是改之前的
     样子），这条会红 —— 也就是漏掉了 manager / hdc / devmm_svm。
     """
-    _fake_dev(monkeypatch, 'davinci[0-9]+')
+    _fake_dev(monkeypatch, 'davinci[0-9]+', auxiliary=ASCEND_AUXILIARY)
 
     paths = devices.node_paths()
 
     assert paths[:3] == ['/dev/davinci0', '/dev/davinci1', '/dev/davinci2']
-    for name in devices.AUXILIARY_DEVICE_NAMES:
+    for name in ASCEND_AUXILIARY_NAMES:
         assert f'/dev/{name}' in paths, f'{name} 必须挂进容器'
 
 
@@ -134,10 +146,10 @@ def test_auxiliary_nodes_cannot_come_from_the_card_filter(monkeypatch):
     这就是它们必须单独列的原因，也是"把它们并进 filter 就好了"这种改法
     在这里会红的原因。
     """
-    _fake_dev(monkeypatch, 'davinci[0-9]+')
+    _fake_dev(monkeypatch, 'davinci[0-9]+', auxiliary=ASCEND_AUXILIARY)
     regex = re.compile('davinci[0-9]+')
 
-    for name in devices.AUXILIARY_DEVICE_NAMES:
+    for name in ASCEND_AUXILIARY_NAMES:
         assert not regex.fullmatch(name)
         assert f'/dev/{name}' not in [
             path for path, _device in devices.scan_nodes()
@@ -156,7 +168,7 @@ def test_no_managed_card_means_no_device_nodes_at_all(monkeypatch):
 
 def test_node_paths_skips_missing_and_non_character_auxiliary_nodes(monkeypatch):
     """辅助节点不存在、或者同名但不是字符设备 → 跳过，不塞进 ``--device``。"""
-    _fake_dev(monkeypatch, 'davinci[0-9]+', extra={
+    _fake_dev(monkeypatch, 'davinci[0-9]+', auxiliary=ASCEND_AUXILIARY, extra={
         'devmm_svm': _FakeStat(stat.S_IFREG | 0o644, 0),  # 同名普通文件
     }, absent=('hisi_hdc',))
 
@@ -168,7 +180,7 @@ def test_node_paths_skips_missing_and_non_character_auxiliary_nodes(monkeypatch)
 
 
 def test_auxiliary_node_paths_reports_what_exists(monkeypatch):
-    _fake_dev(monkeypatch, 'davinci[0-9]+')
+    _fake_dev(monkeypatch, 'davinci[0-9]+', auxiliary=ASCEND_AUXILIARY)
 
     assert devices.auxiliary_node_paths() == [
         '/dev/davinci_manager', '/dev/devmm_svm', '/dev/hisi_hdc',
@@ -185,7 +197,7 @@ def test_container_host_config_receives_the_auxiliary_nodes(monkeypatch, tmp_pat
     """
     from neu_box.execution.docker import DockerCommandExecutor
 
-    _fake_dev(monkeypatch, 'davinci[0-9]+')
+    _fake_dev(monkeypatch, 'davinci[0-9]+', auxiliary=ASCEND_AUXILIARY)
     monkeypatch.setattr(
         'neu_box.execution.docker.SbxManager.get_instance',
         classmethod(lambda cls: object()),
@@ -236,18 +248,96 @@ def _fake_dev_with_env(monkeypatch, filter_pattern, auxiliary=None, extra=None, 
         devices, 'env_text',
         lambda key: filter_pattern if key == 'NEU_BOX_DEVICE_FILTER' else '',
     )
+    monkeypatch.setattr(
+        devices, 'PACKAGED_WORKER_DEFAULT',
+        Path('/nonexistent/worker.env.example'),
+    )
     for key, value in values.items():
         monkeypatch.setenv(key, value)
 
 
-def test_default_auxiliary_list_is_the_ascend_three(monkeypatch):
-    """不配新键时行为不变：默认还是昇腾那三个节点（兼容既有部署）。"""
+def test_default_auxiliary_list_is_empty(monkeypatch):
+    """不配这个键时没有辅助节点 —— 与 NVIDIA 默认一致。
+
+    旧版本这里默认是昇腾那三个；现在昇腾节点必须显式写清单。
+    """
+    monkeypatch.setattr(
+        devices, 'PACKAGED_WORKER_DEFAULT',
+        Path('/nonexistent/worker.env.example'),
+    )
     monkeypatch.delenv('NEU_BOX_AUXILIARY_DEVICES', raising=False)
 
-    assert devices.auxiliary_device_names() == devices.AUXILIARY_DEVICE_NAMES
-    assert devices.AUXILIARY_DEVICE_NAMES == (
+    assert devices.auxiliary_device_names() == ()
+    assert devices.AUXILIARY_DEVICE_NAMES == ()
+
+
+def test_packaged_ascend_profile_supplies_the_auxiliary_list(monkeypatch, tmp_path):
+    """env 里缺这个键时，取**包里选中的** Worker profile 模板（Ascend 三节点）。"""
+    packaged = tmp_path / 'worker.env.example'
+    packaged.write_text(
+        f'NEU_BOX_AUXILIARY_DEVICES={ASCEND_AUXILIARY}\n', encoding='utf-8',
+    )
+    monkeypatch.setattr(devices, 'PACKAGED_WORKER_DEFAULT', packaged)
+    monkeypatch.delenv('NEU_BOX_AUXILIARY_DEVICES', raising=False)
+
+    assert devices.auxiliary_device_names() == ASCEND_AUXILIARY_NAMES
+
+
+def test_packaged_nvidia_profile_means_no_auxiliary_nodes(monkeypatch, tmp_path):
+    """NVIDIA profile 的模板是空清单：缺键 = 没有辅助节点（不是无卡）。"""
+    packaged = tmp_path / 'worker.env.example'
+    packaged.write_text(
+        'NEU_BOX_DEVICE_FILTER=nvidia[0-9]+\nNEU_BOX_AUXILIARY_DEVICES=\n',
+        encoding='utf-8',
+    )
+    monkeypatch.setattr(devices, 'PACKAGED_WORKER_DEFAULT', packaged)
+    monkeypatch.delenv('NEU_BOX_AUXILIARY_DEVICES', raising=False)
+
+    assert devices.auxiliary_device_names() == ()
+
+
+def test_explicit_empty_value_overrides_the_packaged_profile(monkeypatch, tmp_path):
+    """显式空值压过模板：站点可以只关辅助节点而不换 profile。"""
+    packaged = tmp_path / 'worker.env.example'
+    packaged.write_text(
+        f'NEU_BOX_AUXILIARY_DEVICES={ASCEND_AUXILIARY}\n', encoding='utf-8',
+    )
+    monkeypatch.setattr(devices, 'PACKAGED_WORKER_DEFAULT', packaged)
+    monkeypatch.setenv('NEU_BOX_AUXILIARY_DEVICES', '')
+
+    assert devices.auxiliary_device_names() == ()
+
+
+def test_packaged_profile_fallback_does_not_write_os_environ(monkeypatch, tmp_path):
+    """只读模板补缺，不写 os.environ：否则会挡住旧 worker.env 的小写别名迁移。"""
+    packaged = tmp_path / 'worker.env.example'
+    packaged.write_text(
+        f'NEU_BOX_AUXILIARY_DEVICES={ASCEND_AUXILIARY}\n', encoding='utf-8',
+    )
+    monkeypatch.setattr(devices, 'PACKAGED_WORKER_DEFAULT', packaged)
+    monkeypatch.delenv('NEU_BOX_AUXILIARY_DEVICES', raising=False)
+
+    assert devices.auxiliary_device_names() == ASCEND_AUXILIARY_NAMES
+    assert 'NEU_BOX_AUXILIARY_DEVICES' not in os.environ
+
+
+def test_ascend_auxiliary_list_must_be_configured_explicitly(monkeypatch):
+    """昇腾节点的三个管理设备是**显式示例**，不再是泛用默认值。"""
+    assert ASCEND_AUXILIARY_NAMES == (
         'davinci_manager', 'devmm_svm', 'hisi_hdc',
     )
+    monkeypatch.setenv(
+        'NEU_BOX_AUXILIARY_DEVICES',
+        ','.join(ASCEND_AUXILIARY_NAMES),
+    )
+    _fake_dev_with_env(monkeypatch, 'davinci[0-9]+')
+
+    assert devices.auxiliary_device_names() == ASCEND_AUXILIARY_NAMES
+    paths = devices.node_paths()
+    for name in ASCEND_AUXILIARY_NAMES:
+        assert f'/dev/{name}' in paths
+    # 显式配了辅助节点也仍然不改变分配口径。
+    assert devices.discover_nodes() == ['234:0', '234:1', '234:2']
 
 
 def test_auxiliary_list_can_be_replaced(monkeypatch):
@@ -271,12 +361,17 @@ def test_auxiliary_list_can_be_replaced(monkeypatch):
 
 
 def test_empty_auxiliary_list_means_none(monkeypatch):
-    """显式空串 = 这台机器没有辅助节点（NVIDIA 的常见配置）。"""
+    """显式空串 = 这台机器没有辅助节点（与不配这个键同义）。"""
     monkeypatch.setenv('NEU_BOX_AUXILIARY_DEVICES', '')
     _fake_dev_with_env(monkeypatch, 'davinci[0-9]+')
 
     assert devices.auxiliary_device_names() == ()
     assert devices.auxiliary_node_paths() == []
+    # 没有辅助节点不等于没有卡：分配口径照旧。
+    assert devices.discover_nodes() == ['234:0', '234:1', '234:2']
+    assert devices.node_paths() == [
+        '/dev/davinci0', '/dev/davinci1', '/dev/davinci2',
+    ]
 
 
 def test_auxiliary_list_supports_commas_and_spaces(monkeypatch):

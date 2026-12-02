@@ -68,7 +68,7 @@ func testConfig(t *testing.T) config.Config {
 	cfg := config.Default()
 	cfg.RealRunc = "/bin/true"
 	cfg.HookPath = "/usr/libexec/neu-box/neu-box-hook"
-	// 默认指向一个能正常答复的假 handler：真机上这里是打包的 Ascend helper，
+	// 默认指向一个能正常答复的假 handler：真机上这里是打包的 NVIDIA guard，
 	// 测试里不能依赖装机路径存在。
 	cfg.DriverHandler = skipHandler(t)
 	cfg.DriverTimeout = "5"
@@ -746,15 +746,20 @@ func TestExecHandlerReceivesExecPhase(t *testing.T) {
 	}
 }
 
-// 默认配置（老 runtime.env 没有新键）必须仍然启用打包的 Ascend helper ——
-// 这是"升级不丢保护"的落地点。
-func TestPrepareUsesDefaultAscendHandlerWhenUnset(t *testing.T) {
-	cfg := config.Default()
-	cfg.RealRunc = "/bin/true"
-	if cfg.DriverHandler != "/usr/libexec/neu-box/neu-box-ascend-guard" {
-		t.Fatalf("默认 handler = %q", cfg.DriverHandler)
+// 没有显式 handler 的 runtime.env 必须拿到**包内所选 profile** 的默认 handler。
+// 这里用临时模板代替 /usr/share/neu-box/runtime.env.example，测试不依赖装机
+// 内容；模板是 Ascend profile 时，二进制里硬编码的 NVIDIA 兜底不能抢走它。
+func TestPrepareUsesThePackagedProfileHandlerWhenUnset(t *testing.T) {
+	packaged := filepath.Join(t.TempDir(), "runtime.env.example")
+	if err := os.WriteFile(packaged, []byte(
+		"NEU_BOX_DRIVER_HANDLER=/usr/libexec/neu-box/neu-box-ascend-guard\n"), 0o644); err != nil {
+		t.Fatalf("写包内默认模板：%v", err)
 	}
-	// 老配置文件（一个键都没有）走 Load 之后仍然指向它，且带默认超时。
+	original := config.PackagedDefaultsPath
+	config.PackagedDefaultsPath = packaged
+	defer func() { config.PackagedDefaultsPath = original }()
+
+	// 老配置文件（一个键都没有）走 Load 之后仍然指向模板给的 handler，且带默认超时。
 	path := filepath.Join(t.TempDir(), "runtime.env")
 	if err := os.WriteFile(path, []byte("NEU_BOX_CONFIG_VERSION=1\nNEU_BOX_CAP_GUARD=drop\n"), 0o640); err != nil {
 		t.Fatalf("写 runtime.env：%v", err)
@@ -766,10 +771,40 @@ func TestPrepareUsesDefaultAscendHandlerWhenUnset(t *testing.T) {
 		t.Fatalf("老配置不该有警告：%v", warn)
 	}
 	if loaded.DriverHandler != "/usr/libexec/neu-box/neu-box-ascend-guard" {
-		t.Fatalf("老配置必须继续启用 Ascend 保护，实际 %q", loaded.DriverHandler)
+		t.Fatalf("缺键配置该回落包内 profile 的 handler，实际 %q", loaded.DriverHandler)
 	}
 	if loaded.DriverTimeout != "10" {
 		t.Fatalf("默认超时 = %q", loaded.DriverTimeout)
+	}
+}
+
+// 显式写了 Ascend handler 的旧配置必须原样生效（默认值变更不得改写站点选择）。
+func TestPreparePreservesExplicitAscendHandler(t *testing.T) {
+	// 包内模板是 NVIDIA，用户文件显式写 Ascend：用户文件赢。
+	packaged := filepath.Join(t.TempDir(), "runtime.env.example")
+	if err := os.WriteFile(packaged, []byte(
+		"NEU_BOX_DRIVER_HANDLER=/usr/libexec/neu-box/neu-box-nvidia-guard\n"), 0o644); err != nil {
+		t.Fatalf("写包内默认模板：%v", err)
+	}
+	original := config.PackagedDefaultsPath
+	config.PackagedDefaultsPath = packaged
+	defer func() { config.PackagedDefaultsPath = original }()
+
+	path := filepath.Join(t.TempDir(), "runtime.env")
+	if err := os.WriteFile(path, []byte(
+		"NEU_BOX_CONFIG_VERSION=1\n"+
+			"NEU_BOX_DRIVER_HANDLER=/usr/libexec/neu-box/neu-box-ascend-guard\n"+
+			"NEU_BOX_CAP_GUARD=drop\n"), 0o640); err != nil {
+		t.Fatalf("写 runtime.env：%v", err)
+	}
+	t.Setenv("NEU_BOX_DRIVER_HANDLER", "")
+	t.Setenv("NEU_BOX_DRIVER_TIMEOUT", "")
+	loaded, warn := config.Load(path)
+	if warn != nil {
+		t.Fatalf("显式 Ascend 配置不该有警告：%v", warn)
+	}
+	if loaded.DriverHandler != "/usr/libexec/neu-box/neu-box-ascend-guard" {
+		t.Fatalf("显式 Ascend handler 必须保留，实际 %q", loaded.DriverHandler)
 	}
 }
 
