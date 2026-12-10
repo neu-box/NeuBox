@@ -242,9 +242,11 @@ void validate_pinned_maps(int program_descriptor) {
 // 比对期望策略与内核里实际生效的配置。load/create 都要过这一关: 同一份
 // worker 配置下的所有加载路径必须给出同一份策略。
 void validate_pinned_policy(int program_descriptor, const BpfPolicy& policy,
-                            std::uint64_t host_mnt_ns) {
+                            std::uint64_t host_mnt_ns,
+                            std::uint64_t host_user_ns) {
     const BpfConfig actual = read_associated_rodata_config(program_descriptor);
-    const std::string mismatch = describe_config_mismatch(actual, policy, host_mnt_ns);
+    const std::string mismatch = describe_config_mismatch(
+        actual, policy, host_mnt_ns, host_user_ns);
     if (!mismatch.empty()) {
         throw_reload_required("pinned BPF 策略与当前配置不一致: " + mismatch);
     }
@@ -300,9 +302,15 @@ void configure_device_block_object(bpf_object* object, const BpfConfig& values) 
 
 void load_fresh_object(const fs::path& object_path, const BpfPolicy& policy) {
     BpfObject object = open_object(object_path);
-    // 加载者自己的 mount namespace 就是判定里的"宿主机": CLI 以宿主身份
-    // 运行（它本来就需要 root 与 cgroup 写权限），容器里的进程拿不到它。
-    const BpfConfig values = config_from_policy(policy, mount_namespace_of(::getpid()));
+    // 加载者自己的 mount/user namespace 就是判定里的"宿主机": CLI 以宿主
+    // 身份运行（它本来就需要 root 与 cgroup 写权限），容器里的进程拿不到
+    // 这两个 namespace。任一 identity 缺失都在这里拒绝加载，绝不写入 0。
+    const std::uint64_t host_mnt_ns = mount_namespace_of(::getpid());
+    const std::uint64_t host_user_ns = user_namespace_of(::getpid());
+    if (host_mnt_ns == 0 || host_user_ns == 0) {
+        throw std::runtime_error("无法读取宿主 mount/user namespace，拒绝加载 BPF");
+    }
+    const BpfConfig values = config_from_policy(policy, host_mnt_ns, host_user_ns);
     configure_device_block_object(object.get(), values);
 
     bpf_program* program = bpf_object__find_program_by_name(object.get(), "device_reserve");
@@ -409,7 +417,14 @@ void ensure_bpf_ready(const fs::path& object_path, const BpfPolicy& policy) {
         validate_pinned_maps(program.get());
         // 程序对不代表策略对: .rodata 里的 scope/host namespace 也必须与
         // 当前配置一致，否则旧 pin 会继续执行一份已经不成立的策略。
-        validate_pinned_policy(program.get(), policy, mount_namespace_of(::getpid()));
+        const std::uint64_t host_mnt_ns = mount_namespace_of(::getpid());
+        const std::uint64_t host_user_ns = user_namespace_of(::getpid());
+        if (host_mnt_ns == 0 || host_user_ns == 0) {
+            throw std::runtime_error(
+                "无法读取宿主 mount/user namespace，拒绝复用 pinned BPF");
+        }
+        validate_pinned_policy(program.get(), policy,
+                               host_mnt_ns, host_user_ns);
         Fd cgroup = open_root_cgroup();
         if (!is_attached(cgroup.get(), program.get()) &&
             bpf_prog_attach(program.get(), cgroup.get(), BPF_CGROUP_DEVICE, BPF_F_ALLOW_MULTI) !=

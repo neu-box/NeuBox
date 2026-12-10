@@ -325,7 +325,7 @@ class Deployment:
     ):
         self.url = url.rstrip("/")
         self.client = WorkerClient(self.url)
-        self.user = user or current_user()
+        self.user = user or default_task_user()
         self.config_path = config
         self.manifest_path = manifest
         self.service = service
@@ -779,19 +779,34 @@ class Deployment:
         info = os.stat(self.device_node(minor))
         return f"{os.major(info.st_rdev)}:{os.minor(info.st_rdev)}"
 
-    @staticmethod
-    def probe_device_open(path: str, timeout: int = 10) -> int:
+    def probe_device_open(self, path: str, timeout: int = 10,
+                          *, user: str | None = None,
+                          drop_privileges: bool = True) -> int:
         """沙盒外探测设备节点能否打开。
 
-        用 fork 出来的子进程 + SIGALRM 限时，不依赖 coreutils 的 timeout，
-        也不会让驱动 open 卡住整个验收。
+        默认 fork 后显式降到 ``deployment.user``（真实 UID/GID + supplementary
+        groups），这样普通 ``sudo neubox node test`` 不会把 root 当成外部非特权
+        用户。``drop_privileges=False`` 仅供 host-root 行为探测。
+        用 SIGALRM 限时，不依赖 coreutils 的 timeout，也不会让驱动 open 卡住
+        整个验收。
         """
         if not hasattr(os, "fork"):  # pragma: no cover - Linux 上恒有
             pytest.fail("os.fork 不可用，无法做设备 open 探测", pytrace=False)
+        target = user or self.user
+        try:
+            account = pwd.getpwnam(target)
+        except KeyError:
+            pytest.fail(
+                f"设备 open 探测用户 {target!r} 不存在；请用 --user 指定非 root 用户",
+                pytrace=False,
+            )
+        groups = os.getgrouplist(account.pw_name, account.pw_gid)
         pid = os.fork()
         if pid == 0:  # 子进程
             try:
                 signal.alarm(timeout)
+                if drop_privileges:
+                    drop_probe_privileges(account, groups)
                 descriptor = os.open(path, os.O_RDWR | os.O_NONBLOCK)
                 os.close(descriptor)
                 os._exit(OPEN_OK)
@@ -805,6 +820,12 @@ class Deployment:
         if os.WIFSIGNALED(status):
             return OPEN_TIMEOUT
         return os.WEXITSTATUS(status)
+
+    def probe_device_open_as_root(self, path: str, timeout: int = 10) -> int:
+        """沙盒外以宿主 root 身份探测；调用方应先确认当前进程确实是 root。"""
+        return self.probe_device_open(
+            path, timeout, drop_privileges=False,
+        )
 
     # ── 沙盒 ────────────────────────────────────────────────────
 
@@ -1728,6 +1749,43 @@ def neubox_sandbox_name(binary: str, *args: str, timeout: float = 180.0) -> str:
     return match.group(1)
 
 
+def drop_probe_privileges(account, groups, *,
+                          geteuid=os.geteuid, getegid=os.getegid,
+                          setgroups=os.setgroups, setgid=os.setgid,
+                          setuid=os.setuid) -> None:
+    """Drop a forked probe to an exact non-root identity.
+
+    Supplementary groups must be set before GID/UID.  If the process is already
+    non-root, only an exact UID/GID match is accepted; it must not silently
+    probe as a different user.
+    """
+    if geteuid() != 0:
+        if geteuid() != account.pw_uid or getegid() != account.pw_gid:
+            raise PermissionError(
+                f"不能从 UID/GID {geteuid()}:{getegid()} 切到 "
+                f"{account.pw_uid}:{account.pw_gid}"
+            )
+        return
+    setgroups(list(groups))
+    setgid(account.pw_gid)
+    setuid(account.pw_uid)
+
+
+def default_task_user() -> str:
+    """Default ordinary-task user, preferring sudo's invoking non-root user."""
+    current = current_user()
+    try:
+        current_uid = user_uid(current)
+    except KeyError:
+        return current
+    if current_uid != 0:
+        return current
+    sudo_user = os.environ.get("SUDO_USER", "").strip()
+    if sudo_user and user_exists(sudo_user) and user_uid(sudo_user) != 0:
+        return sudo_user
+    return current
+
+
 def current_user() -> str:
     """当前进程的 Linux 用户名。"""
     try:
@@ -1742,6 +1800,10 @@ def user_exists(name: str) -> bool:
     except KeyError:
         return False
     return True
+
+
+def user_uid(name: str) -> int:
+    return pwd.getpwnam(name).pw_uid
 
 
 class SandboxShell:

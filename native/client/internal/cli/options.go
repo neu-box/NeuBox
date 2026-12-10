@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"strconv"
 	"strings"
+	"time"
 )
 
 type resourceOptions struct {
@@ -26,6 +27,8 @@ type acquireOptions struct {
 type submitOptions struct {
 	resourceOptions
 	priority      int
+	timeout       time.Duration
+	timeoutSet    bool
 	wait          bool
 	command       string
 	commandSet    bool

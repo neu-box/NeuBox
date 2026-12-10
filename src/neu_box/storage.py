@@ -36,6 +36,7 @@ import threading
 import time
 
 from neu_box.config import env_text, user_data_dir
+from neu_box.execution.timeout import parse_task_timeout
 from neu_box.migrations.engine import require_current_schema
 
 
@@ -49,7 +50,9 @@ REQUIRED_COLUMNS = {
         "mem", "devices", "stdout", "stderr", "returncode", "timed_out",
         "error", "created_at", "started_at", "finished_at", "device_num",
         "device_ids", "est_time", "target_spec", "priority",
-        "command_mode", "command_argv",
+        "command_mode", "command_argv", "timeout_seconds",
+        "effective_timeout_seconds", "execution_started_at", "deadline_at",
+        "timeout_metadata_version",
     ),
     "sandboxes": (
         "name", "cpu", "mem", "devices", "cgroup_path", "created_at",
@@ -145,7 +148,9 @@ class Database:
                     device_num: int = 0, device_ids: list = None,
                     target: dict | None = None, est_time: int = 0,
                     priority: int = 0, *, command_mode: str = 'command',
-                    command_argv: list[str] | None = None):
+                    command_argv: list[str] | None = None,
+                    timeout_seconds: float | None = None,
+                    effective_timeout_seconds: float | None = None):
         if not isinstance(priority, int) or isinstance(priority, bool) \
                 or not 0 <= priority <= 1:
             raise ValueError(
@@ -154,20 +159,28 @@ class Database:
             raise ValueError(f'不支持的任务执行模式: {command_mode!r}')
         if command_mode == 'argv' and not command_argv:
             raise ValueError('argv 任务必须提供 command_argv')
+        timeout_seconds = parse_task_timeout(timeout_seconds)
+        effective_timeout_seconds = parse_task_timeout(
+            effective_timeout_seconds
+            if effective_timeout_seconds is not None else timeout_seconds
+        )
         conn = self._get_conn()
         target = dict(target or {'type': 'host'})
         conn.execute(
             'INSERT INTO tasks (task_id, user_id, command, status, position, '
             'cpu, mem, devices, created_at, device_num, device_ids, '
-            'target_spec, est_time, priority, command_mode, command_argv) '
-            'VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
+            'target_spec, est_time, priority, command_mode, command_argv, '
+            'timeout_seconds, effective_timeout_seconds, '
+            'timeout_metadata_version) '
+            'VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
             (task_id, user_id, command, 'queued', position,
              cpu, mem, json.dumps(devices or []), time.time(), device_num,
              json.dumps(device_ids or []),
              json.dumps(target, ensure_ascii=False), est_time, priority,
              command_mode,
              json.dumps(command_argv, ensure_ascii=False)
-             if command_argv is not None else None))
+             if command_argv is not None else None,
+             timeout_seconds, effective_timeout_seconds, 1))
         conn.commit()
 
     def update_task_status(self, task_id: str, status: str,
@@ -185,6 +198,37 @@ class Database:
             conn.execute(
                 'UPDATE tasks SET status=? WHERE task_id=?',
                 (status, task_id))
+        conn.commit()
+
+    def update_task_execution_start(self, task_id: str,
+                                    execution_started_at: float,
+                                    deadline_at: float | None):
+        """Record the actual execution start and its wall-clock deadline.
+
+        Only the timeout metadata columns change; ``started_at`` keeps its
+        existing dispatch-time meaning for older consumers.
+        """
+        conn = self._get_conn()
+        conn.execute(
+            'UPDATE tasks SET execution_started_at=?, deadline_at=? '
+            'WHERE task_id=?',
+            (float(execution_started_at), deadline_at, task_id),
+        )
+        conn.commit()
+
+    def update_task_timeout_metadata(self, task_id: str,
+                                     timeout_seconds: float | None,
+                                     effective_timeout_seconds: float | None,
+                                     version: int = 1):
+        """Persist the one-time effective timeout for a recovered legacy row."""
+        timeout_seconds = parse_task_timeout(timeout_seconds)
+        effective_timeout_seconds = parse_task_timeout(effective_timeout_seconds)
+        conn = self._get_conn()
+        conn.execute(
+            'UPDATE tasks SET timeout_seconds=?, effective_timeout_seconds=?, '
+            'timeout_metadata_version=? WHERE task_id=?',
+            (timeout_seconds, effective_timeout_seconds, int(version), task_id),
+        )
         conn.commit()
 
     def update_task_result(self, task_id: str, status: str,

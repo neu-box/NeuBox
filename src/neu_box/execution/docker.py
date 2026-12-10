@@ -29,6 +29,8 @@ import os
 import signal
 import threading
 import time
+from typing import Callable
+
 from neu_box.execution import logs
 from neu_box.execution.process import CommandBackend, result
 from neu_box.runtime import cgroup, devices
@@ -47,6 +49,12 @@ logger = logging.getLogger(__name__)
 _POLL_INTERVAL = 0.05
 _REGISTRATION_TIMEOUT = 30.0
 _DOCKER_API_TIMEOUT = 30
+
+
+class _ExecutionTimeout(RuntimeError):
+    """The optional per-task execution deadline expired during startup."""
+
+
 def _memory_bytes(value) -> int:
     """把 "2G" / "512M" / "0" 换算成字节数。"""
     text = str(value or '0').strip()
@@ -73,10 +81,12 @@ class DockerCommandExecutor(CommandBackend):
         sandbox_name: str,
         devices: list[str],
         log_path: str,
+        on_started: Callable[[], float | None] | None = None,
     ):
         self.task = task
         self.sandbox_name = sandbox_name
         self.devices = list(devices)
+        self.on_started = on_started
         self.target = dict(
             task.get('target_spec')
             or task.get('target')
@@ -193,7 +203,8 @@ class DockerCommandExecutor(CommandBackend):
         )
         return self._container_id
 
-    def _wait_identity(self, client) -> ContainerIdentity | None:
+    def _wait_identity(self, client, deadline: float | None = None,
+                       ) -> ContainerIdentity | None:
         """等容器 init 就绪并解析身份。
 
         **返回 ``None`` = 容器在我们看清它之前就已经退出**（短命令的正常结束
@@ -201,11 +212,15 @@ class DockerCommandExecutor(CommandBackend):
         ``/proc/<pid>``，容器退干净之后没有身份可读，这不是错误，调用方必须
         把 ``None`` 和"拿到身份"分开处理（见 ``_verify_registration``）。
         """
-        deadline = time.monotonic() + _REGISTRATION_TIMEOUT
+        registration_deadline = time.monotonic() + _REGISTRATION_TIMEOUT
+        if deadline is not None:
+            registration_deadline = min(registration_deadline, deadline)
         last_error = None
-        while time.monotonic() < deadline:
+        while time.monotonic() < registration_deadline:
+            if deadline is not None and time.monotonic() >= deadline:
+                raise _ExecutionTimeout('execution deadline expired')
             try:
-                remaining = max(1, int(deadline - time.monotonic()))
+                remaining = max(1, int(registration_deadline - time.monotonic()))
                 return container_identity(self._container_id, timeout=remaining)
             except DockerExecutorError as exc:
                 last_error = exc
@@ -219,6 +234,8 @@ class DockerCommandExecutor(CommandBackend):
                     # 就抛了，走到这里只可能是跑完了。
                     return None
                 raise
+        if deadline is not None and time.monotonic() >= deadline:
+            raise _ExecutionTimeout('execution deadline expired')
         raise DockerExecutorError(
             f'容器 {self._container_id} 未在 {_REGISTRATION_TIMEOUT:.0f}s 内'
             f'就绪（最后一个错误: {last_error}）',
@@ -263,8 +280,15 @@ class DockerCommandExecutor(CommandBackend):
             ) from exc
 
     def _kill(self, client):
+        """SIGKILL the task container; never use the graceful stop path here."""
         try:
-            client.containers.get(self._container_id).kill()
+            container = client.containers.get(self._container_id)
+            try:
+                container.kill(signal='SIGKILL')
+            except TypeError:
+                # Test doubles / older docker-py do not expose the signal
+                # keyword; their default is also SIGKILL.
+                container.kill()
         except Exception:
             logger.exception('终止容器 %s 失败', self._container_id)
 
@@ -286,8 +310,10 @@ class DockerCommandExecutor(CommandBackend):
         thread.start()
         self._log_thread = thread
 
-    def _wait_container(self, client, timeout_seconds: float) -> tuple:
-        deadline = (time.monotonic() + timeout_seconds) if timeout_seconds else 0
+    def _wait_container(self, client, timeout_seconds: float,
+                        deadline: float | None = None) -> tuple:
+        if deadline is None and timeout_seconds:
+            deadline = time.monotonic() + timeout_seconds
         while True:
             if self._cancel_event.is_set():
                 self._kill(client)
@@ -295,9 +321,13 @@ class DockerCommandExecutor(CommandBackend):
             state = self._state(client)
             if not state.get('Running'):
                 return int(state.get('ExitCode') or 0), False, None
-            if deadline and time.monotonic() > deadline:
+            if deadline is not None and time.monotonic() >= deadline:
                 self._kill(client)
-                return -1, True, f'命令执行超时（{timeout_seconds:.0f} 秒）'
+                self.log.write(
+                    f'[neu-box] 执行超时（{timeout_seconds:.3g} 秒），'
+                    f'已向容器发送 SIGKILL\n'
+                )
+                return 124, True, 'execution_timeout'
             time.sleep(_POLL_INTERVAL)
 
     def _release_registration(self):
@@ -379,8 +409,24 @@ class DockerCommandExecutor(CommandBackend):
         self._client = client
         timeout_seconds = float(timeout) if timeout else 0.0
         try:
+            if self._cancel_event.is_set():
+                return result(returncode=-1, error='用户手动取消')
             self._start_container(client)
-            identity = self._wait_identity(client)
+            # Container start is the execution start; registration and the
+            # first probe are part of the work and must not silently extend
+            # the deadline.  The callback persists wall-clock metadata while
+            # enforcement below stays monotonic.
+            started_mono = (
+                self.on_started() if self.on_started is not None
+                else time.monotonic()
+            )
+            if started_mono is None:
+                started_mono = time.monotonic()
+            execution_deadline = (
+                started_mono + timeout_seconds
+                if timeout_seconds else None
+            )
+            identity = self._wait_identity(client, execution_deadline)
             if identity is not None:
                 with self._runtime_lock:
                     self._init_host_pid = identity.init_host_pid
@@ -411,10 +457,19 @@ class DockerCommandExecutor(CommandBackend):
             self._start_log_stream(client)
 
             returncode, timed_out, error = self._wait_container(
-                client, timeout_seconds)
+                client, timeout_seconds, execution_deadline)
             self.log.write(f'[neu-box] 容器退出，returncode={returncode}\n')
             return result(
                 returncode=returncode, timed_out=timed_out, error=error,
+            )
+        except _ExecutionTimeout:
+            self._kill(client)
+            self.log.write(
+                f'[neu-box] 执行超时（{timeout_seconds:.3g} 秒），'
+                f'已向容器发送 SIGKILL\n'
+            )
+            return result(
+                returncode=124, timed_out=True, error='execution_timeout',
             )
         except DockerExecutorError as exc:
             self.log.write(f'[neu-box] 容器执行失败: {exc}\n')

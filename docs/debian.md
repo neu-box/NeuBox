@@ -155,8 +155,8 @@ libbpf 冒充静态包，以及静态包仍 NEEDED `libbpf.so` 的情况。
 目标内核 5.15 与构建机内核可能不同。停旧 Worker/切换前，先用静态 libbpf 1.x
 对**已构建的同一个 `device_block.o`** 做只 load、不 attach、不 pin 的 verifier
 预检。探针源码在 `deploy/deb/bpf_verifier_probe.cpp`，按当前 loader 设置
-`.rodata`：managed major `195`、shared `195:255`、`host_mnt_ns` 取探针自己的
-mount namespace；`bpf_object__load()` 成功后立即 close。它不写 map、不创建
+`.rodata`：managed major `195`、shared `195:255`、`host_mnt_ns`/`host_user_ns`
+分别取探针自己的 mount/user namespace；`bpf_object__load()` 成功后立即 close。它不写 map、不创建
 全局 pin、不修改 BPF C 源码或策略。
 
 ```bash

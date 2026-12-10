@@ -22,16 +22,6 @@ from neu_box.execution.process import CommandBackend, result
 logger = logging.getLogger(__name__)
 
 
-def command_timeout() -> int | None:
-    from neu_box.config import env_int
-
-    value = env_int("NEU_BOX_COMMAND_TIMEOUT", 0)
-    return value if value > 0 else None
-
-
-DEFAULT_TIMEOUT = command_timeout()
-
-
 def _cgroup_procs_path(sandbox_name: str) -> str:
     return f"/sys/fs/cgroup/sandbox_{sandbox_name}/cgroup.procs"
 
@@ -50,7 +40,8 @@ def _process_state(pid: int) -> str:
 
 
 
-async def _wait_process(proc, timeout: float | None = None) -> bool:
+async def _wait_process(proc, timeout: float | None = None, *,
+                        deadline: float | None = None) -> bool:
     """Poll the asyncio child transport instead of waiting on SIGCHLD.
 
     Some supported Python/event-loop combinations can leave ``Process.wait``
@@ -58,7 +49,8 @@ async def _wait_process(proc, timeout: float | None = None) -> bool:
     completion deterministic while still yielding to output consumption.
     Returns ``True`` when the timeout elapsed.
     """
-    deadline = None if timeout is None else time.monotonic() + timeout
+    if deadline is None and timeout is not None:
+        deadline = time.monotonic() + timeout
     while proc.returncode is None:
         if deadline is not None and time.monotonic() >= deadline:
             return True
@@ -76,9 +68,9 @@ async def _execute_in_sandbox(
     command_argv: list[str] | None = None,
     on_spawn: Callable[[asyncio.subprocess.Process], bool] | None = None,
     on_exit: Callable[[asyncio.subprocess.Process], None] | None = None,
+    on_started: Callable[[], float | None] | None = None,
 ) -> dict:
     """异步执行 Host 命令；输出写入任务日志，不创建读流线程。"""
-    timeout = command_timeout() if timeout is None else timeout
     target_uid = target_gid = None
     target_dir = None
     if username:
@@ -213,7 +205,12 @@ async def _execute_in_sandbox(
                 raise RuntimeError('sandbox gate timeout')
             await asyncio.sleep(0.01)
         try:
-            joined = SbxManager.get_instance().join_sandbox(sandbox_name, proc.pid)
+            # Native sandbox join is a synchronous helper process (bounded by
+            # its own timeout).  Offload it so this task's setup cannot delay
+            # other tasks' asyncio timeout watchdogs.
+            joined = await asyncio.to_thread(
+                SbxManager.get_instance().join_sandbox, sandbox_name, proc.pid,
+            )
         except Exception as exc:
             logger.error('join_sandbox 异常，终止未受约束进程: %s', exc)
             joined = False
@@ -234,27 +231,80 @@ async def _execute_in_sandbox(
             await _wait_process(proc, 5)
             return result(stderr='sandbox_join_failed', error='sandbox_join_failed')
 
+        started_mono = (
+            on_started() if on_started is not None else time.monotonic()
+        )
+        if started_mono is None:
+            started_mono = time.monotonic()
+        execution_deadline = (
+            started_mono + timeout if timeout is not None else None
+        )
         reader = asyncio.create_task(consume_output())
         timed_out = False
-        if await _wait_process(proc, timeout):
+        if await _wait_process(proc, deadline=execution_deadline):
             timed_out = True
-            logger.warning('PID=%s 超时，正在终止...', proc.pid)
+            logger.warning('PID=%s 超过执行时限，正在强制终止整个沙盒进程树', proc.pid)
+            # Deadline enforcement is a hard kill, never a graceful TERM
+            # handler: the task cgroup may contain detached descendants and
+            # registered containers whose launcher has already exited.  The
+            # sandbox primitive only targets this task's own cgroup/containers;
+            # an unconfirmed kill is reported so cleanup/allocation is retained.
+            hard_kill_ok = False
             try:
-                os.killpg(proc.pid, signal.SIGTERM)
-                if await _wait_process(proc, 5):
-                    raise TimeoutError
-            except (ProcessLookupError, TimeoutError):
-                proc.kill()
-                await _wait_process(proc, 5)
+                hard_kill_ok = await asyncio.to_thread(
+                    SbxManager.get_instance().hard_kill_sandbox, sandbox_name,
+                )
+            except Exception:
+                logger.exception('硬杀沙盒 %s 失败', sandbox_name)
+            # The child handle is still a live waitable process here, so this
+            # exact PID cannot have been reused; it is only a fallback for a
+            # cgroup kill that could not be requested.
+            if proc.returncode is None:
+                try:
+                    proc.kill()
+                except ProcessLookupError:
+                    pass
+            await _wait_process(proc, 5)
+            try:
+                await asyncio.wait_for(reader, timeout=5)
+            except asyncio.TimeoutError:
+                reader.cancel()
+                await asyncio.gather(reader, return_exceptions=True)
+                logger.warning(
+                    '任务日志输出流未在硬杀后结束: %s', sandbox_name,
+                )
+            error = 'execution_timeout'
+            if not hard_kill_ok:
+                error += ';hard_kill_failed'
+            return result(124, ''.join(output), timed_out=True, error=error)
+        # The entry shell/script has ended, so surviving background children
+        # are no longer part of the task.  Stop the task scope *before* waiting
+        # for inherited pipes: otherwise a detached child can keep the pipe
+        # open (and keep running) for the full reader grace period.  This is
+        # cleanup after normal completion, not a timeout result.
+        hard_kill_ok = False
         try:
-            await asyncio.wait_for(reader, timeout=5)
+            hard_kill_ok = await asyncio.to_thread(
+                SbxManager.get_instance().hard_kill_sandbox, sandbox_name,
+            )
+        except Exception:
+            logger.exception(
+                '任务 %s 正常结束后清理后台进程/容器失败', sandbox_name,
+            )
+        if not hard_kill_ok:
+            logger.warning(
+                '任务 %s 正常结束后未能确认后台 scope 硬终止，'
+                '交给 sandbox 销毁路径重试', sandbox_name,
+            )
+        try:
+            # If scoped cleanup could not even be requested, do not pay a full
+            # 5-second pipe grace before the authoritative destroy path runs.
+            await asyncio.wait_for(reader, timeout=5 if hard_kill_ok else 1)
         except asyncio.TimeoutError:
             reader.cancel()
             await asyncio.gather(reader, return_exceptions=True)
             logger.warning('任务日志输出流未在进程退出后结束: %s', sandbox_name)
-        return result(-1 if timed_out else proc.returncode,
-                       ''.join(output), timed_out=timed_out,
-                       error='timeout' if timed_out else None)
+        return result(proc.returncode, ''.join(output))
     except Exception as exc:
         logger.exception('Host 命令执行异常')
         if proc is not None and proc.returncode is None:
@@ -277,9 +327,11 @@ async def _execute_in_sandbox(
 class HostCommandExecutor(CommandBackend):
     """Host 目标的执行器。"""
 
-    def __init__(self, *, task: dict, sandbox_name: str):
+    def __init__(self, *, task: dict, sandbox_name: str,
+                 on_started: Callable[[], float | None] | None = None):
         self.task = task
         self.sandbox_name = sandbox_name
+        self.on_started = on_started
         self._process_lock = threading.Lock()
         self._process: asyncio.subprocess.Process | None = None
         self._cancelled = False
@@ -303,7 +355,7 @@ class HostCommandExecutor(CommandBackend):
             self.task.get('target') or self.task.get('target_spec'),
             self.task.get('command_mode') or 'command',
             self.task.get('command_argv'),
-            self._on_spawn, self._on_exit,
+            self._on_spawn, self._on_exit, self.on_started,
         )
 
     def cancel(self):

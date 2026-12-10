@@ -59,6 +59,7 @@ struct BpfConfig {
     std::uint32_t shared_count;
     DeviceId shared[kMaxSharedDevices];
     std::uint64_t host_mnt_ns;
+    std::uint64_t host_user_ns;
 };
 
 // 一份规范化后的受管策略: 受管 major 清单 + 精确共享设备清单。
@@ -81,17 +82,19 @@ auto parse_shared_devices(std::string_view text) -> std::vector<DeviceId>;
 // BpfConfig 与 BpfPolicy 的互转。任一方向的容量/解析问题都抛异常：坏配置
 // 不能被当成"范围外放行"。
 auto policy_from_config(const BpfConfig& config) -> BpfPolicy;
-auto config_from_policy(const BpfPolicy& policy, std::uint64_t host_mnt_ns) -> BpfConfig;
+auto config_from_policy(const BpfPolicy& policy, std::uint64_t host_mnt_ns,
+                        std::uint64_t host_user_ns) -> BpfConfig;
 
 // 比对 pinned .rodata 里的实际配置与期望策略；一致返回空串，不一致返回
-// 可读差异描述。
+// 可读差异描述。两个 host namespace 都是非零的信任身份；缺失一律不匹配。
 auto describe_config_mismatch(const BpfConfig& actual, const BpfPolicy& expected,
-                             std::uint64_t host_mnt_ns) -> std::string;
+                             std::uint64_t host_mnt_ns,
+                             std::uint64_t host_user_ns) -> std::string;
 
 static_assert(sizeof(DeviceId) == 8);
 static_assert(sizeof(CgroupMajorKey) == 16);
 static_assert(sizeof(BpfConfig) == 4 + 4 * kMaxManagedMajors + 4 +
-                                   8 * kMaxSharedDevices + 8);
+                                   8 * kMaxSharedDevices + 8 + 8);
 static_assert(sizeof(BpfConfig) % 8 == 0);
 
 class ProcessLock {
@@ -135,6 +138,7 @@ auto create_cgroup(std::string_view name, std::uint64_t cpu_count,
 // /proc/<pid>/ns/mnt 的 st_ino。与 BPF 里 CO-RE 读到的 ns.inum 是同一个数，
 // 两侧不需要换算。
 auto mount_namespace_of(pid_t pid) -> std::uint64_t;
+auto user_namespace_of(pid_t pid) -> std::uint64_t;
 void join_cgroup(std::string_view name, pid_t pid);
 void destroy_cgroup(std::string_view name);
 void show_cgroup_status(std::string_view name, std::ostream& output);

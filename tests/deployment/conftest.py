@@ -120,7 +120,10 @@ def pytest_addoption(parser) -> None:
     )
     group.addoption(
         "--user", "--deployment-user", dest="deployment_user", default="",
-        help="执行任务的 Linux 用户（默认当前用户）",
+        help=(
+            "执行任务的 Linux 非 root 用户；默认当前用户，root 下自动使用 "
+            "SUDO_USER（若存在且 UID 非 0）"
+        ),
     )
     group.addoption(
         "--deployment-config", dest="deployment_config", default=DEFAULT_CONFIG,
@@ -164,7 +167,7 @@ def pytest_report_header(config) -> list[str]:
         return []
     lines = [
         f"实机验收目标: {config.getoption('deployment_url')}",
-        f"执行用户:     {config.getoption('deployment_user') or support.current_user()}",
+        f"执行用户:     {config.getoption('deployment_user') or support.default_task_user()}",
     ]
     # 慢组的时长基本等于收尸周期（那条用例至少要跨一轮），所以把周期打出来：
     # 维护窗口里把它调小（worker.env 的 NEU_BOX_SANDBOX_REAPER_INTERVAL）是整套
@@ -271,6 +274,12 @@ def basic(deployment: Deployment) -> Deployment:
         pytest.fail(
             f"前置缺失：系统用户 {deployment.user!r} 不存在；"
             f"用 --user 指定一个 Worker 宿主机上真实存在的用户",
+            pytrace=False,
+        )
+    if support.user_uid(deployment.user) == 0:
+        pytest.fail(
+            f"普通命令任务不能使用 root/UID0 账户 {deployment.user!r}；"
+            "请用 --user 指定 Worker 宿主机上的非 root 用户",
             pytrace=False,
         )
     status = deployment.status()

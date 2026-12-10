@@ -20,7 +20,11 @@ Worker 从 `/etc/neu-box/worker.env` 读取配置，读取 `NEU_BOX_*` 变量和
 | `NEU_BOX_BPF_EXTRA_MAJORS` | `195` | eBPF 额外管控的设备 major（逗号/空白分隔）。见下方「eBPF 受管范围」 |
 | `NEU_BOX_BPF_SHARED_DEVICES` | `195:255` | 精确共享（不隔离）的设备 `major:minor` 清单，无通配。见下方「eBPF 受管范围」 |
 | `NEU_BOX_SANDBOX_REAPER_INTERVAL` | `30` | Reaper 扫描间隔（秒） |
-| `NEU_BOX_COMMAND_TIMEOUT` | `0` | 命令超时（秒），`0` 表示不限制 |
+| `NEU_BOX_COMMAND_TIMEOUT` | `0` | 可选全节点执行上限（秒）；`0` 表示不设上限。请求自己不设时限时仍受此上限约束 |
+| `NEU_BOX_SCHED_WINDOW_INITIAL` | `300` | 调度试探窗口初值（秒）；默认 5 分钟 |
+| `NEU_BOX_SCHED_WINDOW_MAX` | `1200` | 试探窗口上限（秒）；默认 20 分钟 |
+| `NEU_BOX_SCHED_WINDOW_GROWTH` | `1.5` | 窗口到期后的增长倍数，必须大于 1 |
+| `NEU_BOX_SCHED_WINDOW_MARGIN` | `30` | 有限运行任务释放预测的安装/清理余量（秒） |
 | `NEU_BOX_COMMAND_MAX_COMPLETED` | `200` | 已完成任务保留上限 |
 | `NEU_BOX_COMMAND_QUEUE_RECENT` | `30` | 状态接口返回的近期任务上限 |
 | `LOG_LEVEL` | `INFO` | 日志级别 |
@@ -71,6 +75,21 @@ handler 全都在），只有装进去的默认配置不同，RPM `Name` 都是 
 `NEU_BOX_DEVICE_FILTER` 与 `NEU_BOX_DEVICE_INFO_SCRIPT` **没有**运行时补缺层：
 它们只来自 `/etc/neu-box/worker.env`。旧文件里缺这两个键的节点（无论装哪个
 profile）都要自己补上，否则受管设备集合为空。
+
+## 任务执行超时与调度窗口
+
+任务执行时限可以来自请求：HTTP `timeout`（秒）或
+`neubox submit --timeout 30m`；省略/`null` 表示不设任务级时限。节点管理员还可设置
+`NEU_BOX_COMMAND_TIMEOUT`（秒，`0`=不设上限）作为全节点上限。两者都存在时取
+**有限值中的较小者**；请求省略时，非 0 节点上限仍然生效。示例：节点上限 3600 秒，
+请求 `timeout=300` → 实际 300 秒；请求省略 → 实际 3600 秒；节点上限 0 且请求省略 →
+不限制。提交时会把请求值和生效值一起持久化；调度器和执行器只使用生效值，运行中
+不会因环境变量被重读而改变。排队时间不计入执行时限。
+
+上面的 `NEU_BOX_SCHED_WINDOW_*` 只控制默认调度器的有界试探窗口，不是任务超时。
+初始值 300 秒、上限 1200 秒、增长倍数 1.5 是实际秒数，不是模拟里的抽象单位。
+增长只发生在窗口到期时；提前结束、新任务到达或每次派发都不会滑动窗口。上限表示
+"试探窗口宽度"，不承诺单个任务的 FIFO 实际等待上界。
 
 ## eBPF 受管范围
 

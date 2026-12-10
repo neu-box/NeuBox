@@ -3,12 +3,12 @@
 from __future__ import annotations
 
 import os
-import pwd
 import shlex
 import sqlite3
 
 from flask import Blueprint, request
 
+from neu_box.execution.timeout import TaskTimeoutError, parse_task_timeout
 from neu_box.execution.target import (
     TARGET_DOCKER,
     normalize_execution_target,
@@ -16,6 +16,11 @@ from neu_box.execution.target import (
     TargetValidationError,
 )
 from neu_box.storage import Database
+from neu_box.task_identity import (
+    RootTaskUserError,
+    UnknownTaskUserError,
+    require_non_root_task_user,
+)
 from neu_box.runtime import devices
 from neu_box.runtime.sandbox import SandboxAllocationPaused, SbxManager
 from neu_box.scheduling.queue import TaskQueue
@@ -77,9 +82,11 @@ def create_task():
     if not user_id:
         return {'error': 'user_id 不能为空'}, 400
     try:
-        pwd.getpwnam(user_id)
-    except KeyError:
-        return {'error': f'系统用户 {user_id} 不存在'}, 400
+        require_non_root_task_user(user_id)
+    except RootTaskUserError as exc:
+        return {'error': str(exc)}, 403
+    except UnknownTaskUserError as exc:
+        return {'error': str(exc)}, 400
 
     cpu = body.get('cpu', 0)
     memory = body.get('memory', 0)
@@ -121,14 +128,21 @@ def create_task():
     if not isinstance(est_time, int) or est_time < 0:
         est_time = 0
     try:
+        timeout_seconds = parse_task_timeout(body.get('timeout'))
+    except TaskTimeoutError as exc:
+        return {'error': str(exc)}, 400
+    try:
         task_id = TaskQueue.get_instance().submit(
             user_id, command, cpu, mem,
             0 if normalized_ids else device_num,
             normalized_ids, target, est_time, body.get('priority', 0),
             command_mode=command_mode, command_argv=command_argv,
+            timeout_seconds=timeout_seconds,
         )
     except SandboxAllocationPaused as exc:
         return {'error': str(exc), 'code': 'worker_paused'}, 503
+    except RootTaskUserError as exc:
+        return {'error': str(exc)}, 403
     except (ValueError, sqlite3.IntegrityError) as exc:
         return {'error': str(exc)}, 400
     queue = TaskQueue.get_instance()
@@ -139,6 +153,10 @@ def create_task():
         'position': position,
         'queue_position': queue.priority_rank(task_id),
         'priority': task.get('priority', 0) if task else 0,
+        'timeout_seconds': timeout_seconds,
+        'effective_timeout_seconds': (
+            task.get('effective_timeout_seconds') if task else None
+        ),
         'target': public_execution_target(target),
         'message': (
             f'任务已提交，队列位置 #{position}' if position

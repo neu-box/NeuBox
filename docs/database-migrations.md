@@ -63,7 +63,14 @@ mount namespace 是主键，同时是 BPF `container_owner` map 的 key；
 
 `0008_add_task_command_modes.sql` 给任务增加 `command_mode` 与 `command_argv`，
 使排队中的脚本原文和参数数组在 Worker 重启后仍按原形式执行；既有任务默认为
-`command` 模式。升级前必须显式运行 `db migrate`，不能直接启动新 Worker。
+`command` 模式。
+
+`0009_add_task_timeout.sql` 给任务增加请求值 `timeout_seconds`、生效值
+`effective_timeout_seconds`、执行开始 `execution_started_at`、墙钟截止
+`deadline_at` 和元数据版本 `timeout_metadata_version`（新任务写 1，迁移前老行为 0）。生效值在提交时已合并 `NEU_BOX_COMMAND_TIMEOUT` 节点上限，调度器和
+执行器只读它；老记录这些字段为 `NULL`，语义仍是节点/请求都不限制执行时间。不存在
+"恢复运行中任务并重设计时器"的迁移。升级前必须显式运行 `db migrate`，不能直接
+启动新 Worker。
 
 必须解析 JSON 或执行复杂数据转换时，可以使用 Python（以下为示意文件名）：
 

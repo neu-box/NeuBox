@@ -98,6 +98,7 @@ curl --noproxy '*' -sS \
     "memory": 8,
     "mem_unit": "GB",
     "est_time": 30,
+    "timeout": 3600,
     "target": {"type": "host"}
   }' \
   "$WORKER/tasks"
@@ -135,11 +136,54 @@ curl --noproxy '*' -sS \
 | `memory` | 否 | `0` | 内存数量，非负整数；`0` 表示不限制 |
 | `mem_unit` | 否 | `GB` | `GB` 或 `MB`，大小写不敏感 |
 | `est_time` | 否 | `0` | 预计运行分钟数，仅用于队列 ETA 展示，不是超时 |
+| `timeout` | 否 | 不限制 | 可选任务执行时限，**秒**；必须是有限正数。省略/`null` 表示不设任务级时限（仍可能被 `NEU_BOX_COMMAND_TIMEOUT` 节点上限约束）；`0`、负数、布尔值、字符串、`NaN`/`Infinity` 或超大值返回 400。排队等待不计入，到点强制终止任务进程树（见下） |
 | `priority` | 否 | `0` | 队列优先级，取值 `0` 或 `1`（0=普通、1=赶论文）；数值越大越先执行（同级内按提交时间 FIFO）；超范围（<0、>1）或非整数由数据层拒绝，返回 400 |
 | `target` | 否 | `{"type":"host"}` | 执行目标，见“执行目标”一节 |
 
 `user_id` 会在入队前通过宿主机用户数据库校验。用户不存在时返回 HTTP `400`
-和 `{"error":"系统用户 <name> 不存在"}`，任务不会进入队列。
+和 `{"error":"系统用户 <name> 不存在"}`，任务不会进入队列。普通命令任务还禁止
+解析到 UID 0 的账户：`root`、以及任何 `pwd.getpwnam()` 返回 `pw_uid == 0` 的别名
+都会返回 HTTP `403`，不会创建记录或入队。这是任务提交入口的限制；本机
+`neubox node setup/pause/db/sandbox` 维护命令仍按原有 root 管理流程运行。
+
+### 执行超时（可选，硬终止）
+
+`timeout` 是请求值。节点还可以用 `NEU_BOX_COMMAND_TIMEOUT`（秒，`0`=无上限）
+设置管理员上限；实际限制取**两者有限值中的较小者**。请求省略时，非 0 节点上限仍
+生效，所以"省略"不等于在配置了节点上限的机器上完全无限。
+
+响应/查询里：
+
+- `timeout_seconds` = 请求值（可空）；
+- `effective_timeout_seconds` = 实际硬限制（可空；已包含节点上限）；
+- 另有 `execution_started_at`、`deadline_at` 两个墙钟元数据。
+
+调度器和执行器只使用 `effective_timeout_seconds`；提交时持久化，运行中不会重读
+节点配置。计时从**任务真正开始执行**时开始，不包含排队等待、HTTP 请求超时、节点
+维护等待或 Docker API 超时；实际看门狗使用单调时钟。
+
+到点后 Worker 执行硬终止：
+
+- Host 任务：向任务自己的 cgroup 写 `cgroup.kill`；不可用时对 cgroup 内 PID
+  打开 pidfd、在打开后复核成员关系，再通过 pidfd 发 `SIGKILL`（不裸杀可能复用的
+  PID；pidfd 不可用时失败并保留资源）。同时硬杀本任务登记过的容器；不是只发
+  `SIGTERM`，也不会因为入口 shell 退出或后台进程 `setsid` 而放过它们；
+- Docker 目标任务：向目标容器发送 `SIGKILL` 并确认容器停止，不会把
+  `docker exec`/启动器的退出当作工作负载已结束；
+- 只作用于本任务沙盒和它登记的容器，不会按全局 Docker 列表停别人的容器。
+
+超时任务的终态是 `failed`，`result.returncode=124`、`result.timed_out=true`、
+`result.error="execution_timeout"`。取消与超时竞争时，显式用户取消优先记录为
+`cancelled`。宿主入口正常退出时也会先硬终止仍留在任务 scope 里的后台子进程和
+本任务容器，再排空日志管道，避免后台进程继承 stdout 后拖住结束流程。
+
+若硬杀后 sandbox/容器清理仍失败，结果会追加 `sandbox_cleanup_failed`，sandbox
+记录和设备预留保留给 reaper 重试，**不会**提前把卡放回空闲池。
+
+Worker 重启不会恢复运行中的任务：排队任务重新入队，重启前 `running` 的任务标记
+为失败；持久化的执行开始/截止时间仅用于结果和排障，不重建后台看门狗。升级前遗留
+的 queued 行若没有生效超时元数据，恢复时会用请求值 + 当前节点上限计算并持久化一次；
+已经是新格式的行不会被后续配置变更刷新。
 
 设备节点的 major 不是 API 常量。Worker 根据 `NEU_BOX_DEVICE_FILTER` 匹配本机
 实际设备节点，并通过 `stat(2)` 取得设备号。调用方应优先只传 minor；若传
@@ -356,6 +400,10 @@ curl --noproxy '*' -sS \
   "created_at": 1786740000.25,
   "started_at": 1786740002.1,
   "finished_at": 1786740120.8,
+  "timeout_seconds": 3600,
+  "effective_timeout_seconds": 3600,
+  "execution_started_at": 1786740002.15,
+  "deadline_at": 1786743602.15,
   "result": {
     "returncode": 0,
     "timed_out": false,
@@ -489,14 +537,30 @@ id 既不在队列里也不在运行中 → `404`；`kind` 不是 task/acquire �
 - 每个 Worker 有一个独立优先级队列，不同 Worker 之间不共享状态。
 - 高优先级先找可运行条目；若仍在等待设备，其所需设备会为它保留。普通任务可用
   不相交的设备；纯 CPU 任务仍可运行。已有任务不会被抢占。
-- 资源允许时可以同时运行多个任务；资源分配按优先级降序准入，同优先级内按
-  提交时间 FIFO。
+- 默认调度是有界试探窗口：队首能放下就正常执行；队首被卡住时，只从运行中任务的
+  有限硬超时推导最早的保守释放时间 T，或使用固定初值 W0 的试探窗口。候选任务必须
+  自带有限 `timeout`，且 `timeout + 配置余量` 能在 T/窗口内完成；没有 `timeout` 的
+  候选不会被试探性放入，但可以作为 FIFO 队首正常开始。
+- 无有限 T 时窗口初值 5 分钟，只在窗口到期时按 1.5 倍增长，上限 20 分钟；上限后
+  继续使用固定 20 分钟窗口。窗口不会因为派发、轮询、提前完成或新任务到达而滑动。
+- 运行中但尚未收到"执行真正开始"回调的任务按**未知占用**处理，不发布猜测的有限
+  释放时间；只有实际执行起点 + 生效超时 + 清理余量才用于 T。
+- 候选准入用派发时刻 + 生效超时 + 配置余量做规划。余量用于覆盖安装/清理；若实际
+  启动超过余量，候选的真实截止可能晚于预测窗口。调度器看到真实执行起点后会停止
+  把更早的猜测当作有限 T，但不能撤销已经发生的准入。因此窗口宽度不是硬性完成保证；
+  运维应把余量配置得高于正常最坏启动时间。
+- 一旦队首"忽略后来超车者后已能运行"、只是被这些后来者占着，调度器停止为该队首
+  新增试探任务和增长窗口，先排空已有超车者再运行队首。这个规则防止持续试探把
+  老队首饿死；上限是**试探窗口宽度**，不是单个任务 FIFO 实际等待时间的保证。
+- 显式设备、外部占用未知、纯 CPU 任务和高优先级保留语义不变；纯 CPU 任务即使
+  不申请卡也遵守自己的执行超时（如果提供）。
 - queued 和 running 状态持久化在 Worker SQLite 中。
 - Worker 重启后，queued 任务重新入队；重启前处于 running 的任务标记为
   `failed`，错误信息为 Worker 可能在执行过程中重启。
-- `NEU_BOX_COMMAND_TIMEOUT=0` 表示任务运行时间不限制；正数表示统一超时秒数。
 - 完成记录和队列返回数量分别受 `NEU_BOX_COMMAND_MAX_COMPLETED`、
   `NEU_BOX_COMMAND_QUEUE_RECENT` 控制。
+- 调度窗口参数见[配置](configuration.md)：`NEU_BOX_SCHED_WINDOW_INITIAL/MAX/
+  GROWTH/MARGIN`；执行上限见 `NEU_BOX_COMMAND_TIMEOUT`。
 
 ## 节点状态 API
 
@@ -522,7 +586,7 @@ GET /healthz
   "role": "worker",
   "api_version": 2,
   "version": "0.5.0",
-  "schema_version": 8
+  "schema_version": 9
 }
 ```
 

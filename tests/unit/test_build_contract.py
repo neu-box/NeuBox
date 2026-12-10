@@ -325,6 +325,13 @@ def test_nvidia_profile_defaults():
     # 这两个已经是兼容 NVIDIA 的值，保持不动。
     assert worker["NEU_BOX_BPF_EXTRA_MAJORS"] == "195"
     assert worker["NEU_BOX_BPF_SHARED_DEVICES"] == "195:255"
+    # Execution timeout is per request; the scheduler window defaults are
+    # seconds and must stay at 5/20 minutes (not 5/20 seconds).
+    assert worker["NEU_BOX_COMMAND_TIMEOUT"] == "0"
+    assert worker["NEU_BOX_SCHED_WINDOW_INITIAL"] == "300"
+    assert worker["NEU_BOX_SCHED_WINDOW_MAX"] == "1200"
+    assert worker["NEU_BOX_SCHED_WINDOW_GROWTH"] == "1.5"
+    assert worker["NEU_BOX_SCHED_WINDOW_MARGIN"] == "30"
 
     runtime = _env_values(CONFIG / "nvidia" / "runtime.env.example")
     assert runtime["NEU_BOX_DRIVER_HANDLER"] == (
@@ -348,6 +355,11 @@ def test_ascend_profile_defaults():
     # BPF 受管范围两个 profile 相同（旧硬编码行为等价）。
     assert worker["NEU_BOX_BPF_EXTRA_MAJORS"] == "195"
     assert worker["NEU_BOX_BPF_SHARED_DEVICES"] == "195:255"
+    assert worker["NEU_BOX_COMMAND_TIMEOUT"] == "0"
+    assert worker["NEU_BOX_SCHED_WINDOW_INITIAL"] == "300"
+    assert worker["NEU_BOX_SCHED_WINDOW_MAX"] == "1200"
+    assert worker["NEU_BOX_SCHED_WINDOW_GROWTH"] == "1.5"
+    assert worker["NEU_BOX_SCHED_WINDOW_MARGIN"] == "30"
 
     runtime = _env_values(CONFIG / "ascend" / "runtime.env.example")
     assert runtime["NEU_BOX_DRIVER_HANDLER"] == (

@@ -17,8 +17,14 @@ from typing import Callable
 
 from neu_box.config import env_int
 from neu_box.execution import logs
-from neu_box.execution.host import command_timeout, HostCommandExecutor
+from neu_box.execution.host import HostCommandExecutor
 from neu_box.execution.docker import DockerCommandExecutor
+from neu_box.execution.timeout import (
+    configured_command_timeout,
+    deadline_from_start,
+    effective_task_timeout,
+    parse_task_timeout,
+)
 from neu_box.execution.target import TARGET_HOST
 from neu_box.storage import (
     Database,
@@ -35,6 +41,8 @@ from neu_box.scheduling import entries, resources, tasks as task_shape
 from neu_box.scheduling import sessions as session_shape
 from neu_box.scheduling.scheduler import SchedulerMixin
 from neu_box.scheduling.sessions import AcquireFailure, AcquireRequest
+from neu_box.scheduling.window import TrialWindow, WindowConfig
+from neu_box.task_identity import RootTaskUserError, require_non_root_task_user
 
 logger = logging.getLogger(__name__)
 MAX_COMPLETED_TASKS = env_int("NEU_BOX_COMMAND_MAX_COMPLETED", 200)
@@ -89,6 +97,7 @@ class TaskQueue(SchedulerMixin):
         self._running: dict[str, dict] = {}
         self._active: set[asyncio.Task] = set()
         self._maintenance_errors: dict[str, str] = {}
+        self._sequence = 0
         # 显式 pause 请求之后置位，直到进程退出（见 set_paused）。
         self._pause_in_progress = False
         self._dispatching = 0
@@ -97,6 +106,13 @@ class TaskQueue(SchedulerMixin):
         self._loop: asyncio.AbstractEventLoop | None = None
         self._wake: asyncio.Event | None = None
         self._db = Database.get_instance()
+        # Validate scheduling window configuration at start-up; an invalid env
+        # value must stop the Worker instead of killing the scheduler thread.
+        self._trial_window = TrialWindow(WindowConfig.from_env())
+        # Administrator cap is read once per Worker process.  Every task gets
+        # its effective value persisted at submit; scheduler/executor never
+        # re-read the environment for an in-flight task.
+        self._node_command_timeout = configured_command_timeout()
         self._recover_orphaned()
         self._recover_sessions()
 
@@ -110,8 +126,18 @@ class TaskQueue(SchedulerMixin):
     # 只有四个操作：入队、出队（按 id）、查找（按 id）、按顺序遍历。
     # 顺序在**入队时**就定死了，调度时只读不动。
 
+    def _next_sequence(self) -> int:
+        sequence = getattr(self, '_sequence', 0) + 1
+        self._sequence = sequence
+        return sequence
+
     def _enqueue(self, kind: str, identifier: str, value, priority: int = 0):
         """入队。``priority`` 非 0 进高优先桶（1），否则进普通桶（0）。"""
+        sequence = self._next_sequence()
+        if isinstance(value, dict):
+            value.setdefault('_enqueue_seq', sequence)
+        else:
+            setattr(value, '_enqueue_seq', sequence)
         self._queues[1 if priority else 0][(kind, identifier)] = value
 
     def _dequeue(self, kind: str, identifier: str) -> bool:
@@ -175,6 +201,43 @@ class TaskQueue(SchedulerMixin):
                     )
                     logger.exception('恢复时清理孤儿 sandbox 失败: %s', sandbox_name)
                 continue
+            try:
+                require_non_root_task_user(
+                    task.get('user_id') or '', require_exists=False,
+                )
+            except RootTaskUserError as exc:
+                # Never revive a queued root task.  Keep the historical row,
+                # terminal fail it, and do not create execution-start/deadline
+                # metadata as if it had been scheduled.
+                logger.warning('恢复: 拒绝 root 普通任务 %s: %s',
+                               task['task_id'], exc)
+                self._db.update_task_result(
+                    task['task_id'], 'failed', -1, '', '',
+                    error=str(exc),
+                )
+                continue
+            # Legacy/migrated queued rows have no timeout metadata version.
+            # Apply the current administrator cap once and persist the result;
+            # rows written by this version already have a fixed effective value
+            # and are never refreshed.  Running rows were failed above and are
+            # deliberately not re-timed.
+            if int(task.get('timeout_metadata_version') or 0) < 1:
+                requested = task.get('timeout_seconds')
+                effective = effective_task_timeout(
+                    requested, getattr(self, '_node_command_timeout', None),
+                )
+                try:
+                    self._db.update_task_timeout_metadata(
+                        task['task_id'], requested, effective, version=1,
+                    )
+                except Exception:
+                    logger.exception(
+                        '恢复: 保存任务 %s 的生效超时失败，将使用内存值',
+                        task['task_id'],
+                    )
+                task['timeout_seconds'] = requested
+                task['effective_timeout_seconds'] = effective
+                task['timeout_metadata_version'] = 1
             task['target'] = task.get('target_spec') or {'type': TARGET_HOST}
             task['devices'] = []
             recovered.append(task)
@@ -210,6 +273,7 @@ class TaskQueue(SchedulerMixin):
                     'devices': list(session.get('devices') or []),
                     'created_at': session.get('requested_at') or 0.0,
                     'acquired_at': session.get('acquired_at') or 0.0,
+                    'priority': session.get('priority', 0) or 0,
                 }
         except sqlite3.Error:
             logger.exception('恢复: 会话账本对账失败，跳过（不影响本次启动）')
@@ -219,7 +283,13 @@ class TaskQueue(SchedulerMixin):
                device_ids: list | None = None, target: dict | None = None,
                est_time: int = 0, priority: int = 0, *,
                command_mode: str = 'command',
-               command_argv: list[str] | None = None) -> str:
+               command_argv: list[str] | None = None,
+               timeout_seconds: float | None = None) -> str:
+        require_non_root_task_user(user_id, require_exists=False)
+        requested_timeout = parse_task_timeout(timeout_seconds)
+        timeout_seconds = effective_task_timeout(
+            requested_timeout, getattr(self, '_node_command_timeout', None),
+        )
         if SbxManager.get_instance().allocations_paused():
             raise SandboxAllocationPaused('Worker 处于暂停维护状态，暂不接受新任务')
         task_id = uuid.uuid4().hex[:12]
@@ -232,6 +302,9 @@ class TaskQueue(SchedulerMixin):
             'est_time': est_time, 'priority': priority, 'devices': [],
             'status': 'queued', 'position': 0, 'created_at': time.time(),
             'started_at': None, 'finished_at': None, 'result': None,
+            'timeout_seconds': requested_timeout,
+            'effective_timeout_seconds': timeout_seconds,
+            'execution_started_at': None, 'deadline_at': None,
         }
         # 入队属于"改变队列"，与调度回合互斥（见 __init__ 的回合锁注释）。
         with self._round_lock, self._lock:
@@ -241,6 +314,8 @@ class TaskQueue(SchedulerMixin):
                 task_id, user_id, command, cpu, mem, [], 0, device_num,
                 device_ids or [], task['target'], est_time, priority,
                 command_mode=command_mode, command_argv=command_argv,
+                timeout_seconds=requested_timeout,
+                effective_timeout_seconds=timeout_seconds,
             )
             self._enqueue('task', task_id, task, priority)
         self._wake_scheduler()
@@ -315,13 +390,14 @@ class TaskQueue(SchedulerMixin):
             }
         return {'status': 'completed', 'result': value}
 
-    def _dispatch(self, kind: str, identifier: str):
-        """派发一个条目，**同步**跑完；调用方必须持有回合锁。
+    async def _dispatch(self, kind: str, identifier: str):
+        """派发一个条目；调用方必须持有回合锁。
 
-        `_consume_loop` 在回合锁内调用它，所以"选中的条目在派发前被摘掉""allocate
-        期间被取消/暂停"这些窗口都不存在 —— 这里只做"分配 → 摘队 → 置 running"，
-        不再需要分配后的复查与回滚。要卡的执行体由 ``asyncio.create_task`` 起在
-        协程里，那部分在回合锁之外跑。
+        Native allocation/join and Docker visibility checks are blocking and can
+        take seconds.  They are offloaded with ``asyncio.to_thread`` so another
+        running task's deadline watchdog and output consumption keep running.
+        The decision/queue mutations remain on the loop under the existing
+        locks; no new lock is introduced.
         """
         sbx = SbxManager.get_instance()
         if kind == 'acquire':
@@ -332,9 +408,10 @@ class TaskQueue(SchedulerMixin):
             allocated = None
             try:
                 if request.validator:
-                    request.validator()
+                    await asyncio.to_thread(request.validator)
                 self._db.update_session_state(identifier, SESSION_ALLOCATING)
-                allocated = resources.allocate(
+                allocated = await asyncio.to_thread(
+                    resources.allocate,
                     request.owner, str(request.pid), request.cpu, request.mem,
                     request.device_num, request.device_ids or None,
                 )
@@ -344,7 +421,9 @@ class TaskQueue(SchedulerMixin):
                     self._db.update_session_state(identifier, SESSION_QUEUED)
                     return
                 if request.device_root:
-                    visible = set(devices.discover_nodes(request.device_root))
+                    visible = set(await asyncio.to_thread(
+                        devices.discover_nodes, request.device_root,
+                    ))
                     missing = sorted(set(allocated['devices']) - visible)
                     if missing:
                         raise AcquireFailure(
@@ -353,8 +432,11 @@ class TaskQueue(SchedulerMixin):
                         )
                 # join 是 native 调用（慢），放在 `_lock` 外面；与 pause 的互斥由
                 # 回合锁负责（pause 也要拿回合锁才能改队列）。
-                if not sbx.join_sandbox(
-                        allocated['sandbox_name'], request.pid, borrowed=True):
+                joined = await asyncio.to_thread(
+                    sbx.join_sandbox,
+                    allocated['sandbox_name'], request.pid, True,
+                )
+                if not joined:
                     raise AcquireFailure('加入沙盒失败', 'sandbox_join_failed')
                 with self._lock:
                     self._dequeue('acquire', identifier)
@@ -367,6 +449,8 @@ class TaskQueue(SchedulerMixin):
                         'devices': list(allocated.get('devices') or []),
                         'created_at': request.created_at,
                         'acquired_at': acquired_at,
+                        'priority': request.priority,
+                        'dispatch_seq': self._next_sequence(),
                     }
                     self._acquire_results[identifier] = (allocated, None)
                 self._db.update_session_state(
@@ -381,7 +465,9 @@ class TaskQueue(SchedulerMixin):
                     return
                 if allocated is not None:
                     try:
-                        sbx.destroy_sandbox(allocated['sandbox_name'])
+                        await asyncio.to_thread(
+                            sbx.destroy_sandbox, allocated['sandbox_name'],
+                        )
                     except Exception:
                         logger.exception('acquire 失败后的 sandbox 回收失败')
                 with self._lock:
@@ -402,7 +488,8 @@ class TaskQueue(SchedulerMixin):
             return
         allocated = None
         try:
-            allocated = resources.allocate(
+            allocated = await asyncio.to_thread(
+                resources.allocate,
                 task['user_id'], task['task_id'], task.get('cpu', 0),
                 task.get('mem', '0'), task.get('device_num', 0),
                 task.get('device_ids') or None,
@@ -414,6 +501,7 @@ class TaskQueue(SchedulerMixin):
                 task['status'] = 'running'
                 task['started_at'] = time.time()
                 task['devices'] = allocated['devices']
+                task['_dispatch_seq'] = self._next_sequence()
                 task['_executor'] = self._build_executor(
                     task, allocated['sandbox_name'],
                 )
@@ -433,7 +521,7 @@ class TaskQueue(SchedulerMixin):
             try:
                 sandbox_name = (allocated['sandbox_name'] if allocated
                                 else task_shape.sandbox_name(task))
-                sbx.destroy_sandbox(sandbox_name)
+                await asyncio.to_thread(sbx.destroy_sandbox, sandbox_name)
             except Exception:
                 logger.exception('任务 %s 启动失败后的 sandbox 回收失败', identifier)
             self._finish_start_failure(task, exc)
@@ -445,13 +533,39 @@ class TaskQueue(SchedulerMixin):
         except Exception:
             logger.exception('异步任务执行协程异常')
 
+    def _mark_execution_started(self, task: dict):
+        """Persist the actual workload start; enforcement uses monotonic time."""
+        timeout_seconds = task.get('effective_timeout_seconds')
+        monotonic_start = time.monotonic()
+        wall_start = time.time()
+        deadline = deadline_from_start(wall_start, timeout_seconds)
+        with self._lock:
+            task['_execution_started_mono'] = monotonic_start
+            task['_execution_started_at'] = wall_start
+            task['deadline_at'] = deadline
+        try:
+            self._db.update_task_execution_start(
+                task['task_id'], wall_start, deadline,
+            )
+        except Exception as exc:
+            logger.exception('保存任务 %s 执行开始时间失败', task['task_id'])
+            with self._lock:
+                self._maintenance_errors[task['task_id']] = (
+                    f'保存任务执行开始时间失败: {exc}'
+                )
+        return monotonic_start
+
     def _build_executor(self, task: dict, sandbox_name: str):
+        on_started = lambda: self._mark_execution_started(task)
         if task.get('target', {}).get('type', TARGET_HOST) == TARGET_HOST:
-            return HostCommandExecutor(task=task, sandbox_name=sandbox_name)
+            return HostCommandExecutor(
+                task=task, sandbox_name=sandbox_name, on_started=on_started,
+            )
         return DockerCommandExecutor(
             task=task, sandbox_name=sandbox_name,
             devices=task.get('devices', []),
             log_path=logs.log_path(task['task_id']),
+            on_started=on_started,
         )
 
     async def _execute_one(self, task: dict):
@@ -461,7 +575,7 @@ class TaskQueue(SchedulerMixin):
             executor = task['_executor']
             # 两个后端形状一样（execution/process.py 的 CommandBackend）：
             # host 本来就跑在事件循环里，docker 自己把阻塞调用包进线程。
-            result = await executor.run(command_timeout())
+            result = await executor.run(task.get('effective_timeout_seconds'))
         except Exception as exc:
             logger.exception('任务 %s 异常', task_id)
             result = {
@@ -470,7 +584,9 @@ class TaskQueue(SchedulerMixin):
             }
 
         try:
-            cleanup_ok = SbxManager.get_instance().destroy_sandbox(sandbox_name)
+            cleanup_ok = await asyncio.to_thread(
+                SbxManager.get_instance().destroy_sandbox, sandbox_name,
+            )
         except Exception as exc:
             cleanup_ok = False
             logger.exception('任务 %s 清理 sandbox 失败', task_id)

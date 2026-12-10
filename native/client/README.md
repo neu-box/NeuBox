@@ -134,6 +134,7 @@ shell 加入沙盒时继续使用 `acquire` / `release`。`shell` 不接受 `--p
 | 选项 | 说明 |
 |---|---|
 | `--priority 1` | 高优先级：0=普通，1=赶论文；不抢占已运行任务 |
+| `--timeout 30m` | 可选任务级执行时限（Go duration，如 `30m`/`90s`）；到点硬杀任务；省略不设任务级时限但仍受节点 `NEU_BOX_COMMAND_TIMEOUT` 上限约束；排队时间不计入 |
 | `--image IMAGE` | 使用 Worker 创建并登记的一次性容器 |
 | `--wait` | 提交后直接跟踪日志和退出状态；中断跟踪不取消任务 |
 | `--workdir PATH` | 工作目录；Host 默认提交时所在目录 |
@@ -253,6 +254,8 @@ neubox --json wait TASK_ID OTHER_TASK_ID --timeout 10m
 表示不限时。
 
 `submit` 默认返回任务 ID；`submit --wait` 会在提交后直接执行同样的增量跟踪。
+`--timeout` 是任务执行时限，与 `wait --timeout`（只限制本地跟踪等待）不是同一个
+参数；任务超时后 `result` 显示 `timed_out=true`、退出码 124。
 Host 任务会从提交时的工作目录启动，不会自动复制提交终端的所有环境变量；
 需要的变量用 `--env KEY` 或 `--env KEY=VALUE` 明确传入。
 

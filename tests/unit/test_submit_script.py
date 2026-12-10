@@ -114,7 +114,13 @@ def test_upgrade_from_previous_schema_preserves_old_command_tasks(tmp_path):
     with sqlite3.connect(path) as connection:
         connection.execute('ALTER TABLE tasks DROP COLUMN command_argv')
         connection.execute('ALTER TABLE tasks DROP COLUMN command_mode')
-        connection.execute('DELETE FROM schema_migrations WHERE version=8')
+        connection.execute('ALTER TABLE tasks DROP COLUMN timeout_seconds')
+        connection.execute('ALTER TABLE tasks DROP COLUMN effective_timeout_seconds')
+        connection.execute('ALTER TABLE tasks DROP COLUMN execution_started_at')
+        connection.execute('ALTER TABLE tasks DROP COLUMN deadline_at')
+        connection.execute('ALTER TABLE tasks DROP COLUMN timeout_metadata_version')
+        connection.execute(
+            'DELETE FROM schema_migrations WHERE version IN (8, 9)')
         connection.execute(
             'INSERT INTO tasks (task_id, user_id, command) VALUES (?, ?, ?)',
             ('legacy-task', _current_user(), 'echo old'),
@@ -134,6 +140,9 @@ def _run_host(monkeypatch, tmp_path, command, *, mode, argv=None):
 
         def join_sandbox(self, name, pid):
             self.joined = True
+            return True
+
+        def hard_kill_sandbox(self, name):
             return True
 
     sandbox = Sandbox()

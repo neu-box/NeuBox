@@ -5,6 +5,7 @@
 //   managed majors = 195
 //   shared devices = 195:255
 //   host_mnt_ns    = the caller's mount namespace inode
+//   host_user_ns   = the caller's user namespace inode
 //
 // There is deliberately NO attach, NO pin, NO cgroup operation, and NO update
 // to any map.  The kernel verifier still runs and can report helper/CO-RE
@@ -51,20 +52,21 @@ struct BpfConfig {
     std::uint32_t shared_count;
     DeviceId shared[kMaxSharedDevices];
     std::uint64_t host_mnt_ns;
+    std::uint64_t host_user_ns;
 };
 
 static_assert(sizeof(DeviceId) == 8);
 static_assert(sizeof(BpfConfig) ==
-              4 + 4 * kMaxManagedMajors + 4 + 8 * kMaxSharedDevices + 8);
+              4 + 4 * kMaxManagedMajors + 4 + 8 * kMaxSharedDevices + 8 + 8);
 
 bool ends_with_rodata(std::string_view name) {
     return name.size() >= 7 && name.substr(name.size() - 7) == ".rodata";
 }
 
-std::uint64_t mount_namespace_of_self() {
+std::uint64_t namespace_of_self(const char* name) {
     struct stat information {};
-    if (::stat("/proc/self/ns/mnt", &information) != 0) {
-        std::perror("stat /proc/self/ns/mnt");
+    if (::stat(name, &information) != 0) {
+        std::perror("stat namespace");
         return 0;
     }
     return static_cast<std::uint64_t>(information.st_ino);
@@ -130,16 +132,19 @@ int main(int argc, char** argv) {
         config.majors[0] = 195;
         config.shared_count = 1;
         config.shared[0] = DeviceId{195, 255};
-        config.host_mnt_ns = mount_namespace_of_self();
-        if (config.host_mnt_ns == 0) {
+        config.host_mnt_ns = namespace_of_self("/proc/self/ns/mnt");
+        config.host_user_ns = namespace_of_self("/proc/self/ns/user");
+        if (config.host_mnt_ns == 0 || config.host_user_ns == 0) {
             goto done;
         }
         if (bpf_map__set_initial_value(rodata, &config, sizeof(config)) != 0) {
             fail("bpf_map__set_initial_value(.rodata)");
             goto done;
         }
-        std::printf("probe: .rodata majors=195 shared=195:255 host_mnt_ns=%llu\n",
-                    static_cast<unsigned long long>(config.host_mnt_ns));
+        std::printf("probe: .rodata majors=195 shared=195:255 "
+                    "host_mnt_ns=%llu host_user_ns=%llu\n",
+                    static_cast<unsigned long long>(config.host_mnt_ns),
+                    static_cast<unsigned long long>(config.host_user_ns));
     }
 
     if (bpf_object__load(object) != 0) {

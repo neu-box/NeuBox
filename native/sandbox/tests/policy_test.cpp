@@ -14,6 +14,7 @@
 
 #include <linux/bpf.h>
 
+#include <cstddef>
 #include <cstdint>
 #include <cstring>
 #include <exception>
@@ -57,9 +58,10 @@ void expect_throws(std::string_view name, Function&& function) {
 }
 
 auto config_with(std::vector<std::uint32_t> majors, std::vector<DeviceId> shared,
-                 std::uint64_t host) -> BpfConfig {
-    return neu_box::sandbox::config_from_policy(BpfPolicy{std::move(majors), std::move(shared)},
-                                                host);
+                 std::uint64_t host_mnt = 4242,
+                 std::uint64_t host_user = 5000) -> BpfConfig {
+    return neu_box::sandbox::config_from_policy(
+        BpfPolicy{std::move(majors), std::move(shared)}, host_mnt, host_user);
 }
 
 // ── 假的内核数据来源 ─────────────────────────────────────────────
@@ -373,28 +375,32 @@ void test_capacity_is_counted_after_normalisation() {
 void test_mismatch_matches_exact_policy() {
     const BpfPolicy policy{{195}, {{195, 255}}};
     const BpfConfig actual = config_with({195}, {{195, 255}}, 4242);
-    expect(neu_box::sandbox::describe_config_mismatch(actual, policy, 4242).empty(),
-           "identical policy and namespace compare equal");
+    expect(neu_box::sandbox::describe_config_mismatch(actual, policy, 4242, 5000).empty(),
+           "identical policy and namespaces compare equal");
 }
 
 void test_mismatch_accepts_unsorted_duplicate_expectation() {
     // 期望值乱序带重复、内核值是规范化后的同一份策略 —— 不是不一致。
     const BpfPolicy messy{{236, 195, 195}, {{236, 0}, {195, 255}, {195, 255}}};
     const BpfConfig actual = config_with({195, 236}, {{195, 255}, {236, 0}}, 4242);
-    expect(neu_box::sandbox::describe_config_mismatch(actual, messy, 4242).empty(),
+    expect(neu_box::sandbox::describe_config_mismatch(actual, messy, 4242, 5000).empty(),
            "unsorted/duplicate expectation is normalised before comparing");
 }
 
 void test_mismatch_detects_real_differences() {
     const BpfPolicy policy{{195}, {{195, 255}}};
-    const auto differs = [&policy](const BpfConfig& actual, std::uint64_t host = 4242) {
-        return !neu_box::sandbox::describe_config_mismatch(actual, policy, host).empty();
+    const auto differs = [&policy](const BpfConfig& actual, std::uint64_t host_mnt = 4242,
+                                   std::uint64_t host_user = 5000) {
+        return !neu_box::sandbox::describe_config_mismatch(
+                    actual, policy, host_mnt, host_user).empty();
     };
     expect(differs(config_with({195, 236}, {{195, 255}}, 4242)), "extra managed major differs");
     expect(differs(config_with({195}, {}, 4242)), "missing shared device differs");
     expect(differs(config_with({195}, {{195, 255}, {195, 0}}, 4242)), "extra shared differs");
     expect(differs(config_with({}, {}, 4242)), "empty scope differs from default-like scope");
-    expect(differs(config_with({195}, {{195, 255}}, 99)), "host namespace differs");
+    expect(differs(config_with({195}, {{195, 255}}, 99)), "host mount namespace differs");
+    expect(differs(config_with({195}, {{195, 255}}, 4242, 99)),
+           "host user namespace differs");
 
     // 旧布局的值不可能被当成新配置: 容量字段超限直接拒绝，而不是裁剪后比较。
     BpfConfig legacy{};
@@ -407,7 +413,7 @@ void test_mismatch_detects_real_differences() {
 
 void test_config_roundtrip() {
     const BpfPolicy policy{{236, 195}, {{195, 255}}};
-    const BpfConfig config = config_with(policy.managed_majors, policy.shared_devices, 7);
+    const BpfConfig config = config_with(policy.managed_majors, policy.shared_devices, 7, 8);
     expect(config.major_count == 2, "count matches normalised majors");
     expect(config.majors[0] == 195 && config.majors[1] == 236, "majors written in order");
     expect(config.shared_count == 1, "shared count matches");
@@ -415,6 +421,30 @@ void test_config_roundtrip() {
     expect(back.managed_majors == std::vector<std::uint32_t>({195, 236}), "roundtrip majors");
     expect(back.shared_devices == std::vector<DeviceId>({DeviceId{195, 255}}),
            "roundtrip shared devices");
+}
+
+void test_host_identity_abi_and_zero_rejection() {
+    static_assert(sizeof(BpfConfig) ==
+                  4 + 4 * neu_box::sandbox::kMaxManagedMajors + 4 +
+                  8 * neu_box::sandbox::kMaxSharedDevices + 8 + 8);
+    static_assert(offsetof(BpfConfig, host_mnt_ns) ==
+                  4 + 4 * neu_box::sandbox::kMaxManagedMajors + 4 +
+                  8 * neu_box::sandbox::kMaxSharedDevices);
+    static_assert(offsetof(BpfConfig, host_user_ns) ==
+                  offsetof(BpfConfig, host_mnt_ns) + 8);
+    expect_throws("zero host mount namespace is rejected", [] {
+        neu_box::sandbox::config_from_policy(BpfPolicy{}, 0, 5000);
+    });
+    expect_throws("zero host user namespace is rejected", [] {
+        neu_box::sandbox::config_from_policy(BpfPolicy{}, 4242, 0);
+    });
+
+    const BpfPolicy policy{{195}, {{195, 255}}};
+    BpfConfig zero_user = config_with({195}, {{195, 255}}, 4242, 5000);
+    zero_user.host_user_ns = 0;
+    expect(!neu_box::sandbox::describe_config_mismatch(
+                zero_user, policy, 4242, 5000).empty(),
+           "pinned config without host user namespace is rejected");
 }
 
 } // namespace
@@ -436,6 +466,7 @@ auto main() -> int {
     test_mismatch_accepts_unsorted_duplicate_expectation();
     test_mismatch_detects_real_differences();
     test_config_roundtrip();
+    test_host_identity_abi_and_zero_rejection();
 
     if (failures != 0) {
         std::cerr << failures << " policy test expectation(s) failed\n";

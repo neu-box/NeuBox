@@ -76,8 +76,9 @@ systemd D-Bus
 容器进程由 mount namespace 识别 —— 与宿主机不同即视为容器，再查
 `container_owner` map 找委托方沙盒；宿主机进程用
 `bpf_get_current_cgroup_id()` 精确匹配自己的沙盒 cgroup，不向上找祖先。
-目标节点的内核最低版本为 5.11：BPF 侧用 `bpf_get_current_task_btf()`
-读当前任务的 mount namespace，该 helper 自 5.11 起提供。
+目标节点的内核最低版本为 5.11：BPF 侧用 `bpf_get_current_task_btf()`/
+CO-RE 读当前任务的 mount namespace、`cred.euid.val` 和 `cred.user_ns.ns.inum`。
+不把 `bpf_get_current_uid_gid()` 当成 EUID：它返回的是 real UID。
 
 ## CLI
 
@@ -138,7 +139,8 @@ pin 丢失时，CLI 会 fail closed，不自动 detach 或热替换未知程序�
 `bpf_prog_info.nr_map_ids`/`map_ids` 找到它真正关联的 `.rodata`（内核里的名字
 形如 `device_b.rodata`，是 ELF 文件名前缀加节名），核对类型、`key_size`、
 `max_entries`、`value_size`（即布局）与只读属性，读 key 0 与期望的规范化配置
-比对。布局或策略/宿主 mount namespace 不一致、读不到、或多个 `.rodata` 候选时，
+比对。布局或策略/宿主 mount namespace、宿主 user namespace 不一致、读不到、
+或多个 `.rodata` 候选时，
 明确报错要求 `neubox node pause` → `neubox node setup` 重载，不自动替换。
 只用内核已有的查询接口，不需要额外的 pin 或 `/run` 指纹文件：程序关联的 map
 仍在内核里，读得到。
@@ -164,7 +166,18 @@ BPF 判定的受管范围是两份清单的并集语义：
 辅助节点（`NEU_BOX_AUXILIARY_DEVICES`）不是卡，不参与这里，也不会被管控。
 
 判定顺序：非字符设备放行；受管清单外的 major 放行；精确共享清单命中的设备放行；
-其余进入下面的预留/委托判定。共享只按精确设备号匹配，没有通配。
+剩余设备先按 mount namespace 分类为容器或宿主机，容器分支必须先完成委托判定。
+只有宿主机分支才会考虑新的 host-root 例外。
+
+`host-root` 例外是厂商中立的：当前进程的 mount namespace、user namespace 都
+必须等于加载器从实际宿主 bootstrap 读取并写入 `.rodata` 的
+`host_mnt_ns`/`host_user_ns`，且 `cred.euid.val == 0`。三个条件任一读取失败都
+不豁免。容器、rootless user namespace、以及 real UID=0/effective UID≠0 的进程
+都不在例外内。宿主 root 因此可以获得全部受管设备的访问权（含其他 cgroup 已预留
+的卡）；非 root 宿主进程和容器仍严格沿用原来的预留/委托规则。这个例外不等于
+普通命令任务可以以 root 提交：HTTP 和队列入口仍拒绝 UID 0 账户。
+
+共享只按精确设备号匹配，没有通配。
 
 `reserved_devices` 保存实际设备号的精确预留 owner；
 `reserved_majors` 限制已在某个 major 上获得设备的 sandbox 访问其他

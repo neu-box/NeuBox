@@ -557,7 +557,8 @@ def _validate_bpf_object(path: Path) -> None:
     )
     required_symbols = {
         # 程序 + 三个 map + license。bpf_config 的成员（受管 major 清单 /
-        # 共享设备清单 / host_mnt_ns）不是全局符号，不能列在这里；布局由
+        # 共享设备清单 / 宿主 mount+user namespace）不是全局符号，不能列在这里；
+        # 布局由
         # native CLI 加载时的 value_size 与 pinned 读取时的元数据校验。
         "device_reserve",
         "reserved_devices",

@@ -46,6 +46,7 @@ typedef __u32 __wsum;
 
 #include <bpf/bpf_helpers.h>
 #include <bpf/bpf_core_read.h>
+#include "device_policy_rules.h"
 
 // ── 内核类型定义 (使用 vmlinux.h 时不需要，可删除以下全部) ──────────
 
@@ -80,45 +81,30 @@ struct nsproxy {
     struct mnt_namespace* mnt_ns;
 };
 
-struct task_struct {
-    struct nsproxy* nsproxy;
+struct user_namespace {
+    struct ns_common ns;
 };
 
-// ── 设备号 key ─────────────────────────────────────────────────────
+struct kuid_t {
+    unsigned int val;
+};
 
-struct dev_key {
-    __u32 major;
-    __u32 minor;
+struct cred {
+    struct kuid_t euid;
+    struct user_namespace* user_ns;
+};
+
+struct task_struct {
+    struct nsproxy* nsproxy;
+    struct cred* cred;
 };
 
 char LICENSE[] SEC("license") = "GPL";
 
 // ── 运行期配置 (const volatile，加载前由 native CLI 写入 .rodata) ────
 //
-// 顺序和 padding 与 native/sandbox/src/sandbox.hpp 的 BpfConfig 一一对应；
-// 两侧由 static_assert + 加载时的 value_size 检查保证一致。
-//
-// 容量常量也必须与 native/sandbox/src/sandbox.hpp 一致: 两侧对"最多几项"
-// 的理解不同，用户态就会写出 BPF 读不到的配置。
-
-#define BPF_CONFIG_MAX_MAJORS 16
-#define BPF_CONFIG_MAX_SHARED 16
-
-struct bpf_config {
-    // 受管 major 清单（规范化、去重、升序）。只有 major 在这个清单里的字符
-    // 设备才参与判定；清单外的一律放行。count=0 表示没有受管设备。
-    __u32 major_count;
-    __u32 majors[BPF_CONFIG_MAX_MAJORS];
-
-    // 精确共享设备清单（规范化、去重、升序）。这些 major:minor 不做隔离，
-    // 任何进程都可打开（前提是它的 major 也在受管清单里 —— 否则它本来就
-    // 在范围外放行）。只接受精确设备号，没有通配。
-    __u32 shared_count;
-    struct dev_key shared[BPF_CONFIG_MAX_SHARED];
-
-    __u64 host_mnt_ns; // 宿主机 mount namespace 的 inum，0 = 尚未配置
-};
-
+// 结构与 device_policy_rules.h 共享；加载前 native CLI 会复核 .rodata
+// value_size，旧的 host_mnt_ns-only 布局会因尺寸不符被拒绝复用。
 const volatile struct bpf_config config = {};
 
 // ── BPF maps ───────────────────────────────────────────────────────
@@ -158,46 +144,57 @@ struct {
 
 // ── 内部辅助 ───────────────────────────────────────────────────────
 
-// 当前进程的 mount namespace inum。
-// 用户态用 stat("/proc/<pid>/ns/mnt").st_ino 取到的是同一个数，无需换算。
-static __always_inline __u64 current_mount_namespace(void) {
+// Read the current mount namespace without relying on BPF_CORE_READ's default
+// zero on failure.  A failed read leaves the caller outside the trusted host
+// mount namespace and therefore follows the container/fail-closed path.
+static __always_inline int read_current_mount_namespace(__u64* value) {
     struct task_struct* task = (struct task_struct*)bpf_get_current_task_btf();
-    return BPF_CORE_READ(task, nsproxy, mnt_ns, ns.inum);
-}
-
-// 配置容量是否自洽。用户态解析时已经拒绝超限清单，这里是第二道门：一个
-// 被截断的清单会让清单外的设备落到"范围外放行"，把坏配置变成静默放行。
-// 读不到/看不懂的配置只能收紧，不能放宽。
-static __always_inline int config_capacity_valid(void) {
-    return config.major_count <= BPF_CONFIG_MAX_MAJORS &&
-           config.shared_count <= BPF_CONFIG_MAX_SHARED;
-}
-
-// 这个 major 是否受管。线性扫描有界清单：容量在编译期固定，verifier 能证明
-// 循环有界。命中语义与旧版的 "major == devdrv_major" 完全一致 —— 旧版是
-// 只有一项的清单。
-static __always_inline int major_is_managed(__u32 major) {
-    __u32 count = config.major_count;
-    for (__u32 index = 0; index < BPF_CONFIG_MAX_MAJORS; ++index) {
-        if (index >= count)
-            break;
-        if (config.majors[index] == major)
-            return 1;
+    if (!task) {
+        return 0;
     }
-    return 0;
+    struct nsproxy* nsproxy = 0;
+    if (bpf_core_read(&nsproxy, sizeof(nsproxy), &task->nsproxy) != 0 || !nsproxy) {
+        return 0;
+    }
+    struct mnt_namespace* mnt_ns = 0;
+    if (bpf_core_read(&mnt_ns, sizeof(mnt_ns), &nsproxy->mnt_ns) != 0 || !mnt_ns) {
+        return 0;
+    }
+    __u32 inum = 0;
+    if (bpf_core_read(&inum, sizeof(inum), &mnt_ns->ns.inum) != 0) {
+        return 0;
+    }
+    *value = (__u64)inum;
+    return 1;
 }
 
-// 这张卡是否在精确共享清单里。语义与旧版的 "(major,minor) == 显式共享"
-// 完全一致，旧版只有一项。
-static __always_inline int device_is_shared(__u32 major, __u32 minor) {
-    __u32 count = config.shared_count;
-    for (__u32 index = 0; index < BPF_CONFIG_MAX_SHARED; ++index) {
-        if (index >= count)
-            break;
-        if (config.shared[index].major == major && config.shared[index].minor == minor)
-            return 1;
+// Read the effective host credential and user namespace.  This deliberately
+// reads cred.euid.val and cred.user_ns.ns.inum rather than
+// the legacy UID helper, which reports the real UID on current kernels.
+static __always_inline int read_current_credentials(__u64* user_ns_id, __u32* euid) {
+    struct task_struct* task = (struct task_struct*)bpf_get_current_task_btf();
+    if (!task) {
+        return 0;
     }
-    return 0;
+    struct cred* cred = 0;
+    if (bpf_core_read(&cred, sizeof(cred), &task->cred) != 0 || !cred) {
+        return 0;
+    }
+    __u32 effective_uid = 0;
+    if (bpf_core_read(&effective_uid, sizeof(effective_uid), &cred->euid.val) != 0) {
+        return 0;
+    }
+    struct user_namespace* user_ns = 0;
+    if (bpf_core_read(&user_ns, sizeof(user_ns), &cred->user_ns) != 0 || !user_ns) {
+        return 0;
+    }
+    __u32 inum = 0;
+    if (bpf_core_read(&inum, sizeof(inum), &user_ns->ns.inum) != 0) {
+        return 0;
+    }
+    *user_ns_id = (__u64)inum;
+    *euid = effective_uid;
+    return 1;
 }
 
 // ── BPF 程序入口 ───────────────────────────────────────────────────
@@ -210,55 +207,62 @@ int device_reserve(struct bpf_cgroup_dev_ctx* ctx) {
     if (dev_type != BPF_DEVCG_DEV_CHAR)
         return 1; // 1 = 允许
 
-    // 配置容量不自洽 → 全部拒绝。截断的清单会让受管设备变成"范围外"，
-    // 那是放行；宁可拒绝全部字符设备。
-    if (!config_capacity_valid())
+    // 原始早退顺序保持不变，且全部发生在 namespace/credential/map lookup
+    // 之前：坏配置拒绝；范围外 major 与精确共享设备直接放行。
+    if (!nb_config_capacity_valid(&config)) {
         return 0;
+    }
+    if (!nb_major_is_managed(&config, ctx->major)) {
+        return 1;
+    }
+    if (nb_device_is_shared(&config, ctx->major, ctx->minor)) {
+        return 1;
+    }
 
-    // 范围外放行: 受管清单之外的 major 不参与隔离；清单内的精确共享设备
-    // （厂商的 control device 之类）不隔离。
-    if (!major_is_managed(ctx->major))
-        return 1;
-    if (device_is_shared(ctx->major, ctx->minor))
-        return 1;
+    // 从这里开始只处理受管、非共享设备。mount namespace 读失败或得到 0
+    // 要立即拒绝；绝不能拿 0 去查 container_owner[0] 把失败读成授权。
+    __u64 my_mnt_ns = 0;
+    const int mnt_ok = read_current_mount_namespace(&my_mnt_ns);
+    if (!nb_mount_identity_ok(mnt_ok, my_mnt_ns)) {
+        return 0;
+    }
+    const int is_container = my_mnt_ns != config.host_mnt_ns;
 
     struct dev_key exact_key = {.major = ctx->major, .minor = ctx->minor};
-    __u64 my_mnt_ns = current_mount_namespace();
+    __u64* owner = bpf_map_lookup_elem(&reserved_devices, &exact_key);
+    int container_registered = 0;
+    int container_owner_matches = 0;
+    int host_exact_reserved = 0;
+    int host_exact_owner_matches = 0;
+    int host_major_reserved = 0;
+    int root_exempt = 0;
 
-    // mount namespace 与宿主机不同 → 容器进程。
-    // host_mnt_ns 为 0（未配置）时宿主机进程也会落到这一支，结果是全部拒绝；
-    // 方向是 fail-closed，且加载期就会暴露，不会静默放行。
-    if (my_mnt_ns != config.host_mnt_ns) {
+    if (is_container) {
         // 容器: 授权只来自委托方，不来自"设备空闲"，也不来自 cgroup 位置。
         __u64* sandbox = bpf_map_lookup_elem(&container_owner, &my_mnt_ns);
-        if (!sandbox)
-            return 0; // 没有归属登记 → 一律拒绝
+        if (sandbox) {
+            container_registered = 1;
+            container_owner_matches = owner && *owner == *sandbox;
+        }
+    } else {
+        // 宿主机进程: 旧规则逐字保留。先于任何 root 例外读取凭据，且
+        // 读取失败绝不产生豁免。
+        __u64 my_user_ns = 0;
+        __u32 euid = 0;
+        const int credentials_ok = read_current_credentials(&my_user_ns, &euid);
+        root_exempt = nb_host_root_exempt(&config, credentials_ok && mnt_ok,
+                                          my_mnt_ns, my_user_ns, euid);
 
-        __u64* container_owner_cgid = bpf_map_lookup_elem(&reserved_devices, &exact_key);
-        if (container_owner_cgid && *container_owner_cgid == *sandbox)
-            return 1; // 委托方持有这张卡 → 放行
-
-        return 0; // 空闲 / 别人持有 → 拒绝
+        __u64 my_cgid = bpf_get_current_cgroup_id();
+        host_exact_reserved = owner != 0;
+        host_exact_owner_matches = owner && *owner == my_cgid;
+        struct cg_major_key mk = {.cgid = my_cgid, .major = ctx->major, .__pad = 0};
+        __u8* has_major = bpf_map_lookup_elem(&reserved_majors, &mk);
+        host_major_reserved = has_major && *has_major;
     }
 
-    // ── 宿主机进程: 与历史行为逐字一致 ──
-    // 沙盒 shell 是被 join 直接写进沙盒 cgroup 的（写 cgroup.procs），
-    // 不存在嵌套层级，所以只做精确匹配、不向上找祖先。
-    __u64 my_cgid = bpf_get_current_cgroup_id();
-
-    // 1) 精确匹配 major:minor
-    __u64* owner = bpf_map_lookup_elem(&reserved_devices, &exact_key);
-    if (owner) {
-        if (*owner == my_cgid)
-            return 1; // 自己预留的 → 放行
-        return 0;     // 别人预留的 → 拒绝
-    }
-
-    // 2) 该 major 上有预留、但这张卡没拿到 → 拒绝
-    struct cg_major_key mk = {.cgid = my_cgid, .major = ctx->major, .__pad = 0};
-    __u8* has_major = bpf_map_lookup_elem(&reserved_majors, &mk);
-    if (has_major && *has_major)
-        return 0;
-
-    return 1; // 未预留的 major，所有其他设备，一定要放行！！
+    return nb_device_access_decision(1, 1, 0, is_container,
+                                     container_registered, container_owner_matches,
+                                     root_exempt, host_exact_reserved,
+                                     host_exact_owner_matches, host_major_reserved);
 }

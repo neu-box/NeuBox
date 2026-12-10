@@ -215,20 +215,20 @@ def test_consume_loop_lets_spawned_coroutines_run():
     async def work():
         ran.append('ran')
 
-    def pick():
+    async def pick():
         if entries:
             return entries.pop()
         queue._running_flag = False
         return None
 
-    def dispatch(kind, identifier):
-        # `_dispatch` 现在是同步函数（回合锁内跑完），create_task 只是把协程放进
-        # 循环 —— 所以"让权"这件事仍然必须由主循环负责。
+    async def dispatch(kind, identifier):
+        # `_dispatch` 现在是协程（阻塞 native 调用在线程里），create_task 仍然只是
+        # 把执行协程放进循环 —— "让权"这件事仍由主循环负责。
         task = asyncio.create_task(work())
         queue._active.add(task)
         task.add_done_callback(queue._active.discard)
 
-    queue._pick_schedulable = pick
+    queue._pick_schedulable_async = pick
     queue._dispatch = dispatch
 
     asyncio.run(queue._consume_loop())

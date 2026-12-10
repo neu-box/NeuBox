@@ -17,6 +17,7 @@ from datetime import datetime, timezone
 from typing import List, Optional
 
 from neu_box.config import sandbox_executable_path
+from neu_box.execution.kill import DEFAULT_KILL_TIMEOUT, hard_kill_cgroup
 from neu_box.runtime import bpf_policy, cgroup, devices
 from neu_box.runtime.containers import (
     ContainerIdentity,
@@ -435,6 +436,98 @@ class SbxManager:
 
             logger.info("PID %s 已加入沙盒 '%s'", pid, name)
             return True
+
+    def hard_kill_sandbox_processes(self, name: str) -> bool:
+        """SIGKILL the sandbox cgroup (deadline path, no bookkeeping change).
+
+        This is deliberately separate from :meth:`destroy_sandbox`: timeout
+        enforcement must stop the workload before cleanup/device release even
+        starts.  The caller still calls ``destroy_sandbox`` afterwards; if that
+        fails its existing quarantine behaviour keeps the sandbox row and the
+        device reservation for the reaper to retry.
+        """
+        return hard_kill_cgroup(
+            self._cg_path(name), timeout=DEFAULT_KILL_TIMEOUT,
+        )
+
+    def _hard_kill_registered_containers(self, name: str) -> bool:
+        """SIGKILL only containers registered to this sandbox.
+
+        A host task may have delegated a card to a container; killing only the
+        ``docker run`` launcher would leave the workload running.  The lookup is
+        the sandbox ownership table, never a global container scan, so unrelated
+        user containers are not touched.
+        """
+        records = [
+            record for record in self.containers_of(name, alive_only=True)
+            if record.get('container_id') or record.get('container_ref')
+        ]
+        if not records:
+            return True
+        try:
+            client = docker_client(timeout=10)
+        except DockerExecutorError as exc:
+            logger.error('硬杀沙盒 %s 的容器失败（docker 不可用）: %s', name, exc)
+            return False
+        not_found = load_docker().errors.NotFound
+        ok = True
+        try:
+            for record in records:
+                ref = record.get('container_id') or record.get('container_ref')
+                try:
+                    container = client.containers.get(ref)
+                except not_found:
+                    continue
+                except Exception:
+                    logger.warning('读取容器 %s 失败', ref, exc_info=True)
+                    ok = False
+                    continue
+                try:
+                    container.kill(signal='SIGKILL')
+                except TypeError:
+                    # Older docker-py test doubles / clients without a signal
+                    # parameter still default to SIGKILL.
+                    try:
+                        container.kill()
+                    except not_found:
+                        continue
+                    except Exception:
+                        logger.warning('硬杀容器 %s 失败', ref, exc_info=True)
+                        ok = False
+                except not_found:
+                    continue
+                except Exception:
+                    logger.warning('硬杀容器 %s 失败', ref, exc_info=True)
+                    ok = False
+        finally:
+            try:
+                client.close()
+            except Exception:
+                logger.debug('关闭 Docker client 失败', exc_info=True)
+        return ok
+
+    def hard_kill_sandbox(self, name: str) -> bool:
+        """Hard-kill the task cgroup and its delegated containers.
+
+        Issue both kill requests concurrently.  Container workloads must not
+        wait behind a multi-second cgroup-empty confirmation: they are part of
+        the same task scope and need SIGKILL just as promptly.  Returns
+        ``False`` when either part could not be requested.  Even then the normal
+        destroy path is still attempted; a failure there keeps the allocation
+        quarantined instead of silently freeing the cards.
+        """
+        from concurrent.futures import ThreadPoolExecutor
+
+        with ThreadPoolExecutor(
+            max_workers=2, thread_name_prefix='neu-box-hard-kill',
+        ) as pool:
+            processes = pool.submit(self.hard_kill_sandbox_processes, name)
+            containers = pool.submit(
+                self._hard_kill_registered_containers, name,
+            )
+            processes_ok = processes.result()
+            containers_ok = containers.result()
+        return processes_ok and containers_ok
 
     def destroy_sandbox(self, name: str) -> bool:
         """销毁沙盒，清理 cgroup 和 eBPF 预留，释放设备。

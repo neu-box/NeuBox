@@ -18,15 +18,19 @@ POLICY_TEST := $(BUILD_DIR)/neu-box-sandbox-policy-test
 POLICY_TEST_SOURCES := $(PROJECT_DIR)/tests/policy_test.cpp \
 	$(PROJECT_DIR)/src/policy.cpp \
 	$(PROJECT_DIR)/src/pinned.cpp
+BPF_POLICY_TEST := $(BUILD_DIR)/neu-box-sandbox-bpf-policy-test
+BPF_POLICY_TEST_SOURCES := $(PROJECT_DIR)/tests/bpf_policy_test.cpp
 
 SANDBOX_SOURCE_NAMES := bpf cgroup main pinned policy reservation state
 SANDBOX_OBJECTS := $(addprefix $(OBJECT_DIR)/,$(addsuffix .o,$(SANDBOX_SOURCE_NAMES)))
 SANDBOX_DEPENDENCIES := $(SANDBOX_OBJECTS:.o=.d)
 NATIVE_CPP_SOURCES := $(addprefix $(PROJECT_DIR)/src/,$(addsuffix .cpp,$(SANDBOX_SOURCE_NAMES))) \
 	$(PROJECT_DIR)/tests/reservation_test.cpp \
-	$(PROJECT_DIR)/tests/policy_test.cpp
+	$(PROJECT_DIR)/tests/policy_test.cpp \
+	$(PROJECT_DIR)/tests/bpf_policy_test.cpp
 NATIVE_FORMAT_SOURCES := $(NATIVE_CPP_SOURCES) \
-	$(PROJECT_DIR)/bpf/device_block.bpf.c
+	$(PROJECT_DIR)/bpf/device_block.bpf.c \
+	$(PROJECT_DIR)/bpf/device_policy_rules.h
 
 REQUIRED_CPPFLAGS := -D_GNU_SOURCE -D_FORTIFY_SOURCE=2 -I$(PROJECT_DIR)/src
 REQUIRED_CXXFLAGS := -std=c++17 -O3 -DNDEBUG -fPIE \
@@ -64,7 +68,8 @@ $(OBJECT_DIR)/%.o: $(PROJECT_DIR)/src/%.cpp $(PROJECT_DIR)/src/sandbox.hpp $(BUI
 	$(CXX) $(CPPFLAGS) $(REQUIRED_CPPFLAGS) $(LIBBPF_CFLAGS) \
 		$(CXXFLAGS) $(REQUIRED_CXXFLAGS) -MMD -MP -c $< -o $@
 
-$(BPF_OBJECT): $(PROJECT_DIR)/bpf/device_block.bpf.c $(BUILD_FILE) | $(BUILD_DIR) check-dependencies
+$(BPF_OBJECT): $(PROJECT_DIR)/bpf/device_block.bpf.c \
+		$(PROJECT_DIR)/bpf/device_policy_rules.h $(BUILD_FILE) | $(BUILD_DIR) check-dependencies
 	$(CLANG) $(LIBBPF_CFLAGS) -O2 -g -target bpf -MD -MP \
 		-MF $(BPF_DEPENDENCY) -c $< -o $@
 
@@ -85,9 +90,16 @@ $(POLICY_TEST): $(POLICY_TEST_SOURCES) \
 		$(REQUIRED_CXXFLAGS) $(POLICY_TEST_SOURCES) \
 		$(LDFLAGS) $(REQUIRED_LDFLAGS) -o $@ $(LIBBPF_LIBS) $(LDLIBS)
 
-test: $(RESERVATION_TEST) $(POLICY_TEST)
+$(BPF_POLICY_TEST): $(BPF_POLICY_TEST_SOURCES) \
+		$(PROJECT_DIR)/bpf/device_policy_rules.h $(BUILD_FILE) | $(BUILD_DIR)
+	$(CXX) $(CPPFLAGS) $(REQUIRED_CPPFLAGS) $(CXXFLAGS) \
+		$(REQUIRED_CXXFLAGS) $(BPF_POLICY_TEST_SOURCES) \
+		$(LDFLAGS) $(REQUIRED_LDFLAGS) -o $@ $(LDLIBS)
+
+test: $(RESERVATION_TEST) $(POLICY_TEST) $(BPF_POLICY_TEST)
 	$(RESERVATION_TEST)
 	$(POLICY_TEST)
+	$(BPF_POLICY_TEST)
 
 format:
 	@command -v $(CLANG_FORMAT) >/dev/null || { \
@@ -105,6 +117,7 @@ lint:
 
 clean:
 	$(RM) $(SANDBOX) $(BPF_OBJECT) $(RESERVATION_TEST) $(POLICY_TEST) \
+		$(BPF_POLICY_TEST) \
 		$(SANDBOX_OBJECTS) $(SANDBOX_DEPENDENCIES) $(BPF_DEPENDENCY)
 	@rmdir $(OBJECT_DIR) $(BUILD_DIR) 2>/dev/null || true
 

@@ -269,6 +269,7 @@ func (a *app) runList(args []string) int {
 			}
 		} else {
 			item = append(item, taskResourceFields(task)...)
+			item = append(item, taskTimeoutFields(task)...)
 		}
 		printFields(a.out, item...)
 	}
@@ -404,24 +405,28 @@ type taskResult struct {
 }
 
 type taskResultResponse struct {
-	TaskID        string         `json:"task_id"`
-	Kind          string         `json:"kind"`
-	ID            string         `json:"id"`
-	UserID        string         `json:"user_id"`
-	Command       string         `json:"command"`
-	Status        string         `json:"status"`
-	Position      int            `json:"position"`
-	QueuePosition *queuePosition `json:"queue_position"`
-	PID           int            `json:"pid"`
-	Sandbox       string         `json:"sandbox_name"`
-	CPU           int            `json:"cpu"`
-	Mem           string         `json:"mem"`
-	DeviceNum     int            `json:"device_num"`
-	DeviceIDs     []string       `json:"device_ids"`
-	Devices       []string       `json:"devices"`
-	CreatedAt     *float64       `json:"created_at"`
-	FinishedAt    *float64       `json:"finished_at"`
-	Result        *taskResult    `json:"result"`
+	TaskID                  string         `json:"task_id"`
+	Kind                    string         `json:"kind"`
+	ID                      string         `json:"id"`
+	UserID                  string         `json:"user_id"`
+	Command                 string         `json:"command"`
+	Status                  string         `json:"status"`
+	Position                int            `json:"position"`
+	QueuePosition           *queuePosition `json:"queue_position"`
+	PID                     int            `json:"pid"`
+	Sandbox                 string         `json:"sandbox_name"`
+	CPU                     int            `json:"cpu"`
+	Mem                     string         `json:"mem"`
+	DeviceNum               int            `json:"device_num"`
+	DeviceIDs               []string       `json:"device_ids"`
+	Devices                 []string       `json:"devices"`
+	CreatedAt               *float64       `json:"created_at"`
+	FinishedAt              *float64       `json:"finished_at"`
+	TimeoutSeconds          *float64       `json:"timeout_seconds"`
+	EffectiveTimeoutSeconds *float64       `json:"effective_timeout_seconds"`
+	ExecutionStartedAt      *float64       `json:"execution_started_at"`
+	DeadlineAt              *float64       `json:"deadline_at"`
+	Result                  *taskResult    `json:"result"`
 }
 
 func (a *app) runResult(args []string) int {
@@ -483,6 +488,7 @@ func (a *app) runResult(args []string) int {
 		outputField{"command", response.Command},
 	)
 	fields = append(fields, taskResourceFields(response)...)
+	fields = append(fields, taskTimeoutFields(response)...)
 	timestamp := response.FinishedAt
 	if timestamp == nil {
 		timestamp = response.CreatedAt
@@ -498,6 +504,22 @@ func (a *app) runResult(args []string) int {
 		fmt.Fprintln(a.out, strings.TrimRight(string(logRaw), "\r\n"))
 	}
 	return 0
+}
+
+func formatTimeoutSeconds(seconds float64) string {
+	return time.Duration(seconds * float64(time.Second)).String()
+}
+
+func taskTimeoutFields(task taskResultResponse) []outputField {
+	fields := make([]outputField, 0, 2)
+	if task.TimeoutSeconds != nil {
+		fields = append(fields, outputField{"timeout", formatTimeoutSeconds(*task.TimeoutSeconds)})
+	}
+	if task.EffectiveTimeoutSeconds != nil &&
+		(task.TimeoutSeconds == nil || *task.EffectiveTimeoutSeconds != *task.TimeoutSeconds) {
+		fields = append(fields, outputField{"effective_timeout", formatTimeoutSeconds(*task.EffectiveTimeoutSeconds)})
+	}
+	return fields
 }
 
 func taskDeviceText(task taskResultResponse) string {

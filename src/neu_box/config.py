@@ -54,6 +54,14 @@ def env_int(name: str, default: int) -> int:
         raise ConfigError(f"{name} 必须是整数，实际为 {value!r}") from exc
 
 
+def env_float(name: str, default: float) -> float:
+    value = env_text(name, str(default))
+    try:
+        return float(value)
+    except (TypeError, ValueError) as exc:
+        raise ConfigError(f"{name} 必须是数字，实际为 {value!r}") from exc
+
+
 def user_data_dir(role: str) -> Path:
     root = os.getenv("XDG_DATA_HOME", "").strip()
     base = Path(root).expanduser() if root else Path.home() / ".local" / "share"

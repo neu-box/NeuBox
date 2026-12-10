@@ -194,9 +194,12 @@ Docker 重启可能停止当前运行的容器，请先检查 `docker ps`。
 ## API 与实机验收
 
 `neubox node test` 会访问真实 API、运行任务、占用设备、
-启动容器，最后的维护用例还会停/起 Worker。必须在维护窗口以 root 执行。
-套件不自动拉取镜像。没有 Docker 或本机没有镜像时跳过容器用例；
-Worker、设备等核心前置条件缺失时仍报告失败。
+启动容器，最后的维护用例还会停/起 Worker。必须在维护窗口以 root 执行，
+但**命令任务不能以 root/UID0 账户提交**：通过 `sudo` 运行时套件默认使用
+`SUDO_USER` 对应的宿主机非 root 账户；从纯 root shell 运行或没有可用
+`SUDO_USER` 时，用 `--user <非root用户>` 显式指定一个真实存在、可写的执行账户，
+否则前置检查会明确失败。套件不自动拉取镜像。没有 Docker 或本机没有镜像时跳过
+容器用例；Worker、设备等核心前置条件缺失时仍报告失败。
 
 普通容器用例默认使用本机已有镜像；需要指定时，用 `NEU_BOX_CONTAINER_IMAGE`
 选择带 `/bin/sh` 的镜像。
@@ -393,7 +396,7 @@ build/release/pyinstaller-dist/neu-box-deployment-tests/neu-box-deployment-tests
 
 BPF 的 `.rodata` 布局与受管策略属于 native ABI。升级到携带新布局的版本后，
 旧 pin 不会被复用：`setup` 加载时若发现 pinned 程序的 `.rodata` 布局、关联
-map 或实际策略（受管 major 清单、共享设备清单、宿主 mount namespace）与当前
+map 或实际策略（受管 major 清单、共享设备清单、宿主 mount/user namespace）与当前
 配置不一致，会明确报错，要求走 `neubox node pause` → `neubox node setup`
 重新加载，而不是就地替换或自动 detach。因此升级必须照常经过 pause/setup，
 不能只重启服务。

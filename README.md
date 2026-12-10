@@ -34,7 +34,7 @@ OCI runtime 通过 `NEU_BOX_DRIVER_HANDLER` 调用独立的驱动处理程序：
 | 能力 | 说明 |
 |---|---|
 | 终端沙盒 | 把宿主机终端进程迁入 cgroup 独占设备；容器不搬迁，按 mount namespace 登记归属、借用所在沙盒的授权 |
-| 命令任务 | 异步提交、优先级排队、自动分配资源、隔离执行并持久化任务日志 |
+| 命令任务 | 异步提交、优先级排队、可选执行超时硬终止、自动分配资源、隔离执行并持久化任务日志 |
 | 设备仲裁 | 综合 Neu Box 分配记录与驱动侧外部占用信息，避免把忙碌设备重复分配 |
 | 内核访问控制 | 通过 cgroup v2 与 eBPF 限制未获授权进程后续打开已预留设备 |
 | RPM 生命周期 | 使用架构相关 RPM 管理程序文件，以显式数据库迁移和健康检查完成部署 |
@@ -115,8 +115,10 @@ Python），打真实 HTTP API、真实任务、真实设备、真实容器，�
 流程停/起 Worker（给 MainPID 发 SIGTERM、再用 `setup` 拉起）。
 它包含 CLI `submit --script` 工作流。普通容器用例使用本机已有镜像；没有 Docker
 或本机没有镜像时跳过容器用例。Worker 不通、没有空闲卡、卡数不够或已安装
-Docker 的 `default-runtime` 配置错误时会失败并说明原因。要在维护窗口、以 root 运行，参数见
-`neubox node test --help`。详见
+Docker 的 `default-runtime` 配置错误时会失败并说明原因。普通命令任务不能使用
+root/UID0 账户；通过 `sudo` 运行验收时默认使用 `SUDO_USER` 对应的非 root 用户，
+从纯 root shell 运行或没有 `SUDO_USER` 时用 `--user <非root用户>` 指定。要在
+维护窗口运行，参数见 `neubox node test --help`。详见
 [部署与升级手册](docs/deployment.md#api-与实机验收)。
 
 ### 日常管理
@@ -185,8 +187,8 @@ neubox release
 # 新开临时宿主机 shell；退出后自动释放
 neubox shell --device-num 2
 
-# 提交四卡任务并增量跟踪日志
-neubox submit --device-num 4 --priority 1 --wait -- python train.py
+# 提交四卡任务并增量跟踪日志；1 小时后仍未结束则硬杀任务进程树（仍受节点上限约束）
+neubox submit --device-num 4 --priority 1 --timeout 1h --wait -- python train.py
 
 # 提交多步脚本；按原文保存，任务在脚本退出后清理沙盒
 neubox submit --device-num 2 --script - <<'SH'
@@ -279,7 +281,8 @@ binutils，详见
 检查前置条件；缺少可选 Docker 时跳过容器用例，核心前置缺失时报错。它被打成 PyInstaller onedir 产物随 RPM/DEB
 安装到 `/usr/libexec/neu-box/tests/`，对已部署的 Worker 用
 `neubox node test` 运行。它会创建真实任务、占用设备、起真实容器，还会重启
-Worker，应在维护窗口以 root 执行。
+Worker，应在维护窗口运行；以 root 运行时默认取 `SUDO_USER` 作为普通任务执行
+账户，没有可用 `SUDO_USER` 时用 `--user` 显式指定非 root 用户。
 
 开发机上这套用例默认**不参与** `pytest tests/`（它需要一台部署好的机器）；要跑
 就显式走入口：

@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
+import os
 import re
 import secrets
 import time
@@ -230,10 +231,10 @@ def test_device_isolation_blocks_outside_open(single_card):
     _assert_open_state(
         single_card.probe_device_open(node), node,
         expect=OPEN_OK,
-        context="设备空闲时从宿主机（根 cgroup）打开它",
+        context=f"设备空闲时从宿主机非 root 用户 {single_card.user} 打开它",
         hint=(
-            "这说明测试身份连未预留的设备节点都打不开 —— 是设备节点的权限位、"
-            "驱动或 SELinux 之类的问题，不是隔离本身的问题"
+            "这说明验收用户连未预留的设备节点都打不开 —— 是设备节点的权限位、"
+            "用户组、驱动或 SELinux 之类的问题，不是隔离本身的问题"
         ),
     )
 
@@ -247,12 +248,24 @@ def test_device_isolation_blocks_outside_open(single_card):
     _assert_open_state(
         single_card.probe_device_open(node), node,
         expect=OPEN_DENIED,
-        context="沙盒持有设备时，从宿主机（根 cgroup）打开同一节点",
+        context=f"沙盒持有设备时，从宿主机非 root 用户 {single_card.user} 打开同一节点",
         hint=(
-            "宿主机进程仍然能打开已被沙盒预留的设备 —— 设备预留没有生效，"
+            "非 root 宿主机进程仍然能打开已被沙盒预留的设备 —— 设备预留没有生效，"
             "沙盒隔离形同虚设"
         ),
     )
+
+    # 同一时刻，宿主 root 是明确例外：可以打开任意受管设备，包括别人已预留的卡。
+    if os.geteuid() == 0:
+        _assert_open_state(
+            single_card.probe_device_open_as_root(node), node,
+            expect=OPEN_OK,
+            context="沙盒持有设备时，从宿主 root（匹配宿主 mnt/user namespace）打开同一节点",
+            hint=(
+                "宿主 root 例外没有生效；请检查 BPF host_user_ns 装载值与宿主 "
+                "cred.euid/user namespace 身份，以及 pinned ABI 是否为最新"
+            ),
+        )
 
     # 同一时刻，另一个"没有申请这张卡"的沙盒也必须被拒。
     assert single_card.get_task(task_id)["status"] == "running", (

@@ -75,6 +75,8 @@ SH
     --device ID         指定卡号，可重复；也可用 --devices 1,3
     --cpu N / --mem N   限制 CPU 核数 / 内存 GB；0 表示不限
     --priority 1        submit 高优先级；已有任务不会被抢占
+    --timeout 30m       submit 可选任务级执行时限；到点硬杀任务进程树
+                        省略不设任务级时限，仍受节点上限约束；排队不计入
     --wait              submit 后持续跟踪任务
     --json              输出机器可读 JSON
 
@@ -122,6 +124,9 @@ func (a *app) printVerboseHelp() {
 
 submit 选项:
     --command "..."         以字符串指定命令；也可使用 -- CMD...
+    --timeout DURATION      任务级执行时限（Go duration，例如 30m/90s）；
+                            省略不设任务级时限，仍受节点上限约束；
+                            到点强制终止整个任务；排队等待不计入
     --workdir PATH          宿主机任务工作目录
     --env KEY[=VALUE]       显式传入环境变量，可重复
     --image IMAGE           旧的直接 Docker 目标入口；新任务建议使用

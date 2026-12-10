@@ -321,3 +321,48 @@ func TestSubmitRejectsDeviceNumberWithExplicitDevice(t *testing.T) {
 		t.Fatalf("unexpected stderr: %s", errOut.String())
 	}
 }
+
+func TestSubmitForwardsOptionalTimeoutAsSeconds(t *testing.T) {
+	var received commandRequest
+	server := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
+		decodeRequest(t, request, &received)
+		writeJSON(t, writer, http.StatusAccepted, map[string]any{
+			"task_id": "timeout1", "position": 1,
+			"timeout_seconds": 90, "effective_timeout_seconds": 60,
+		})
+	}))
+	defer server.Close()
+
+	application, out, errOut := testApplication(server.URL)
+	if code := application.run([]string{
+		"submit", "--device-num", "1", "--timeout", "90s", "--", "echo", "hi",
+	}); code != 0 {
+		t.Fatalf("exit=%d stderr=%s", code, errOut.String())
+	}
+	if !strings.Contains(out.String(), "effective_timeout:") {
+		t.Fatalf("node cap not shown in submit output: %s", out.String())
+	}
+	if received.Timeout == nil || *received.Timeout != 90 {
+		t.Fatalf("timeout not serialized as seconds: %+v", received.Timeout)
+	}
+
+	received = commandRequest{}
+	application, _, errOut = testApplication(server.URL)
+	if code := application.run([]string{"submit", "--device-num", "1", "--", "echo", "hi"}); code != 0 {
+		t.Fatalf("exit=%d stderr=%s", code, errOut.String())
+	}
+	if received.Timeout != nil {
+		t.Fatalf("omitted --timeout must not add a JSON field: %+v", received.Timeout)
+	}
+}
+
+func TestSubmitTimeoutRejectsZeroNegativeMalformedAndOverflow(t *testing.T) {
+	application, _, errOut := testApplication("http://127.0.0.1:1")
+	for _, value := range []string{"0", "-1s", "abc", "1e999h"} {
+		if code := application.run([]string{
+			"submit", "--device-num", "1", "--timeout", value, "--", "echo", "hi",
+		}); code != 2 {
+			t.Fatalf("timeout %q: exit=%d stderr=%s", value, code, errOut.String())
+		}
+	}
+}

@@ -174,7 +174,14 @@ auto policy_from_config(const BpfConfig& config) -> BpfPolicy {
     return normalize_bpf_policy(policy);
 }
 
-auto config_from_policy(const BpfPolicy& policy, std::uint64_t host_mnt_ns) -> BpfConfig {
+auto config_from_policy(const BpfPolicy& policy, std::uint64_t host_mnt_ns,
+                        std::uint64_t host_user_ns) -> BpfConfig {
+    if (host_mnt_ns == 0) {
+        throw std::invalid_argument("宿主 mount namespace 不能为 0");
+    }
+    if (host_user_ns == 0) {
+        throw std::invalid_argument("宿主 user namespace 不能为 0");
+    }
     const BpfPolicy normalized = normalize_bpf_policy(policy);
     BpfConfig config{};
     config.major_count = static_cast<std::uint32_t>(normalized.managed_majors.size());
@@ -186,18 +193,20 @@ auto config_from_policy(const BpfPolicy& policy, std::uint64_t host_mnt_ns) -> B
         config.shared[index] = normalized.shared_devices[index];
     }
     config.host_mnt_ns = host_mnt_ns;
+    config.host_user_ns = host_user_ns;
     return config;
 }
 
 auto describe_config_mismatch(const BpfConfig& actual, const BpfPolicy& expected,
-                              std::uint64_t host_mnt_ns) -> std::string {
+                              std::uint64_t host_mnt_ns,
+                              std::uint64_t host_user_ns) -> std::string {
     // 比较必须对着**规范化后**的期望值做: 调用方给的清单可能乱序或带重复，
     // 那和内核里已经规范化过的清单是同一份策略，不能报成不一致。
     BpfConfig wanted{};
     BpfPolicy normalized;
     try {
         normalized = normalize_bpf_policy(expected);
-        wanted = config_from_policy(normalized, host_mnt_ns);
+        wanted = config_from_policy(normalized, host_mnt_ns, host_user_ns);
     } catch (const std::exception& error) {
         return std::string("期望策略不合法: ") + error.what();
     }
@@ -226,6 +235,10 @@ auto describe_config_mismatch(const BpfConfig& actual, const BpfPolicy& expected
     if (actual.host_mnt_ns != wanted.host_mnt_ns) {
         return "宿主 mount namespace 不一致: 期望 " + std::to_string(wanted.host_mnt_ns) +
                "，实际 " + std::to_string(actual.host_mnt_ns);
+    }
+    if (actual.host_user_ns != wanted.host_user_ns) {
+        return "宿主 user namespace 不一致: 期望 " + std::to_string(wanted.host_user_ns) +
+               "，实际 " + std::to_string(actual.host_user_ns);
     }
     return {};
 }

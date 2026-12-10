@@ -22,8 +22,10 @@ import asyncio
 import logging
 import threading
 
+from neu_box.runtime import devices
 from neu_box.runtime.sandbox import SbxManager
 from neu_box.scheduling import resources
+from neu_box.scheduling.window import TrialWindow, WindowConfig
 
 logger = logging.getLogger(__name__)
 
@@ -54,55 +56,134 @@ class SchedulerMixin:
 
     # ── 挑一个能投的 ────────────────────────────────────────────────
 
-    def _pick_schedulable(self):
-        """按调度顺序找第一个当前资源足够的条目；没有就返回 None。
+    def _window_policy(self) -> TrialWindow:
+        """Lazy policy state (tests may inject a fake clock/config)."""
+        policy = getattr(self, '_trial_window', None)
+        if policy is None:
+            policy = TrialWindow(WindowConfig.from_env())
+            self._trial_window = policy
+        return policy
 
-        设备池每轮最多探测一次，而且只在这一轮**确实有条目要卡**时才探 —— 队列
-        里全是不要卡的任务时一次 npu-smi 都不跑。
+    def window_status(self) -> dict:
+        return self._window_policy().status()
+
+    def _pick_safe_later(self, high, normal, free):
+        """Immediate non-window admissions while the high bucket head waits.
+
+        This preserves the pre-existing high-priority reservation semantics:
+        CPU-only work may always run, and a normal request may use a card set
+        disjoint from every waiting high-priority request.  Device work behind a
+        blocked normal head is not admitted here; it must fit the bounded
+        window below.
+        """
+        reserved = set()
+        reserve_all = False
+        for _key, value in high:
+            ids, num = resources.device_request(value)
+            reserved.update(ids)
+            if num > 0 and not ids:
+                reserve_all = True
+        for (kind, identifier), value in high[1:]:
+            ids, num = resources.device_request(value)
+            if not ids and num <= 0:
+                return kind, identifier
+        for (kind, identifier), value in normal:
+            if not resources.is_schedulable(value, free):
+                continue
+            ids, num = resources.device_request(value)
+            if not ids and num <= 0:
+                return kind, identifier
+            if ids and (reserve_all or reserved.intersection(ids)):
+                continue
+            if num > 0 and (reserve_all or reserved.intersection(free[:num])):
+                continue
+            return kind, identifier
+        return None
+
+    def _pick_cpu_later(self, pairs, free):
+        for (kind, identifier), value in pairs:
+            if not resources.is_schedulable(value, free):
+                continue
+            ids, num = resources.device_request(value)
+            if not ids and num <= 0:
+                return kind, identifier
+        return None
+
+    def _needs_probe(self) -> bool:
+        with self._lock:
+            return any(
+                any(resources.device_request(value))
+                for _key, value in self._ordered()
+            )
+
+    def _pick_schedulable(self):
+        """Synchronous selection helper for tests and pure callers."""
+        if SbxManager.get_instance().allocations_paused():
+            return None
+        needs_probe = self._needs_probe()
+        free = resources.free_devices() if needs_probe else []
+        managed = devices.discover_nodes() if needs_probe else []
+        return self._select_schedulable(free, managed)
+
+    async def _pick_schedulable_async(self):
+        """Probe off-loop, then select under the caller's round lock.
+
+        Device status probes run vendor tools (``npu-smi``/``nvidia-smi``) with
+        multi-second timeouts.  Running them on the event-loop thread would also
+        delay every task's timeout watchdog, so the blocking probe is offloaded;
+        selection itself stays on the loop and takes ``self._lock`` exactly as
+        before.
         """
         if SbxManager.get_instance().allocations_paused():
             return None
-        with self._lock:
-            candidates = self._ordered()
-            needs_probe = any(
-                any(resources.device_request(value))
-                for _key, value in candidates
-            )
-        # 探测在 `_lock` 外（npu-smi 要几百毫秒，持它会把提交路径一起堵住）。
-        # 但整个回合由 `_round_lock` 罩着，所以探测期间队列不会被改。
-        free = resources.free_devices() if needs_probe else []
+        needs_probe = self._needs_probe()
+        if needs_probe:
+            free = await asyncio.to_thread(resources.free_devices)
+            managed = await asyncio.to_thread(devices.discover_nodes)
+        else:
+            free, managed = [], []
+        return self._select_schedulable(free, managed)
+
+    def _select_schedulable(self, free, managed):
         with self._lock:
             high = list(self._queues[1].items())
             normal = list(self._queues[0].items())
-            for (kind, identifier), value in high:
-                if resources.is_schedulable(value, free):
-                    return kind, identifier
+            pending_pairs = high + normal
+            pending = [(kind, value) for ((kind, _id), value) in pending_pairs]
+            running = list(getattr(self, '_running', {}).values())
+            running += list(getattr(self, '_running_acquires', {}).values())
 
-            # A waiting high-priority request reserves the cards it may need.
-            # An automatic-count request can take any free card; without a
-            # reliable completion deadline, launching a normal GPU workload
-            # could delay it indefinitely. Explicit requests only reserve
-            # their named cards, allowing disjoint normal work to proceed.
-            reserved = set()
-            reserve_all = False
-            for _key, value in high:
-                ids, num = resources.device_request(value)
-                reserved.update(ids)
-                if num > 0 and not ids:
-                    reserve_all = True
-            for (kind, identifier), value in normal:
-                if not resources.is_schedulable(value, free):
-                    continue
-                ids, num = resources.device_request(value)
-                if ids and (reserve_all or reserved.intersection(ids)):
-                    continue
-                # allocate() gives automatic requests the first N free
-                # devices. Permit them only when that exact prefix is
-                # disjoint from the high-priority reservation.
-                if num > 0 and (reserve_all or reserved.intersection(free[:num])):
-                    continue
-                return kind, identifier
-        return None
+            if high:
+                head_key, head = high[0]
+                if resources.is_schedulable(head, free):
+                    return head_key
+                decision = self._window_policy().observe(
+                    pending, running, free, managed,
+                )
+                if decision.draining:
+                    return self._pick_cpu_later(pending_pairs[1:], free)
+                safe = self._pick_safe_later(high, normal, free)
+                if safe is not None:
+                    return safe
+                return decision.dispatch
+
+            if not normal:
+                self._window_policy().observe(
+                    pending, running, free, managed,
+                )
+                return None
+            head_key, head = normal[0]
+            if resources.is_schedulable(head, free):
+                return head_key
+            decision = self._window_policy().observe(
+                pending, running, free, managed,
+            )
+            if decision.draining:
+                return self._pick_cpu_later(pending_pairs[1:], free)
+            cpu_only = self._pick_cpu_later(pending_pairs[1:], free)
+            if cpu_only is not None:
+                return cpu_only
+            return decision.dispatch
 
     async def _consume_loop(self):
         self._loop = asyncio.get_running_loop()
@@ -112,12 +193,12 @@ class SchedulerMixin:
             # 回合锁里，期间没人能改队列：既不用复查"条目还在不在"，取消 pending
             # 也只要等回合结束再摘。详见 TaskQueue.__init__ 的回合锁注释。
             with self._round_lock:
-                entry = self._pick_schedulable()
+                entry = await self._pick_schedulable_async()
                 if entry is not None:
                     with self._lock:
                         self._dispatching += 1
                     try:
-                        self._dispatch(*entry)
+                        await self._dispatch(*entry)
                     finally:
                         with self._lock:
                             self._dispatching -= 1

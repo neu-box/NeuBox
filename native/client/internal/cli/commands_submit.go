@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"time"
 	"unicode/utf8"
 
 	"github.com/neu-box/NeuBox/native/client/internal/api"
@@ -39,15 +40,18 @@ type commandRequest struct {
 	Memory      int            `json:"memory"`
 	MemUnit     string         `json:"mem_unit"`
 	Priority    int            `json:"priority"`
+	Timeout     *float64       `json:"timeout,omitempty"`
 	Target      *commandTarget `json:"target,omitempty"`
 }
 
 type commandResponse struct {
-	TaskID        string         `json:"task_id"`
-	Position      int            `json:"position"`
-	QueuePosition *queuePosition `json:"queue_position"`
-	Priority      int            `json:"priority"`
-	Error         string         `json:"error"`
+	TaskID                  string         `json:"task_id"`
+	Position                int            `json:"position"`
+	QueuePosition           *queuePosition `json:"queue_position"`
+	Priority                int            `json:"priority"`
+	TimeoutSeconds          *float64       `json:"timeout_seconds"`
+	EffectiveTimeoutSeconds *float64       `json:"effective_timeout_seconds"`
+	Error                   string         `json:"error"`
 }
 
 func (a *app) runSubmit(args []string) int {
@@ -123,6 +127,16 @@ func parseSubmitOptions(args []string) (submitOptions, error) {
 			if err != nil {
 				return options, err
 			}
+		case "--timeout":
+			raw, err := optionValue(args, &index)
+			if err != nil {
+				return options, err
+			}
+			options.timeout, err = time.ParseDuration(raw)
+			if err != nil || options.timeout <= 0 {
+				return options, fmt.Errorf("--timeout 必须是正 duration，例如 30m 或 90s: %q", raw)
+			}
+			options.timeoutSet = true
 		case "--wait":
 			options.wait = true
 		case "--workdir":
@@ -258,6 +272,10 @@ func (a *app) submitCommand(options submitOptions) int {
 		MemUnit:     "GB",
 		Priority:    options.priority,
 	}
+	if options.timeoutSet {
+		seconds := options.timeout.Seconds()
+		payload.Timeout = &seconds
+	}
 	if options.image != "" {
 		// The old image executor still accepts a Docker command string. New
 		// host submissions keep argv intact in command_argv.
@@ -313,6 +331,13 @@ func (a *app) submitCommand(options submitOptions) int {
 	}
 	if response.QueuePosition != nil {
 		fields = append(fields, outputField{"position", formatQueuePosition(response.QueuePosition)})
+	}
+	if response.TimeoutSeconds != nil {
+		fields = append(fields, outputField{"timeout", formatTimeoutSeconds(*response.TimeoutSeconds)})
+	}
+	if response.EffectiveTimeoutSeconds != nil &&
+		(response.TimeoutSeconds == nil || *response.EffectiveTimeoutSeconds != *response.TimeoutSeconds) {
+		fields = append(fields, outputField{"effective_timeout", formatTimeoutSeconds(*response.EffectiveTimeoutSeconds)})
 	}
 	deviceText := formatDevices(options.deviceIDs)
 	if len(options.deviceIDs) == 0 && options.deviceNum > 0 {

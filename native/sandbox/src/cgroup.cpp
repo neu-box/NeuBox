@@ -183,6 +183,26 @@ auto mount_namespace_of(pid_t process) -> std::uint64_t {
     return static_cast<std::uint64_t>(status.st_ino);
 }
 
+auto user_namespace_of(pid_t process) -> std::uint64_t {
+    if (process <= 0) {
+        throw std::invalid_argument("PID 非法: " + std::to_string(process));
+    }
+    const fs::path path = "/proc/" + std::to_string(process) + "/ns/user";
+    struct stat status {};
+    if (::stat(path.c_str(), &status) != 0) {
+        if (errno == ENOENT) {
+            throw std::runtime_error("进程不存在，无法读取 user namespace: PID " +
+                                     std::to_string(process));
+        }
+        throw_errno("读取 user namespace: " + path.string());
+    }
+    if (status.st_ino == 0) {
+        throw std::runtime_error("user namespace inode 为 0: PID " +
+                                 std::to_string(process));
+    }
+    return static_cast<std::uint64_t>(status.st_ino);
+}
+
 auto create_cgroup(std::string_view name, std::uint64_t cpu_count,
                    std::uint64_t memory_bytes) -> std::uint64_t {
     const fs::path path = path_for(name);

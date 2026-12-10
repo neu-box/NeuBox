@@ -51,6 +51,10 @@ def public(task: dict) -> dict:
         'created_at': task.get('created_at'),
         'started_at': task.get('started_at'),
         'finished_at': task.get('finished_at'),
+        'timeout_seconds': task.get('timeout_seconds'),
+        'effective_timeout_seconds': task.get('effective_timeout_seconds'),
+        'execution_started_at': task.get('execution_started_at'),
+        'deadline_at': task.get('deadline_at'),
     }
     if task['status'] == 'running':
         item['sandbox_name'] = sandbox_name(task)

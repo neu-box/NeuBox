@@ -92,3 +92,90 @@ def sort_key(value: Any) -> tuple:
     看到的那个列表里。
     """
     return (-priority(value), created_at(value), identifier(value))
+
+
+def timeout_seconds(value: Any) -> float | None:
+    """Optional hard execution timeout; acquire sessions never have one."""
+    if not isinstance(value, dict):
+        return None
+    raw = value.get('effective_timeout_seconds')
+    if raw is None:
+        raw = value.get('timeout_seconds')
+    if raw is None:
+        return None
+    try:
+        result = float(raw)
+    except (TypeError, ValueError):
+        return None
+    return result if result > 0 else None
+
+
+def running_devices(value: Any) -> list[str]:
+    """Devices actually allocated to a running task/session.
+
+    A pending request's ``device_ids`` is only a preference; window planning
+    must use the allocation snapshot (``devices``) or it would overstate future
+    availability when automatic allocation chose different cards.
+    """
+    if isinstance(value, dict):
+        raw = value.get('devices')
+    else:
+        raw = getattr(value, 'devices', None)
+    if raw is None:
+        return []
+    try:
+        return [str(item) for item in raw]
+    except TypeError:
+        return []
+
+
+def enqueue_seq(value: Any) -> int | None:
+    """Permanent queue-order sequence assigned when the entry was enqueued."""
+    raw = value.get('_enqueue_seq') if isinstance(value, dict) else getattr(
+        value, '_enqueue_seq', None)
+    try:
+        return None if raw is None else int(raw)
+    except (TypeError, ValueError):
+        return None
+
+
+def dispatch_seq(value: Any) -> int | None:
+    """Dispatch sequence for a running task/session.
+
+    Comparing a running dispatch sequence with the head's enqueue sequence is
+    what distinguishes a true overtaker from a job that was already running
+    before a higher-priority head arrived.  Sort keys alone cannot: priority
+    inversion makes an older low-priority job look "later" than a new high-
+    priority head.
+    """
+    raw = value.get('_dispatch_seq') if isinstance(value, dict) else getattr(
+        value, 'dispatch_seq', None)
+    if raw is None and isinstance(value, dict):
+        raw = value.get('dispatch_seq')
+    try:
+        return None if raw is None else int(raw)
+    except (TypeError, ValueError):
+        return None
+
+
+def scheduled_release_deadline(value: Any, margin: float) -> float | None:
+    """Predicted monotonic release for a running finite-timeout entry.
+
+    Only an actual executor-start callback (``_execution_started_mono``) makes
+    the bound finite.  A task that has been dispatched but has not reported
+    execution start is unknown occupancy: its sandbox setup may still be
+    running, so no guessed release time is published.  A running entry with no
+    finite effective timeout is also unknown and returns ``None``.
+    """
+    if not isinstance(value, dict):
+        return None
+    timeout = timeout_seconds(value)
+    if timeout is None:
+        return None
+    started = value.get('_execution_started_mono')
+    try:
+        if started is not None:
+            return float(started) + timeout + margin
+    except (TypeError, ValueError):
+        pass
+    return None
