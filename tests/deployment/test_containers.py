@@ -77,12 +77,7 @@ def test_annotated_container_is_registered_and_reaches_device(
     baseline = single_card.idle_devices()
     device = single_card.idle_minors()[0]
     node = single_card.device_node(device)
-    terminal = single_card.spawn_terminal()
-    with single_card.sandbox(
-        single_card.acquire_payload(terminal.pid, device_ids=[device]),
-    ) as sandbox:
-        name = sandbox["sandbox_name"]
-
+    with single_card.task_sandbox(device_ids=[device]) as name:
         reference, result = run_container(
             single_card, container_image, annotation=name,
             command=container_probe_command(node),
@@ -246,12 +241,7 @@ def test_container_exit_unregisters(container, single_card, container_image):
     baseline = single_card.idle_devices()
     device = single_card.idle_minors()[0]
     node = single_card.device_node(device)
-    terminal = single_card.spawn_terminal()
-    with single_card.sandbox(
-        single_card.acquire_payload(terminal.pid, device_ids=[device]),
-    ) as sandbox:
-        name = sandbox["sandbox_name"]
-
+    with single_card.task_sandbox(device_ids=[device]) as name:
         reference, result = run_container(
             single_card, container_image, annotation=name,
             command=container_probe_command(node),
@@ -283,12 +273,7 @@ def test_container_restart_registers_again(container, single_card, container_ima
     """39 · 容器重启后重复登记幂等。"""
     device = single_card.idle_minors()[0]
     node = single_card.device_node(device)
-    terminal = single_card.spawn_terminal()
-    with single_card.sandbox(
-        single_card.acquire_payload(terminal.pid, device_ids=[device]),
-    ) as sandbox:
-        name = sandbox["sandbox_name"]
-
+    with single_card.task_sandbox(device_ids=[device]) as name:
         reference, result = run_container(
             single_card, container_image, annotation=name,
             command=container_probe_command(node),
@@ -344,10 +329,7 @@ def test_docker_task_opens_only_its_reserved_devices(container, container_image)
     baseline = container.idle_devices()
 
     # 先把 bystander 占住：它成了"别人的卡"，从我们的容器里必然打不开。
-    terminal = container.spawn_terminal()
-    with container.sandbox(
-        container.acquire_payload(terminal.pid, device_ids=[bystander]),
-    ):
+    with container.task_sandbox(device_ids=[bystander]):
         # 两个坑叠在一起，都踩过：
         # 1) docker 目标任务的 `command` 会被 shlex 拆成 argv（docker-py 的
         #    ContainerConfig 走 split_command），所以多语句必须写成

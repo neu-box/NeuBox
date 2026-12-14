@@ -62,10 +62,9 @@ def missing_neubox_commands(path: str) -> list[str]:
         return ["help verbose"]
     help_text = f"{result.stdout}\n{result.stderr}"
     required = (
-        ("acquire", "neubox acquire"),
-        ("shell", "neubox shell"),
         ("submit", "neubox submit"),
         ("cancel", "neubox cancel"),
+        ("docker run", "docker run"),
         ("docker status", "docker status"),
         ("docker restart", "docker restart"),
         ("docker start", "docker start"),
@@ -389,8 +388,8 @@ class Deployment:
 
         会话级 finalizer 要整套跑完才执行，用例中途失败（断言、超时、Ctrl-C）
         留下的半成品会一直占着卡：昨晚 41 号用例泄漏的一个 ``sleep 6`` 任务占
-        住卡，让三条需要空闲卡的用例各报一个 ``IndexError``；泄漏的 acquire
-        终端又让 43 号的 ``pause`` 永远等不到静止，一路撞上 300s 上限。
+        住卡，让三条需要空闲卡的用例各报一个 ``IndexError``；历史 acquire
+        会话又会让 ``pause`` 永远等不到静止，一路撞上 300s 上限。
 
         顺序与会话收尾一致 —— 容器 → 本机进程 → 沙盒 → 任务：先删容器再释放
         沙盒，因为 release 只认登记过的容器。
@@ -657,6 +656,21 @@ class Deployment:
         dev_status = self.status().get("dev_status") or {}
         return sorted(int(minor) for minor, busy in dev_status.items() if not busy)
 
+    def protected_minors(self) -> list[int]:
+        """Configured protected-pool minors from optional /status telemetry."""
+        telemetry = self.status().get("device_telemetry") or {}
+        raw = telemetry.get("protected_devices")
+        if not isinstance(raw, list):
+            return []
+        return sorted(
+            int(minor) for minor in raw
+            if isinstance(minor, int) or str(minor).isdigit()
+        )
+
+    def unprotected_idle_minors(self) -> list[int]:
+        protected = set(self.protected_minors())
+        return [minor for minor in self.idle_minors() if minor not in protected]
+
     def require_idle(self, count: int) -> list[int]:
         """取 ``count`` 张空闲卡（互不相同）；不够就直接失败，不跳过。
 
@@ -829,110 +843,37 @@ class Deployment:
 
     # ── 沙盒 ────────────────────────────────────────────────────
 
-    def acquire_payload(
-        self,
-        pid: int,
-        *,
-        device_num: int = 1,
-        device_ids: list | None = None,
-        cpu: int = 0,
-        memory: int = 0,
-        mem_unit: str = "GB",
-        priority: int = 0,
-        user: str | None = None,
-    ) -> dict:
-        payload = {
-            "username": user or self.user,
-            "pid": pid,
-            "device_num": 0 if device_ids else device_num,
-            "cpu": cpu,
-            "memory": memory,
-            "mem_unit": mem_unit,
-            "priority": priority,
-        }
-        if device_ids:
-            payload["device_ids"] = [str(value) for value in device_ids]
-        return payload
-
-    def acquire_sandbox(self, payload: dict, *, timeout: float | None = None) -> dict:
-        """申请沙盒并等它落地（资源不足时排队，轮询 acquire_id）。"""
-        limit = timeout or self.task_timeout
-        result = self.client.acquire(payload)
-        if result.status == 201:
-            body = result.json()
-            self.created_sandboxes.append(body.get("sandbox_name", ""))
-            return body
-        if result.status != 202:
-            pytest.fail(
-                f"申请沙盒被拒绝（HTTP {result.status}）: {result.text[:1000]}\n"
-                f"请求体: {json.dumps(payload, ensure_ascii=False)}",
-                pytrace=False,
-            )
-        request_id = result.value("acquire_id")
-        deadline = time.time() + limit
-        state = "queued"
-        while time.time() < deadline:
-            polled = self.client.acquire_status(request_id)
-            if polled.status == 201:
-                body = polled.json()
-                self.created_sandboxes.append(body.get("sandbox_name", ""))
-                return body
-            if polled.status == 202:
-                state = "queued"
-            elif polled.status == 404:
-                pytest.fail(
-                    f"acquire 请求 {request_id} 的结果已被消费或不存在"
-                    f"（HTTP 404）: {polled.text[:1000]}",
-                    pytrace=False,
-                )
-            else:
-                pytest.fail(
-                    f"acquire 请求 {request_id} 失败（HTTP {polled.status}）:"
-                    f"{polled.text[:1000]}",
-                    pytrace=False,
-                )
-            time.sleep(self.poll)
-        pytest.fail(
-            f"acquire 请求 {request_id} 在 {limit:.0f}s 内没有拿到资源"
-            f"（状态 {state}）",
-            pytrace=False,
-        )
-
-    def track_sandbox(self, sandbox_name: str) -> None:
-        """把"别处建出来的沙盒"登记进收尾清单。
-
-        ``neubox acquire`` / ``neubox docker run`` 走的 CLI 不经过
-        ``acquire_sandbox``，不登记的话用例中途失败时这个沙盒会漏在场上占着卡
-        （acquire 出来的沙盒不会被收尸器兜底）—— 那正是收尾机制要避免的事。
-        """
-        if sandbox_name:
-            self.created_sandboxes.append(sandbox_name)
-
-    def release_sandbox(self, sandbox_name: str) -> HttpResult:
-        result = self.client.release(sandbox_name)
-        if result.status == 200 and sandbox_name in self.created_sandboxes:
-            self.created_sandboxes.remove(sandbox_name)
-        return result
-
     @contextlib.contextmanager
-    def sandbox(self, payload: dict, *, timeout: float | None = None):
-        """``acquire_sandbox`` 的 finally 版本：出块时无条件释放。
+    def task_sandbox(self, *, device_ids=None, device_num: int = 0,
+                     seconds: int = 300):
+        """用有界命令任务持有一个沙盒；退出时取消任务并等沙盒消失。
 
-        申请成功之后用例里任何一条断言失败、任何一次超时、乃至 Ctrl-C，都会走
-        到 ``finally``。这很要紧：残留的 acquire 沙盒**不会**被收尸器兜底
-        （cgroup 里还住着借出去的终端，按设计就该保留），它会一直占着卡，后面
-        每一条要空闲卡的用例都跟着失败，最后把 ``neubox node pause`` 也堵死。
+        交互终端 acquire 已移除。需要"先占一张卡，再从外部观察容器/Docker"
+        的用例，用 ``sleep`` 命令任务代替：任务沙盒名是
+        ``sbx_<user>_<task_id>.slice``，任务运行期间持有设备，取消/结束后由
+        Worker 正常清理。
         """
-        sandbox = self.acquire_sandbox(payload, timeout=timeout)
-        name = sandbox.get("sandbox_name") or ""
+        task_id = self.submit(
+            f"sleep {int(seconds)}", device_ids=device_ids,
+            device_num=device_num,
+        )
+        sandbox_name = f"sbx_{self.user}_{task_id}.slice"
         try:
-            yield sandbox
+            self.wait_task_running(task_id)
+            yield sandbox_name
         finally:
-            if name:
-                try:
-                    self.release_sandbox(name)
-                except BaseException:  # 收尾路径：不让释放失败盖住原异常
-                    pass
+            try:
+                self.cancel_entry(task_id)
+            except BaseException:
+                pass
+            try:
+                self.wait_task(task_id, timeout=max(self.task_timeout, 60.0))
+            except BaseException:
+                pass
+            try:
+                self.wait_sandbox_gone(sandbox_name)
+            except BaseException:
+                pass
 
     def sandboxes(self, username: str | None = None) -> list[dict]:
         result = self.client.dev_list(username)
@@ -1017,38 +958,6 @@ class Deployment:
 
     # ── 本机进程 ────────────────────────────────────────────────
 
-    def sandbox_shell(self, seconds: int = 1800) -> "SandboxShell":
-        """起一个"被借进沙盒之后还能跑命令"的 shell。
-
-        `neubox docker run` 是按**自己 PID 的 cgroup** 反查沙盒的（
-        `GET /sandbox/status?pid=`），所以它必须在沙盒里跑 —— 而被 acquire 借出去
-        的进程本身不能执行命令。这里让 bash 等一个放行文件，收到之后执行我们写的
-        脚本：脚本是那个进程的子进程，cgroup 成员身份随 fork 继承，于是它就在
-        沙盒里。
-
-        用法：先 `acquire_payload(shell.pid, ...)` 把 shell 借进沙盒，再
-        `shell.run("neubox docker run ...")`。
-        """
-        tag = f"sbxshell-{secrets.token_hex(4)}"
-        script = os.path.join(self.tempdir, f"{tag}.sh")
-        gate = os.path.join(self.tempdir, f"{tag}.go")
-        output = os.path.join(self.tempdir, f"{tag}.out")
-        rc_file = os.path.join(self.tempdir, f"{tag}.rc")
-        for path in (gate, output, rc_file):
-            try:
-                os.remove(path)
-            except OSError:
-                pass
-        process = self.spawn(
-            ["bash", "-c",
-             f"while [ ! -e {shlex.quote(gate)} ]; do sleep 0.2; done; "
-             f"bash {shlex.quote(script)} > {shlex.quote(output)} 2>&1; "
-             f"echo $? > {shlex.quote(rc_file)}; "
-             f"sleep {int(seconds)}"],
-            user=self.user,
-        )
-        return SandboxShell(process, script, gate, output, rc_file)
-
     def spawn(self, argv: list[str], *, user: str | None = None,
               env: dict | None = None, cwd: str | None = None) -> subprocess.Popen:
         """起一个本机进程（默认就是测试用户身份）。"""
@@ -1071,10 +980,6 @@ class Deployment:
             )
         self._children.append(process)
         return process
-
-    def spawn_sleeper(self, seconds: int = 600, *, user: str | None = None):
-        """起一个长期存活的进程，用于 acquire / join 类用例。"""
-        return self.spawn(["sleep", str(seconds)], user=user)
 
     # 造"容器替身"的候选写法。登记接口认的是 mount namespace 与宿主不同，
     # 而 ``unshare --mount`` 在部分环境里会被内核/安全策略挡掉：命令在、进程
@@ -1145,16 +1050,6 @@ class Deployment:
                 return inode
             time.sleep(0.05)
         return inode
-
-    def spawn_terminal(self, seconds: int = 600) -> subprocess.Popen:
-        """起一个"借出去当终端"的进程：归属必须是验收用户，且当前不在沙盒里。
-
-        ``setsid`` 让它脱离本进程的会话 —— 否则沙盒销毁时的 cgroup.kill 会
-        把测试进程自己一起带走。
-        """
-        return self.spawn(
-            ["setsid", "sleep", str(seconds)], user=self.user,
-        )
 
     def fork_child_in_place(self, seconds: int = 600,
                             tag: str = "child",
@@ -1804,51 +1699,6 @@ def user_exists(name: str) -> bool:
 
 def user_uid(name: str) -> int:
     return pwd.getpwnam(name).pw_uid
-
-
-class SandboxShell:
-    """被借进沙盒的 shell（见 :meth:`Deployment.sandbox_shell`）。
-
-    ``run()`` 把命令写进脚本、放行、等 rc 文件，返回 ``(rc, 输出)``。
-    """
-
-    def __init__(self, process: subprocess.Popen, script: str, gate: str,
-                 output: str, rc_file: str):
-        self.process = process
-        self._script = script
-        self._gate = gate
-        self._output = output
-        self._rc = rc_file
-
-    @property
-    def pid(self) -> int:
-        return self.process.pid
-
-    def run(self, command: str, *, timeout: float = 180.0) -> tuple[int, str]:
-        """在这个 shell（= 沙盒里）执行一条命令，返回 (退出码, 输出)。"""
-        with open(self._script, "w", encoding="utf-8") as stream:
-            stream.write("#!/bin/bash\nset -u\n" + command + "\n")
-        with open(self._gate, "w", encoding="utf-8"):
-            pass
-        deadline = time.time() + timeout
-        while time.time() < deadline:
-            try:
-                with open(self._rc, encoding="utf-8") as stream:
-                    raw = stream.read().strip()
-            except OSError:
-                raw = ""
-            if raw:
-                try:
-                    text = open(self._output, encoding="utf-8",
-                                errors="replace").read()
-                except OSError:
-                    text = ""
-                return int(raw), text
-            time.sleep(0.1)
-        pytest.fail(
-            f"沙盒 shell 里的命令没有在 {timeout:.0f}s 内结束：{command[:200]}",
-            pytrace=False,
-        )
 
 
 def process_alive(pid: int) -> bool:

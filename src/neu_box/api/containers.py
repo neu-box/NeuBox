@@ -24,7 +24,7 @@ import re
 from flask import Blueprint, request
 
 # pid → 沙盒、pid 属主校验和沙盒属主解析都只有一份实现，就在 sandboxes.py：
-# acquire / join / status 用的也是它们，借条接口必须和它们口径一致。
+# 命令任务的 container 登记、status 查询和 start 借条必须和它们口径一致。
 from neu_box.api.sandboxes import (
     _find_sandbox_for_pid,
     _sandbox_owner,

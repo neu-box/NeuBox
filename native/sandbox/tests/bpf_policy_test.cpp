@@ -34,11 +34,11 @@ void expect(bool condition, std::string_view name) {
 auto decision(int config_ok, int managed, int shared, int container,
               int container_registered, int container_owner_matches,
               int root_exempt, int exact_reserved, int exact_owner_matches,
-              int major_reserved) -> int {
+              int major_reserved, int host_protected = 0) -> int {
     return nb_device_access_decision(
         config_ok, managed, shared, container, container_registered,
         container_owner_matches, root_exempt, exact_reserved,
-        exact_owner_matches, major_reserved);
+        exact_owner_matches, host_protected, major_reserved);
 }
 
 void test_mount_identity_failure_cannot_be_rescued_by_key_zero() {
@@ -108,6 +108,32 @@ void test_host_root_can_use_foreign_reserved_card() {
            "host root bypasses other-cgroup major reservation");
 }
 
+void test_protected_pool_truth_table() {
+    // Ordinary host caller: protected denies, even when otherwise unreserved.
+    expect(decision(1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 1) == 0,
+           "protected host device denies ordinary caller");
+    // An actual dynamic reservation still wins for its owner.
+    expect(decision(1, 1, 0, 0, 0, 0, 0, 1, 1, 0, 1) == 1,
+           "owner reservation remains allowed on protected device");
+    // Foreign dynamic reservation remains denied.
+    expect(decision(1, 1, 0, 0, 0, 0, 0, 1, 0, 0, 1) == 0,
+           "foreign reservation denied on protected device");
+    // Verified host root still sees all cards.
+    expect(decision(1, 1, 0, 0, 0, 0, 1, 0, 0, 0, 1) == 1,
+           "verified host root bypasses protected pool");
+    // Container root cannot bypass: container branch decides first.
+    expect(decision(1, 1, 0, 1, 1, 0, 1, 1, 0, 0, 1) == 0,
+           "container root does not bypass protected/owner policy");
+    expect(decision(1, 1, 0, 1, 1, 1, 1, 1, 1, 0, 1) == 1,
+           "registered container with actual owner reservation allowed");
+    // Unreserved unprotected retains historical allow.
+    expect(decision(1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0) == 1,
+           "unprotected unreserved host card still allowed");
+    // Existing reserved-major gate remains after protected check.
+    expect(decision(1, 1, 0, 0, 0, 0, 0, 0, 0, 1, 0) == 0,
+           "reserved-major policy preserved");
+}
+
 void test_container_branch_precedes_root_exemption() {
     // Even a fabricated root exemption must not bypass the container branch.
     expect(decision(1, 1, 0, 1, 0, 0, 1, 0, 0, 0) == 0,
@@ -126,6 +152,7 @@ auto main() -> int {
     test_host_root_exemption();
     test_host_nonroot_old_authorization();
     test_host_root_can_use_foreign_reserved_card();
+    test_protected_pool_truth_table();
     test_container_branch_precedes_root_exemption();
     if (failures != 0) {
         std::cerr << failures << " bpf policy expectation(s) failed\n";

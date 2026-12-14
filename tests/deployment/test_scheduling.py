@@ -1,4 +1,4 @@
-"""第 3 层 · 调度（manifest 52-53、56-57、76-80）。
+"""第 3 层 · 调度（manifest 52、76-79）。
 
 这一组验的是"卡什么时候发出去"，而不是卡本身：优先级只分两档（0 普通 /
 1 赶论文），同一档内按提交顺序；高优先级等待设备时保留所需的卡，其他空闲卡
@@ -9,9 +9,6 @@ Worker + 真卡上的表现。
 
 from __future__ import annotations
 
-import time
-
-import pytest
 
 
 def _minor(device: str) -> int:
@@ -45,102 +42,6 @@ def test_priority_does_not_leave_a_free_device_idle(multi_card):
     high_task = multi_card.wait_task(high)
     assert high_task["status"] == "completed", high_task.get("result")
     multi_card.wait_idle_at_least(baseline)
-
-
-def test_acquire_shares_the_task_priority_order(multi_card):
-    """53 · acquire 和 task 用同一套优先级：高优先级 acquire 先拿卡。"""
-    first, second = multi_card.require_idle(2)
-    baseline = multi_card.idle_devices()
-
-    blocker = multi_card.submit("sleep 20", device_ids=[first])
-    multi_card.wait_task_running(blocker)
-
-    # 同一条卡上：先排一个普通任务，再排一个高优先级 acquire。
-    normal = multi_card.submit("sleep 1", device_ids=[first], priority=0)
-    terminal = multi_card.spawn_terminal()
-    queued = multi_card.client.acquire(
-        multi_card.acquire_payload(
-            terminal.pid, device_ids=[first], priority=1,
-        ),
-    )
-    assert queued.status == 202, (
-        f"卡被占着时 acquire 应当排队（202），实际 HTTP {queued.status}:\n"
-        f"{queued.text[:500]}"
-    )
-    request_id = queued.value("acquire_id")
-
-    multi_card.client.delete_tasks([blocker])
-    multi_card.wait_task(blocker)
-
-    # 卡空出来了：高优先级的 acquire 该先拿到，任务继续排队。
-    deadline = time.time() + multi_card.task_timeout
-    sandbox = None
-    while time.time() < deadline:
-        polled = multi_card.client.acquire_status(request_id)
-        if polled.status == 201:
-            sandbox = polled.json()
-            break
-        assert polled.status == 202, (
-            f"acquire {request_id} 异常状态 HTTP {polled.status}: {polled.text[:500]}"
-        )
-        entry = multi_card.queue_entry(normal)
-        assert entry is not None and entry["status"] == "queued", (
-            f"高优先级 acquire 还没落地，普通任务 {normal} 就已经拿到卡了: {entry}"
-        )
-        time.sleep(multi_card.poll)
-    assert sandbox is not None, (
-        f"高优先级 acquire {request_id} 在 {multi_card.task_timeout:.0f}s 内没拿到卡"
-    )
-
-    released = multi_card.release_sandbox(sandbox["sandbox_name"])
-    assert released.status == 200, released.text
-    task = multi_card.wait_task(normal)
-    assert task["status"] == "completed", task.get("result")
-    multi_card.wait_idle_at_least(baseline)
-
-
-def test_queued_acquire_shows_up_in_the_unified_queue(single_card):
-    """56 · 排队中的 acquire 会出现在统一队列视图里（带 kind/position/state）。
-
-    这是 master 那个列表以前看不到终端会话的根因：`/tasks` 只查 tasks 表，而
-    acquire 既没有行（排队中）也不在里面（拿到卡后）。现在两类条目合并成一个
-    视图，排队中的会话也带着 position 出现。
-    """
-    baseline = single_card.idle_devices()
-    device = single_card.idle_minors()[0]
-
-    blocker = single_card.submit("sleep 20", device_ids=[device])
-    single_card.wait_task_running(blocker)
-
-    terminal = single_card.spawn_terminal()
-    queued = single_card.client.acquire(
-        single_card.acquire_payload(terminal.pid, device_ids=[device]),
-    )
-    assert queued.status == 202, queued.text
-    request_id = queued.value("acquire_id")
-
-    item = single_card.queue_item(request_id, kind="acquire")
-    assert item is not None, (
-        f"排队中的 acquire {request_id} 没有出现在 /tasks 统一视图里："
-        f"{single_card.queue()}"
-    )
-    assert item["kind"] == "acquire", item
-    assert item["status"] == "queued", item
-    assert item["position"] >= 1, item
-    assert item["device_num"] == 0 and item["devices"] == [], item
-    assert "command" not in item, (
-        f"acquire 条目不该带上 command 之类的任务字段: {sorted(item)}"
-    )
-    # 同一条队列里也还能看到任务，而且两类一起编号 —— 至少 blocker 在里面。
-    assert single_card.queue_item(blocker) is not None
-
-    cancelled = single_card.client.cancel_entry(request_id, kind="acquire")
-    assert cancelled.status == 200, cancelled.text
-    assert cancelled.json().get("status") == "cancelled", cancelled.text
-
-    single_card.client.delete_tasks([blocker])
-    single_card.wait_task(blocker)
-    single_card.wait_idle_at_least(baseline)
 
 
 def test_card_less_tasks_are_not_blocked_by_a_queued_card_task(multi_card):
@@ -232,7 +133,7 @@ def test_priority_multi_card_request_is_not_half_allocated(multi_card):
 
 
 def test_queue_positions_stay_contiguous_after_cancel(single_card):
-    """78 · 队列账：取消一条排队条目之后 position 连续、顺序不变。
+    """78 · 队列账：取消一条排队任务之后 position 连续、顺序不变。
 
     `position` 是调度器每轮重算后写进统一视图的（master 就靠它显示队列）。
     取消/释放之后留下空洞或重复，界面上看到的队列就是错的。
@@ -241,18 +142,10 @@ def test_queue_positions_stay_contiguous_after_cancel(single_card):
     blocker = single_card.submit("sleep 120", device_ids=[device])
     single_card.wait_task_running(blocker)
 
-    terminal = single_card.spawn_terminal()
-    queued = single_card.client.acquire(
-        single_card.acquire_payload(terminal.pid, device_ids=[device]),
-    )
-    assert queued.status == 202, queued.text
-    request_id = queued.value("acquire_id")
-
-    task_id = single_card.submit("printf 'queued\\n'", device_ids=[device])
+    first = single_card.submit("printf 'first\n'", device_ids=[device])
+    second = single_card.submit("printf 'second\n'", device_ids=[device])
 
     def waiting_entries() -> list[dict]:
-        # 统一列表包含其他用户的请求；还需纳入 allocating 会话，才能校验
-        # position 是否在整条等待队列中连续。
         entries = [
             entry for entry in single_card.queue()
             if entry.get("status") in {"queued", "allocating"}
@@ -271,25 +164,23 @@ def test_queue_positions_stay_contiguous_after_cancel(single_card):
 
     before = waiting_entries()
     before_ids = [entry["id"] for entry in before]
-    assert request_id in before_ids and task_id in before_ids, before
-    assert before_ids.index(request_id) < before_ids.index(task_id), before
+    assert first in before_ids and second in before_ids, before
+    assert before_ids.index(first) < before_ids.index(second), before
 
-    cancelled = single_card.client.cancel_entry(request_id, kind="acquire")
+    cancelled = single_card.client.delete_tasks([first])
     assert cancelled.status == 200, cancelled.text
 
     after = waiting_entries()
     after_ids = [entry["id"] for entry in after]
-    assert request_id not in after_ids and task_id in after_ids, (before, after)
+    assert first not in after_ids and second in after_ids, (before, after)
     common = set(before_ids) & set(after_ids)
     assert [entry_id for entry_id in before_ids if entry_id in common] == [
         entry_id for entry_id in after_ids if entry_id in common
     ], (before, after)
 
-    # 本用例只验证队列位置；先取消自己的待执行任务，避免等待别人的请求。
-    cancelled_task = single_card.client.delete_tasks([task_id])
-    assert cancelled_task.status == 200, cancelled_task.text
-    assert single_card.wait_task(task_id)["status"] == "cancelled"
-
+    single_card.wait_task(first)
+    single_card.client.delete_tasks([second])
+    single_card.wait_task(second)
     single_card.client.delete_tasks([blocker])
     single_card.wait_task(blocker)
 
@@ -317,110 +208,4 @@ def test_many_equal_priority_tasks_keep_submission_order(single_card):
     assert len(set(started)) == len(started), (
         f"有任务的时间戳完全相同，顺序无法判定：{started}"
     )
-    single_card.wait_idle_at_least(baseline)
-
-
-def test_task_before_acquire_keeps_fifo_across_kinds(single_card):
-    """80 · 同优先级下 task 和 acquire 交错时也按提交顺序拿卡。
-
-    53 号验的是"高优先级 acquire 插队"，这条验它的补集：同优先级时跨 kind 也走
-    同一条 FIFO —— 先提交的 task 拿到卡并跑完，后提交的 acquire 才落地。两类
-    条目混在一条队列里，顺序一旦按 kind 分家，用户看到的就是"我明明先提交的"。
-    """
-    baseline = single_card.idle_devices()
-    device = single_card.idle_minors()[0]
-    blocker = single_card.submit("sleep 10", device_ids=[device])
-    single_card.wait_task_running(blocker)
-
-    task_id = single_card.submit("printf 'fifo-task\\n'", device_ids=[device])
-    terminal = single_card.spawn_terminal()
-    queued = single_card.client.acquire(
-        single_card.acquire_payload(terminal.pid, device_ids=[device]),
-    )
-    assert queued.status == 202, queued.text
-    request_id = queued.value("acquire_id")
-
-    entries = {
-        entry.get("id"): entry
-        for entry in single_card.queue()
-        if entry.get("status") == "queued"
-    }
-    assert task_id in entries and request_id in entries, entries
-    assert entries[task_id]["position"] < entries[request_id]["position"], entries
-
-    single_card.client.delete_tasks([blocker])
-    single_card.wait_task(blocker)
-    assert single_card.wait_task(task_id, timeout=60)["status"] == "completed", (
-        "先提交的 task 没有先拿到卡"
-    )
-
-    landed = None
-    deadline = time.time() + 60
-    while time.time() < deadline:
-        polled = single_card.client.acquire_status(request_id)
-        if polled.status == 201:
-            landed = polled.json()
-            break
-        time.sleep(single_card.poll)
-    assert landed is not None, (
-        f"先提交的 task 已经跑完，后提交的 acquire {request_id} 还没落地"
-    )
-    sandbox = landed.get("sandbox_name") or ""
-    assert sandbox, landed
-    single_card.client.release(sandbox)
-    single_card.wait_sandbox_gone(sandbox)
-    single_card.wait_idle_at_least(baseline)
-
-
-def test_cancel_pending_acquire_leaves_nothing_behind(single_card):
-    """57 · 取消排队中的 acquire：队列干净、卡数不变、没有残留沙盒。
-
-    对应 `neubox acquire` 阻塞期间按 Ctrl-C 的那条路径：请求还没派发就被摘掉，
-    既不会建沙盒，也不会留下需要 release 的东西。
-    """
-    baseline = single_card.idle_devices()
-    device = single_card.idle_minors()[0]
-
-    blocker = single_card.submit("sleep 20", device_ids=[device])
-    single_card.wait_task_running(blocker)
-    # 记账基线要在 blocker 占上卡之后再取：它本来就占着这 1 张。
-    baseline_while_blocked = single_card.idle_devices()
-    sandboxes_before = {item["name"] for item in single_card.sandboxes()}
-
-    terminal = single_card.spawn_terminal()
-    queued = single_card.client.acquire(
-        single_card.acquire_payload(terminal.pid, device_ids=[device]),
-    )
-    assert queued.status == 202, queued.text
-    request_id = queued.value("acquire_id")
-
-    cancelled = single_card.client.cancel_entry(request_id, kind="acquire")
-    assert cancelled.status == 200, cancelled.text
-    assert cancelled.json().get("status") == "cancelled", cancelled.text
-
-    history = single_card.queue_item(request_id, kind="acquire")
-    assert history is not None and history["status"] == "cancelled", (
-        f"取消之后这个 acquire 应当以 cancelled 留痕: {history}"
-    )
-    still_active = [
-        entry for entry in single_card.queue(kind="acquire")
-        if entry["status"] in ("queued", "allocating", "active")
-        and entry["id"] == request_id
-    ]
-    assert still_active == [], f"取消之后它不该还在活动队列里: {still_active}"
-
-    # 重复取消：幂等（404 或明确的状态，不该抛）
-    again = single_card.client.cancel_entry(request_id, kind="acquire")
-    assert again.status in (200, 404), again.text
-
-    assert single_card.idle_devices() == baseline_while_blocked, (
-        f"取消排队 acquire 不该改变卡数：{single_card.idle_devices()} != "
-        f"{baseline_while_blocked}（blocker 占着 1 张）"
-    )
-    assert {item["name"] for item in single_card.sandboxes()} == sandboxes_before, (
-        f"取消排队 acquire 不该建沙盒：{single_card.sandboxes()}"
-    )
-
-    single_card.client.delete_tasks([blocker])
-    single_card.wait_task(blocker)
     single_card.wait_idle_at_least(baseline)

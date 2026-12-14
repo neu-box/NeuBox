@@ -19,7 +19,6 @@ from deployment_support import (
     OPEN_INCONCLUSIVE,
     OPEN_OK,
     OPEN_TIMEOUT,
-    process_alive,
 )
 
 
@@ -87,13 +86,14 @@ def test_unknown_device_id_is_rejected(single_card):
     error = result.value("error")
     assert str(missing) in error, f"错误信息没有指出是哪张卡: {error!r}"
 
-    result = single_card.client.acquire(
-        single_card.acquire_payload(_some_pid(single_card), device_ids=[missing]),
+    removed = single_card.client.post(
+        '/sandbox/acquire', {'username': single_card.user, 'pid': os.getpid()},
     )
-    assert result.status == 400, (
-        f"acquire 申请不存在的卡号 {missing} 返回 HTTP {result.status}，应为 400:\n"
-        f"{result.text[:500]}"
+    assert removed.status == 410, (
+        f"已移除的 acquire 入口返回 HTTP {removed.status}，应为 410:\n"
+        f"{removed.text[:500]}"
     )
+    assert removed.value("code") == "interactive_terminal_removed", removed.text
 
 
 def test_device_num_beyond_total_is_rejected(single_card):
@@ -112,50 +112,39 @@ def test_device_num_beyond_total_is_rejected(single_card):
 
 
 def test_same_device_not_handed_to_two_sandboxes(single_card):
-    """23 · 同一张卡不同时给两个沙盒。"""
+    """23 · 同一张卡不同时给两个任务沙盒。"""
     baseline = single_card.idle_devices()
     device = single_card.idle_minors()[0]
 
-    first_terminal = single_card.spawn_terminal()
-    second_terminal = single_card.spawn_terminal()
+    first = single_card.submit("sleep 300", device_ids=[device])
+    first_state = single_card.wait_task_running(first)
+    assert [ _minor(item) for item in first_state["devices"] ] == [device], first_state
 
-    # 第一个沙盒的 release 是这一条的被测行为（释放后排队者才拿得到卡），
-    # 显式写在中间；with 只兜失败路径，出块时的释放此时已经是空操作。
-    with single_card.sandbox(
-        single_card.acquire_payload(first_terminal.pid, device_ids=[device]),
-    ) as first:
-        assert [int(item.split(":")[1]) for item in first["devices"]] == [device], first
-
-        result = single_card.client.acquire(
-            single_card.acquire_payload(second_terminal.pid, device_ids=[device]),
-        )
-        assert result.status == 202, (
-            f"同一张卡被第二次申请时返回 HTTP {result.status}，应当排队（202）:\n"
-            f"{result.text[:500]}"
-        )
-        request_id = result.value("acquire_id")
-
-        # 排队不是"立刻失败"：连着查几次都必须还是 queued。
-        for _ in range(3):
-            polled = single_card.client.acquire_status(request_id)
-            assert polled.status == 202, (
-                f"排队中的 acquire 返回 HTTP {polled.status}，应当保持 202 queued:\n"
-                f"{polled.text[:500]}"
-            )
-            assert polled.value("status") == "queued", polled.text
+    second = single_card.submit("sleep 300", device_ids=[device])
+    try:
+        deadline = time.time() + single_card.task_timeout
+        while time.time() < deadline:
+            state = single_card.get_task(second)
+            if state["status"] == "running":
+                pytest.fail(
+                    f"同一张卡 {device} 被同时分配给了两个任务：{first} 与 {second}",
+                    pytrace=False,
+                )
+            if state["status"] in single_card.TASK_TERMINAL_STATES:
+                pytest.fail(f"等待中的任务提前结束: {state}", pytrace=False)
             time.sleep(single_card.poll)
 
-        released = single_card.release_sandbox(first["sandbox_name"])
-        assert released.status == 200, released.text
-
-        second = _wait_acquire(single_card, request_id)
-        try:
-            assert [int(item.split(":")[1]) for item in second["devices"]] == [device], (
-                f"卡释放后第二个申请拿到的设备不对: {second['devices']}"
-            )
-            assert second["sandbox_name"] != first["sandbox_name"], second
-        finally:
-            single_card.release_sandbox(second["sandbox_name"])
+        single_card.cancel_entry(first)
+        single_card.wait_task(first)
+        single_card.wait_task_running(second)
+        single_card.cancel_entry(second)
+        single_card.wait_task(second)
+    finally:
+        for task_id in (first, second):
+            try:
+                single_card.cancel_entry(task_id)
+            except BaseException:
+                pass
     single_card.wait_idle_at_least(baseline)
 
 
@@ -191,30 +180,6 @@ def test_concurrent_same_device_tasks_do_not_overlap(single_card):
     single_card.wait_idle_at_least(baseline)
 
 
-def test_release_returns_device_to_idle(single_card):
-    """24 · release 后设备回 idle。"""
-    baseline = single_card.idle_devices()
-    device = single_card.idle_minors()[0]
-    terminal = single_card.spawn_terminal()
-
-    with single_card.sandbox(
-        single_card.acquire_payload(terminal.pid, device_ids=[device]),
-    ) as sandbox:
-        single_card.wait_idle_at_most(baseline - 1)
-        assert [int(item.split(":")[1]) for item in sandbox["devices"]] == [device], (
-            sandbox
-        )
-
-        released = single_card.release_sandbox(sandbox["sandbox_name"])
-        assert released.status == 200, released.text
-
-        single_card.wait_sandbox_gone(sandbox["sandbox_name"])
-    single_card.wait_idle_at_least(baseline)
-    assert device in single_card.idle_minors(), (
-        f"release 之后卡 {device} 没有回到空闲池: {single_card.idle_minors()}"
-    )
-
-
 def test_device_isolation_blocks_outside_open(single_card):
     """25 · 设备隔离：沙盒外 open 被阻断。"""
     if single_card.inside_sandbox():
@@ -225,16 +190,25 @@ def test_device_isolation_blocks_outside_open(single_card):
         )
 
     baseline = single_card.idle_devices()
-    device = single_card.idle_minors()[0]
+    protected = set(single_card.protected_minors())
+    unprotected = [
+        minor for minor in single_card.idle_minors() if minor not in protected
+    ]
+    device = (unprotected or single_card.idle_minors())[0]
     node = single_card.device_node(device)
+    expect_idle_open = OPEN_OK if device not in protected else OPEN_DENIED
 
     _assert_open_state(
         single_card.probe_device_open(node), node,
-        expect=OPEN_OK,
-        context=f"设备空闲时从宿主机非 root 用户 {single_card.user} 打开它",
+        expect=expect_idle_open,
+        context=(
+            f"设备空闲时从宿主机非 root 用户 {single_card.user} 打开它"
+            f"（protected={device in protected}）"
+        ),
         hint=(
-            "这说明验收用户连未预留的设备节点都打不开 —— 是设备节点的权限位、"
-            "用户组、驱动或 SELinux 之类的问题，不是隔离本身的问题"
+            "这说明验收用户连未预留的非保护设备节点都打不开 —— 是设备节点的"
+            "权限位、用户组、驱动或 SELinux 之类的问题，不是隔离本身的问题。"
+            "保护池内的空闲卡则应当被拒绝。"
         ),
     )
 
@@ -354,64 +328,6 @@ def test_cancel_running_task_releases_device(single_card):
     )
 
 
-def test_acquire_list_release_round_trip(single_card):
-    """28 · acquire / list / release 公开接口。
-
-    这一轮的低层语义是"借一个终端"：acquire 把调用方的进程借进沙盒，
-    release 时归还。容器**不再**通过 join 进沙盒（它走 OCI runtime hook 登记，
-    借用沙盒的授权但不住在沙盒 cgroup 里），所以这里只验终端的借还。
-    """
-    baseline = single_card.idle_devices()
-    device = single_card.idle_minors()[0]
-    terminal = single_card.spawn_terminal()
-    origin = single_card.process_cgroup(terminal.pid)
-    assert origin, f"读不到测试进程 {terminal.pid} 的初始 cgroup"
-
-    # release 本身是被测行为，写在中间；with 保证前面任何断言失败都不漏卡。
-    with single_card.sandbox(
-        single_card.acquire_payload(terminal.pid, device_ids=[device]),
-    ) as sandbox:
-        name = sandbox["sandbox_name"]
-        assert name.startswith(f"sbx_{single_card.user}_"), (
-            f"沙盒命名与用户名对不上: {name}"
-        )
-        assert [int(item.split(":")[1]) for item in sandbox["devices"]] == [device], (
-            sandbox
-        )
-
-        record = single_card.find_sandbox(name)
-        assert record is not None, f"acquire 之后 /sandbox/list 里没有 {name}"
-        assert record["owner"] == single_card.user, record
-        assert record["state"] == "ACTIVE", (
-            f"acquire 之后沙盒状态应为 ACTIVE，实际为 {record['state']!r}"
-        )
-        assert terminal.pid in record["pids"], (
-            f"借出的终端 {terminal.pid} 不在沙盒的 PID 列表里: {record['pids']}"
-        )
-        assert [int(item.split(":")[1]) for item in record["devices"]] == [device], (
-            record
-        )
-
-        by_pid = single_card.sandbox_of_pid(terminal.pid)
-        assert by_pid["sandbox_name"] == name, by_pid
-        assert single_card.process_cgroup(terminal.pid).endswith(f"sandbox_{name}"), (
-            f"终端没有进入沙盒 cgroup: {single_card.process_cgroup(terminal.pid)}"
-        )
-
-        released = single_card.release_sandbox(name)
-        assert released.status == 200, released.text
-        single_card.wait_sandbox_gone(name)
-
-        assert process_alive(terminal.pid), (
-            f"release 误杀了借出去的终端 {terminal.pid}"
-        )
-        back = single_card.process_cgroup(terminal.pid)
-        assert back == origin and "sandbox_" not in back, (
-            f"release 后终端没有回到原 cgroup：期望 {origin}，实际 {back}"
-        )
-    single_card.wait_idle_at_least(baseline)
-
-
 def test_memory_limit_blocks_overcommit(single_card):
     """29 · 内存上限真的挡住超额分配。"""
     baseline = single_card.idle_devices()
@@ -430,85 +346,11 @@ def test_memory_limit_blocks_overcommit(single_card):
     single_card.wait_idle_at_least(baseline)
 
 
-def test_release_keeps_the_caller_inside_sandbox(single_card):
-    """55 · 从沙盒里发起 release 时，调用方不能被这次销毁带走。
-
-    用户实测的路径：``neubox release`` 是 acquire 借出去的那个 shell fork 出来的
-    子进程 —— cgroup 成员身份随 fork 继承，所以它住在沙盒 cgroup 里，却没有
-    origin；而销毁的最后一步是 ``cgroup.kill``，于是它会把自己一起杀掉
-    （``zsh: killed``、退出码 137，命令不返回、脚本串联直接断）。
-
-    修法是 release 请求带上 ``host_pid``，Worker 在销毁前把**它自己**搬回父进程
-    的 origin；它的兄弟进程（同样是"沙盒里长出来的"）照旧被收掉 —— 这一条正反
-    两面都要验，否则把孤儿进程放生了也一样是 bug。
-    """
-    baseline = single_card.idle_devices()
-    device = single_card.idle_minors()[0]
-    tag = f"caller-{secrets.token_hex(4)}"
-    terminal, _ = single_card.fork_child_in_place(seconds=600, tag=tag, count=2)
-
-    with single_card.sandbox(
-        single_card.acquire_payload(terminal.pid, device_ids=[device]),
-    ) as sandbox:
-        name = sandbox["sandbox_name"]
-        caller, orphan = single_card.fork_children(tag=tag, count=2)
-        for pid in (caller, orphan):
-            assert single_card.process_cgroup(pid).endswith(f"sandbox_{name}"), (
-                f"子进程 {pid} 没有落在沙盒 cgroup 里 "
-                f"({single_card.process_cgroup(pid)})，这一条的前提不成立"
-            )
-
-        released = single_card.client.release(
-            name, host_pid=caller, timeout=single_card.task_timeout,
-        )
-        assert released.status == 200, released.text
-        single_card.wait_sandbox_gone(name)
-
-        assert process_alive(caller), (
-            f"调用方 PID {caller} 被这次 release 带走了 —— neubox release 就会"
-            f"看到 zsh: killed / 退出码 137，host_pid 没起作用"
-        )
-        assert process_alive(terminal.pid), (
-            f"借出去的终端 {terminal.pid} 没有迁回原 cgroup（或被杀）"
-        )
-        single_card.wait_process_gone(orphan)
-
-    single_card.wait_idle_at_least(baseline)
-
-
 # ── 小工具 ──────────────────────────────────────────────────────
 
 
 def _minor(device: str) -> int:
     return int(str(device).split(":")[-1])
-
-
-def _some_pid(deployment) -> int:
-    return deployment.spawn_terminal().pid
-
-
-def _wait_acquire(deployment, request_id: str) -> dict:
-    deadline = time.time() + deployment.task_timeout
-    while time.time() < deadline:
-        result = deployment.client.acquire_status(request_id)
-        if result.status == 201:
-            body = result.json()
-            # 登记进会话收尾：这条路径绕过了 acquire_sandbox()，不记下来
-            # 失败时就没人知道还有个沙盒在占卡。
-            deployment.created_sandboxes.append(body.get("sandbox_name", ""))
-            return body
-        if result.status == 202:
-            time.sleep(deployment.poll)
-            continue
-        pytest.fail(
-            f"排队的 acquire {request_id} 最终失败（HTTP {result.status}）:\n"
-            f"{result.text[:500]}",
-            pytrace=False,
-        )
-    pytest.fail(
-        f"排队的 acquire {request_id} 在 {deployment.task_timeout:.0f}s 内没有拿到设备",
-        pytrace=False,
-    )
 
 
 def _assert_open_state(state: int, node: str, *, expect: int, context: str,
@@ -526,3 +368,59 @@ def _assert_open_state(state: int, node: str, *, expect: int, context: str,
         f"（节点 {node}）。{hint}",
         pytrace=False,
     )
+
+
+
+def test_protected_idle_card_denies_outside_open_but_remains_schedulable(
+        single_card):
+    """Protected pool is an isolation policy, not an occupied allocation."""
+    if single_card.inside_sandbox():
+        pytest.fail("验收进程不能在沙盒内充当宿主机对照组", pytrace=False)
+    protected = set(single_card.protected_minors())
+    if not protected:
+        pytest.skip("当前 profile/配置未启用 NEU_BOX_PROTECTED_DEVICES")
+    idle_protected = [m for m in single_card.idle_minors() if m in protected]
+    if not idle_protected:
+        pytest.fail(
+            f"保护池 {sorted(protected)} 没有空闲卡可验证；当前空闲 "
+            f"{single_card.idle_minors()}",
+            pytrace=False,
+        )
+    device = idle_protected[0]
+    node = single_card.device_node(device)
+    baseline = single_card.idle_devices()
+
+    _assert_open_state(
+        single_card.probe_device_open(node), node, expect=OPEN_DENIED,
+        context=f"保护池卡 {device} 空闲时，宿主机普通用户不得打开",
+        hint="保护池 map 未生效，或该卡没有进入配置的保护清单",
+    )
+    # The same idle protected card must still be schedulable by NeuBox.
+    marker = "PROTECTED_IDLE_TASK_OK"
+    task_id = single_card.submit(
+        f"echo {marker}; sleep 2", device_ids=[device],
+    )
+    single_card.wait_log_contains(task_id, marker, timeout=60)
+    single_card.wait_idle_at_most(baseline - 1)
+    task = single_card.wait_task(task_id)
+    assert task["status"] == "completed", task
+    assert [_minor(item) for item in task["devices"]] == [device], task["devices"]
+    single_card.wait_idle_at_least(baseline)
+
+
+def test_protected_pool_telemetry_separates_membership_from_owner(single_card):
+    status = single_card.status()
+    telemetry = status.get("device_telemetry") or {}
+    protected = set(single_card.protected_minors())
+    if not protected:
+        pytest.skip("当前 profile/配置未启用 NEU_BOX_PROTECTED_DEVICES")
+    assert telemetry.get("protected_pool_known") is True, telemetry
+    cards = {int(card["minor"]): card for card in telemetry.get("devices") or []}
+    for minor in sorted(protected):
+        assert minor in cards, f"保护池卡 {minor} 不在遥测明细里: {cards.keys()}"
+        assert cards[minor].get("protected") is True, cards[minor]
+    # Pool membership alone must not turn an otherwise idle card busy.
+    idle = status.get("dev_status") or {}
+    for minor in sorted(protected):
+        if cards[minor].get("protected_idle") is True:
+            assert int(idle.get(str(minor), 1)) == 0, (minor, idle)

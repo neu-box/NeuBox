@@ -183,7 +183,7 @@ sudo python3 /tmp/neubox-migrate-gpu.py --apply --deb ./neubox-nvidia_<version>_
 
 如果旧 `/status` 的 `idle_devices` 因利用率采样抖动没有报满 4 张，但四张卡
 `memory.used` 都 <=200 MiB、`nvidia-smi --query-compute-apps=pid` 为空、且没有
-任务/沙盒/acquire/cgroup，可显式放宽**仅空闲卡计数**：
+任务/沙盒/历史 acquire/cgroup，可显式放宽**仅空闲卡计数**：
 
 ```bash
 python3 /tmp/neubox-migrate-gpu.py \
@@ -195,7 +195,7 @@ sudo python3 /tmp/neubox-migrate-gpu.py --apply --allow-busy-devices \
 该开关仍要求 `total_devices==4`、至少 1 张空闲卡，并额外检查所有 GPU 当前
 `memory.used <=200 MiB`、无 GPU 计算进程；`--allow-busy-devices` 下还会只读检查
 现有 5 个业务容器没有 Docker GPU device request、没有 privileged、没有显式
-`/dev/nvidia*` 挂载。任务/acquire/沙盒/cgroup 检查不会放宽。
+`/dev/nvidia*` 挂载。任务/历史 acquire/沙盒/cgroup 检查不会放宽。
 
 如果 busy 卡上确实有**独立的宿主训练进程**（不是 NeuBox 租约、不是容器），且必须
 保留它们，可再显式加 `--preserve-host-gpu-jobs`（必须与

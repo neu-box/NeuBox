@@ -349,6 +349,7 @@ def test_ascend_profile_defaults():
     assert worker["NEU_BOX_DEVICE_INFO_SCRIPT"] == (
         "/usr/share/neu-box/info/npu_info.sh"
     )
+    assert worker["NEU_BOX_TELEMETRY_SCRIPT_TIMEOUT"] == "3"
     assert worker["NEU_BOX_AUXILIARY_DEVICES"] == (
         "davinci_manager,devmm_svm,hisi_hdc"
     )
@@ -376,6 +377,7 @@ def test_profiles_only_differ_in_the_vendor_specific_keys():
     vendor_keys = {
         "NEU_BOX_DEVICE_FILTER",
         "NEU_BOX_DEVICE_INFO_SCRIPT",
+        "NEU_BOX_TELEMETRY_SCRIPT_TIMEOUT",
         "NEU_BOX_AUXILIARY_DEVICES",
     }
     assert set(nvidia) == set(ascend)

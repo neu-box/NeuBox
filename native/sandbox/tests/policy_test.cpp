@@ -61,7 +61,7 @@ auto config_with(std::vector<std::uint32_t> majors, std::vector<DeviceId> shared
                  std::uint64_t host_mnt = 4242,
                  std::uint64_t host_user = 5000) -> BpfConfig {
     return neu_box::sandbox::config_from_policy(
-        BpfPolicy{std::move(majors), std::move(shared)}, host_mnt, host_user);
+        BpfPolicy{std::move(majors), std::move(shared), {}}, host_mnt, host_user);
 }
 
 // ── 假的内核数据来源 ─────────────────────────────────────────────
@@ -334,12 +334,31 @@ void test_normalisation_is_deduped_and_sorted() {
     const BpfPolicy normalized = neu_box::sandbox::normalize_bpf_policy(BpfPolicy{
         {236, 195, 195, 1},
         {{195, 255}, {236, 0}, {195, 255}},
+        {},
     });
     expect(normalized.managed_majors == std::vector<std::uint32_t>({1, 195, 236}),
            "majors are deduped and sorted");
     expect(normalized.shared_devices ==
                std::vector<DeviceId>({DeviceId{195, 255}, DeviceId{236, 0}}),
            "shared devices are deduped and sorted");
+}
+
+void test_protected_policy_must_be_managed_and_not_shared() {
+    expect_throws("protected major outside managed scope", [] {
+        neu_box::sandbox::normalize_bpf_policy(BpfPolicy{
+            {195}, {}, {{236, 0}},
+        });
+    });
+    expect_throws("protected device also shared", [] {
+        neu_box::sandbox::normalize_bpf_policy(BpfPolicy{
+            {195}, {{195, 0}}, {{195, 0}},
+        });
+    });
+    const BpfPolicy ok = neu_box::sandbox::normalize_bpf_policy(BpfPolicy{
+        {195, 236}, {{195, 255}}, {{236, 0}},
+    });
+    expect(ok.protected_devices == std::vector<DeviceId>({DeviceId{236, 0}}),
+           "valid protected policy is normalised");
 }
 
 void test_capacity_is_counted_after_normalisation() {
@@ -352,7 +371,7 @@ void test_capacity_is_counted_after_normalisation() {
         shared.push_back({static_cast<std::uint32_t>(100 + index), 0});
         shared.push_back({static_cast<std::uint32_t>(100 + index), 0});
     }
-    const BpfPolicy normalized = neu_box::sandbox::normalize_bpf_policy(BpfPolicy{majors, shared});
+    const BpfPolicy normalized = neu_box::sandbox::normalize_bpf_policy(BpfPolicy{majors, shared, {}});
     expect(normalized.managed_majors.size() == neu_box::sandbox::kMaxManagedMajors,
            "exactly-at-capacity duplicate list is accepted");
     expect(normalized.shared_devices.size() == neu_box::sandbox::kMaxSharedDevices,
@@ -361,19 +380,19 @@ void test_capacity_is_counted_after_normalisation() {
     auto too_many_majors = majors;
     too_many_majors.push_back(999);
     expect_throws("majors over capacity fail instead of truncating", [&] {
-        neu_box::sandbox::normalize_bpf_policy(BpfPolicy{too_many_majors, {}});
+        neu_box::sandbox::normalize_bpf_policy(BpfPolicy{too_many_majors, {}, {}});
     });
     auto too_many_shared = shared;
     too_many_shared.push_back({999, 0});
     expect_throws("shared over capacity fail instead of truncating", [&] {
-        neu_box::sandbox::normalize_bpf_policy(BpfPolicy{{}, too_many_shared});
+        neu_box::sandbox::normalize_bpf_policy(BpfPolicy{{}, too_many_shared, {}});
     });
 }
 
 // ── 配置比对 ─────────────────────────────────────────────────────
 
 void test_mismatch_matches_exact_policy() {
-    const BpfPolicy policy{{195}, {{195, 255}}};
+    const BpfPolicy policy{{195}, {{195, 255}}, {}};
     const BpfConfig actual = config_with({195}, {{195, 255}}, 4242);
     expect(neu_box::sandbox::describe_config_mismatch(actual, policy, 4242, 5000).empty(),
            "identical policy and namespaces compare equal");
@@ -381,14 +400,14 @@ void test_mismatch_matches_exact_policy() {
 
 void test_mismatch_accepts_unsorted_duplicate_expectation() {
     // 期望值乱序带重复、内核值是规范化后的同一份策略 —— 不是不一致。
-    const BpfPolicy messy{{236, 195, 195}, {{236, 0}, {195, 255}, {195, 255}}};
+    const BpfPolicy messy{{236, 195, 195}, {{236, 0}, {195, 255}, {195, 255}}, {}};
     const BpfConfig actual = config_with({195, 236}, {{195, 255}, {236, 0}}, 4242);
     expect(neu_box::sandbox::describe_config_mismatch(actual, messy, 4242, 5000).empty(),
            "unsorted/duplicate expectation is normalised before comparing");
 }
 
 void test_mismatch_detects_real_differences() {
-    const BpfPolicy policy{{195}, {{195, 255}}};
+    const BpfPolicy policy{{195}, {{195, 255}}, {}};
     const auto differs = [&policy](const BpfConfig& actual, std::uint64_t host_mnt = 4242,
                                    std::uint64_t host_user = 5000) {
         return !neu_box::sandbox::describe_config_mismatch(
@@ -412,7 +431,7 @@ void test_mismatch_detects_real_differences() {
 }
 
 void test_config_roundtrip() {
-    const BpfPolicy policy{{236, 195}, {{195, 255}}};
+    const BpfPolicy policy{{236, 195}, {{195, 255}}, {}};
     const BpfConfig config = config_with(policy.managed_majors, policy.shared_devices, 7, 8);
     expect(config.major_count == 2, "count matches normalised majors");
     expect(config.majors[0] == 195 && config.majors[1] == 236, "majors written in order");
@@ -439,7 +458,7 @@ void test_host_identity_abi_and_zero_rejection() {
         neu_box::sandbox::config_from_policy(BpfPolicy{}, 4242, 0);
     });
 
-    const BpfPolicy policy{{195}, {{195, 255}}};
+    const BpfPolicy policy{{195}, {{195, 255}}, {}};
     BpfConfig zero_user = config_with({195}, {{195, 255}}, 4242, 5000);
     zero_user.host_user_ns = 0;
     expect(!neu_box::sandbox::describe_config_mismatch(
@@ -461,6 +480,7 @@ auto main() -> int {
     test_managed_major_parsing();
     test_shared_device_parsing();
     test_normalisation_is_deduped_and_sorted();
+    test_protected_policy_must_be_managed_and_not_shared();
     test_capacity_is_counted_after_normalisation();
     test_mismatch_matches_exact_policy();
     test_mismatch_accepts_unsorted_duplicate_expectation();

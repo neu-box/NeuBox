@@ -55,11 +55,12 @@ mount namespace 是主键，同时是 BPF `container_owner` map 的 key；
 `init_start_time` 用于判断登记对应的进程是否还在（挡住 PID 复用）。
 
 `0006_add_sandbox_origins.sql` 给 sandboxes 增加 `origins`（JSON：
-`{pid: cgroup 路径}`），记录从外面借进沙盒的进程（acquire 借出去的那个
+`{pid: cgroup 路径}`），记录从外面借进沙盒的进程（历史 acquire 借出去的那个
 终端）原本在哪个 cgroup，release 时据此把它们还回去；没有记录的进程是沙盒里
-长出来的，随沙盒一起收掉。
+长出来的，随沙盒一起收掉。该列和迁移保留，用于历史数据收尾。
 
-`0007_create_sessions.sql` 增加终端申请会话记录。
+`0007_create_sessions.sql` 增加历史终端申请会话记录；新的终端申请入口已移除，
+表保留用于查询/收尾旧会话。
 
 `0008_add_task_command_modes.sql` 给任务增加 `command_mode` 与 `command_argv`，
 使排队中的脚本原文和参数数组在 Worker 重启后仍按原形式执行；既有任务默认为

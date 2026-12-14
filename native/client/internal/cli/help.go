@@ -10,13 +10,10 @@ func (a *app) printHelp() {
 }
 
 func (a *app) printHelpTo(writer io.Writer) {
-	fmt.Fprint(writer, `neubox — 设备沙盒与任务
+	fmt.Fprint(writer, `neubox — 命令任务与设备沙盒
 
-终端沙盒:
-    neubox shell --device-num 2            启动临时 shell；退出后释放沙盒
-    neubox acquire --device-num 2          为当前终端申请沙盒；用 release 释放
-    neubox status                          查看当前终端的沙盒与资源
-    neubox release [sandbox]               释放当前或指定沙盒
+持卡工作统一通过 submit 提交为命令任务；任务沙盒由 Worker 创建并随任务结束清理。
+面向终端的 shell / acquire / join / status / release 入口已移除。
 
 任务示例（--wait 持续跟踪日志和结果）:
     宿主机命令:
@@ -42,14 +39,15 @@ SH
         neubox docker status train-1
         docker exec train-1 sh -c 'echo ready'
 
-    已运行容器需要换卡；先申请目标沙盒，再中断并重启原程序:
-        neubox acquire --device-num 2
-        neubox docker restart train-1
+    已运行容器需要换卡；在同一个任务里中断并重启原程序:
+        neubox submit --wait --device-num 2 --script - <<'SH'
+neubox docker restart train-1
+SH
 
 查看与控制:
-    neubox list                            查看所有用户的活跃任务、申请和沙盒
+    neubox list                            查看所有用户的活跃任务、历史申请和沙盒
     neubox list --history                  加入最近 2 小时的结束记录
-    neubox list --sandboxes                只查看沙盒
+    neubox list --sandboxes                只查看沙盒（历史/任务沙盒诊断）
     neubox tasks                           list 的别名
     neubox tasks -u USER --status running -k 10 --no-command
                                            按用户、状态和条数筛选，隐藏命令
@@ -59,9 +57,9 @@ SH
     neubox check                           检查 Worker 连接与版本
     neubox wait <task_id> [<task_id> ...]  跟踪任务日志和结束状态
     neubox result <task_id>                查看任务结果与日志
-    neubox cancel <id> [--kind task|acquire] 取消任务或申请
-    neubox docker restart <container>     在当前沙盒中重启运行中容器；会中断原程序
-    neubox docker status <container>      查看容器状态与设备授权
+    neubox cancel <id> [--kind task|acquire] 取消任务或收尾历史申请
+    neubox docker restart <container>      在任务沙盒中重启运行中容器；会中断原程序
+    neubox docker status <container>       查看容器状态与设备授权
 
 本机节点（只作用于运行命令的这台机器，不跟随远程 Worker 地址）:
     neubox node status                     节点组件、服务与维护模式概览
@@ -75,8 +73,13 @@ SH
     --device ID         指定卡号，可重复；也可用 --devices 1,3
     --cpu N / --mem N   限制 CPU 核数 / 内存 GB；0 表示不限
     --priority 1        submit 高优先级；已有任务不会被抢占
-    --timeout 30m       submit 可选任务级执行时限；到点硬杀任务进程树
-                        省略不设任务级时限，仍受节点上限约束；排队不计入
+    --timeout 30m       submit 可选的总执行硬时限；到点强制杀死整个任务进程树
+                        及本任务容器，未保存结果/检查点可能丢失；排队不计入。
+                        它不同于持卡任务空闲回收（默认 900s，按卡利用率），
+                        设置或省略都不豁免空闲回收或管理员上限。
+                        显式有限时限只在当前试探窗口与空闲设备允许时可能让
+                        后续任务提前执行/回填；不保证启动顺序、不抢占，
+                        也不等于 --priority 1。
     --wait              submit 后持续跟踪任务
     --json              输出机器可读 JSON
 
@@ -87,28 +90,39 @@ SH
 func (a *app) printVerboseHelp() {
 	fmt.Fprint(a.out, `neubox — 运行原理与完整选项
 
-沙盒与设备:
-    shell 为新开的子 shell 借用设备，退出后自动释放；acquire 为当前终端
-    借用设备，需执行 release。status 只查询当前终端；list 查询所有用户。
+命令任务与沙盒:
+    submit 创建并持有任务沙盒；neubox docker run/start 在任务进程里按自己的
+    cgroup 反查该沙盒并补 annotation。任务结束时 Worker 停止本任务登记的容器
+    并清理沙盒。面向终端的 shell / acquire / join / status / release 已移除，
+    不会为终端或任意 PID 新建、加入沙盒；历史会话记录仍可用 list 查看，必要时
+    由 Worker 的 legacy release 路径收尾。
     neubox docker run 的 Docker 参数原样传递；客户端只补充沙盒标识。
-    neubox docker start 仅启动已停止的受管容器，在启动时绑定当前沙盒。
+    neubox docker start 仅启动已停止的受管容器，在启动时绑定当前任务沙盒。
     已运行容器不能通过 docker exec 更换设备授权；原生 docker exec 沿用
-    容器已有的授权。neubox docker restart 会先停止容器，再在当前沙盒中
+    容器已有的授权。neubox docker restart 会先停止容器，再在当前任务沙盒中
     重新启动创建时配置的程序；现有工作会中断。任务不会自动接管运行中容器。
 
 排队与位置:
-    submit 和 acquire 共用同一个队列。position 的 priority 是优先级，
-    rank 是该优先级内的排位，从 1 开始。priority 1 高于普通的 0；
-    高优先级等待设备时，新普通任务不能占用它所需的设备。已运行的任务
-    不被抢占；不需要这些设备的任务仍可运行。
+    命令任务使用统一调度队列。历史 acquire 会话与任务共用优先级顺序，
+    position 的 priority 是优先级，rank 是该优先级内的排位，从 1 开始。
+    priority 1 高于普通的 0；高优先级等待设备时，新普通任务不能占用它所需的
+    设备。已运行的任务不被抢占；不需要这些设备的任务仍可运行。
     list 默认显示活跃条目；--history 加入最近 2 小时结束的记录，
     --since 4h 指定时间窗，--all 显示 Worker 返回的全部最近记录。
     list --sandboxes 只显示沙盒。tasks 与 list 相同。
     --task-id（别名 --hash）可重复指定；--status、--user（-u）和
     --command REGEX 用于筛选，--topk（-k）限制筛选后的条数。
     显式 --status 也会纳入时间窗内的终态记录；--no-command 只隐藏输出，
-    筛选始终按完整命令进行。--health 只查询任务，不会把 acquire 会话
+    筛选始终按完整命令进行。--health 只查询任务，历史 acquire 记录不会被
     当成任务 ID 请求 /tasks/<id>。
+
+查看与控制:
+    neubox submit [选项] -- <command>         提交命令任务（唯一持卡入口）
+    neubox submit [选项] --script FILE|-      提交时保存脚本快照
+    neubox cancel <id> [--kind task|acquire]  取消任务；--kind acquire 仅用于
+                                              历史 acquire 会话收尾
+    neubox list / tasks / result / wait / check
+                                              只读观察、等待与连通性检查
 
 任务结束与日志:
     submit 返回成功表示进入队列，使用 wait 跟踪日志或 result 查询结果。
@@ -125,8 +139,20 @@ func (a *app) printVerboseHelp() {
 submit 选项:
     --command "..."         以字符串指定命令；也可使用 -- CMD...
     --timeout DURATION      任务级执行时限（Go duration，例如 30m/90s）；
-                            省略不设任务级时限，仍受节点上限约束；
-                            到点强制终止整个任务；排队等待不计入
+                            到点是硬截止：强制终止整个受控任务进程树及本任务
+                            登记/启动的容器，未保存结果或检查点可能丢失。
+                            请预留足够时间并主动保存检查点；排队等待不计入。
+                            显式有限时限可让调度器在当前试探窗口与空闲设备
+                            允许时让后续任务提前执行/回填，但不保证启动顺序、
+                            不抢占已运行任务，也不会自动设置 --priority 1 或
+                            绕过已有高优先级/设备约束。
+                            关心优先级请显式使用 --priority；时限不是优先级。
+                            --timeout 是总执行上限，不是 GPU 空闲阈值：持卡
+                            任务持续空闲回收默认按所有已分配卡连续 900 秒低
+                            利用率触发，由节点管理员配置；无论是否设置
+                            --timeout 都不会豁免该策略。
+                            省略只表示不设用户任务级时限，仍受节点管理员
+                            NEU_BOX_COMMAND_TIMEOUT 上限和独立空闲回收约束。
     --workdir PATH          宿主机任务工作目录
     --env KEY[=VALUE]       显式传入环境变量，可重复
     --image IMAGE           旧的直接 Docker 目标入口；新任务建议使用
@@ -153,7 +179,7 @@ submit 选项:
     所有 neubox node 动作只管理当前机器，不读 NEU_BOX_URL，也不会到远程节点
     执行管理员操作；node status 的健康检查只连本机 worker.env 里的端口。
     需要 root 的动作请自己加 sudo（客户端不自动提权），缺少节点组件会直接报错。
-    status 是当前终端的沙盒状态，check 是 Worker 连通性；node status 才看本机
+    tasks/list 查看任务，check 是 Worker 连通性；node status 才看本机
     组件、服务与维护模式。
     setup/pause/resume/db/sandbox/test 由 neuboxd 随包发布的隐藏维护模式执行，
     它是独立短进程，不启动后台服务、不提供远程管理员接口；--config 可写在

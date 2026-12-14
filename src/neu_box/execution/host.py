@@ -21,6 +21,8 @@ from neu_box.execution.process import CommandBackend, result
 
 logger = logging.getLogger(__name__)
 
+IDLE_STOP_CONFIRM_TIMEOUT = 5.0
+
 
 def _cgroup_procs_path(sandbox_name: str) -> str:
     return f"/sys/fs/cgroup/sandbox_{sandbox_name}/cgroup.procs"
@@ -38,6 +40,19 @@ def _process_state(pid: int) -> str:
     return ""
 
 
+
+
+async def _wait_process_or_idle_stop(
+    proc, *, deadline: float | None, stop_event,
+) -> str:
+    """Wait for exit, hard deadline, or an executor-owned idle stop event."""
+    while proc.returncode is None:
+        if stop_event.is_set():
+            return 'idle'
+        if deadline is not None and time.monotonic() >= deadline:
+            return 'timeout'
+        await asyncio.sleep(0.01)
+    return 'exit'
 
 
 async def _wait_process(proc, timeout: float | None = None, *,
@@ -69,6 +84,7 @@ async def _execute_in_sandbox(
     on_spawn: Callable[[asyncio.subprocess.Process], bool] | None = None,
     on_exit: Callable[[asyncio.subprocess.Process], None] | None = None,
     on_started: Callable[[], float | None] | None = None,
+    idle_stop_event=None,
 ) -> dict:
     """异步执行 Host 命令；输出写入任务日志，不创建读流线程。"""
     target_uid = target_gid = None
@@ -241,7 +257,59 @@ async def _execute_in_sandbox(
         )
         reader = asyncio.create_task(consume_output())
         timed_out = False
-        if await _wait_process(proc, deadline=execution_deadline):
+        idle_stopped = False
+        if idle_stop_event is None:
+            timed_out = await _wait_process(
+                proc, deadline=execution_deadline)
+        else:
+            outcome = await _wait_process_or_idle_stop(
+                proc, deadline=execution_deadline,
+                stop_event=idle_stop_event,
+            )
+            timed_out = outcome == 'timeout'
+            idle_stopped = outcome == 'idle'
+
+        if idle_stopped:
+            logger.warning(
+                '任务 %s 收到空闲回收停止通知，使用沙盒 scope 硬终止',
+                sandbox_name,
+            )
+            hard_kill_ok = False
+            try:
+                hard_kill_ok = await asyncio.to_thread(
+                    SbxManager.get_instance().hard_kill_sandbox, sandbox_name,
+                )
+            except Exception:
+                logger.exception('空闲回收硬杀沙盒 %s 失败', sandbox_name)
+            # Never fall back to a raw PID/process-group kill here.  Wait only
+            # for a bounded confirmation that the scoped kill emptied the task.
+            confirm_deadline = time.monotonic() + IDLE_STOP_CONFIRM_TIMEOUT
+            while (proc.returncode is None
+                   and time.monotonic() < confirm_deadline):
+                await asyncio.sleep(0.01)
+            error = 'idle_timeout'
+            if not hard_kill_ok or proc.returncode is None:
+                error += ';hard_kill_failed'
+                if reader is not None and not reader.done():
+                    reader.cancel()
+                    await asyncio.gather(reader, return_exceptions=True)
+                logger.error(
+                    '任务 %s 空闲终止未能确认进程退出；保留 sandbox/allocation '
+                    '等待清理重试', sandbox_name,
+                )
+                return result(
+                    124, ''.join(output), timed_out=True, error=error,
+                )
+            try:
+                await asyncio.wait_for(reader, timeout=5 if hard_kill_ok else 1)
+            except asyncio.TimeoutError:
+                reader.cancel()
+                await asyncio.gather(reader, return_exceptions=True)
+            return result(
+                proc.returncode, ''.join(output), timed_out=True, error=error,
+            )
+
+        if timed_out:
             timed_out = True
             logger.warning('PID=%s 超过执行时限，正在强制终止整个沙盒进程树', proc.pid)
             # Deadline enforcement is a hard kill, never a graceful TERM
@@ -335,6 +403,7 @@ class HostCommandExecutor(CommandBackend):
         self._process_lock = threading.Lock()
         self._process: asyncio.subprocess.Process | None = None
         self._cancelled = False
+        self._idle_stop_event = threading.Event()
 
     def _on_spawn(self, proc: asyncio.subprocess.Process) -> bool:
         with self._process_lock:
@@ -356,7 +425,16 @@ class HostCommandExecutor(CommandBackend):
             self.task.get('command_mode') or 'command',
             self.task.get('command_argv'),
             self._on_spawn, self._on_exit, self.on_started,
+            idle_stop_event=self._idle_stop_event,
         )
+
+    def stop_for_idle(self):
+        # Wake the existing run loop without signalling a PID.  The run loop
+        # then calls SbxManager.hard_kill_sandbox and waits only boundedly for
+        # confirmed exit; on failure it returns idle_timeout;hard_kill_failed so
+        # the queue can keep the allocation for cleanup retry instead of
+        # waiting forever on a D-state process.
+        self._idle_stop_event.set()
 
     def cancel(self):
         # Stop the script before Docker cleanup can take time. Otherwise a

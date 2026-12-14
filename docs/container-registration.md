@@ -93,7 +93,7 @@ neubox docker start <容器>
         │
         ├─ ① docker inspect 拿容器 ID（借条按 ID 记：容器名会改，ID 不会）
         │
-        ├─ ② POST /container/intent  ← 把**本 shell 的沙盒**借给这个容器
+        ├─ ② POST /container/intent  ← 把**本命令任务的沙盒**借给这个容器
         │
         ├─ ③ 真的跑 docker start（借条已在账上）
         │        └─ hook 照旧 POST /container/register（它不知道有借条）
@@ -123,8 +123,9 @@ neubox docker start <容器>
 是否还活着无法确认时返回 `409 container_binding_unknown`。这些检查只读 Worker
 自身的登记与 pidfd／进程身份，不在借条端点查询 Docker。
 
-三个 shell 各持一个沙盒时，在哪个 shell 敲就借哪个沙盒；同一容器的并发 start
-需要按上述规则串行。启动失败而没有完成确认的借条最多占位 10 秒；当前 CLI 没有
+每个命令任务持有自己的任务沙盒；在哪个任务里执行 `neubox docker start` 就借
+哪个沙盒。面向终端的 acquire/shell 已移除，不能再为任意 PID 临时借沙盒；同一
+容器的并发 start 需要按上述规则串行。启动失败而没有完成确认的借条最多占位 10 秒；当前 CLI 没有
 取消借条接口，新的 CLI 应等借条过期再安全重试。未得到本次预期授权的受管启动
 必须失败，不允许容器带着零卡继续执行用户程序。
 

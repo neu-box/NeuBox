@@ -211,3 +211,25 @@ def test_discovered_major_counts_towards_the_managed_limit(environment):
     environment.set(managed=f"{','.join(full)},999")
     with pytest.raises(ConfigError, match='上限'):
         bpf_policy.policy(998)
+
+
+def test_protected_devices_must_be_managed_and_not_shared(environment):
+    with pytest.raises(ConfigError, match='major'):
+        bpf_policy.full_policy(None, [(236, 0)])
+    with pytest.raises(ConfigError, match='共享'):
+        bpf_policy.full_policy(None, [(195, 255)])
+
+
+def test_protected_devices_are_normalised_separately_from_rodata(environment):
+    majors, shared, protected = bpf_policy.full_policy(
+        None, [(195, 2), (195, 1), (195, 2)])
+    assert majors == (195,)
+    assert shared == ((195, 255),)
+    assert protected == ((195, 1), (195, 2))
+    assert bpf_policy.native_arguments(None, []) == [
+        '--managed-majors', '195', '--shared-devices', '195:255',
+    ]
+    assert bpf_policy.native_arguments(None, [(195, 1), (195, 2)]) == [
+        '--managed-majors', '195', '--shared-devices', '195:255',
+        '--protected-devices', '195:1,195:2',
+    ]

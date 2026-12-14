@@ -119,8 +119,8 @@ func TestDockerRunWithoutSandboxFails(t *testing.T) {
 	if call.argv != nil {
 		t.Fatalf("不能在没定到沙盒时 exec docker: %q", call.argv)
 	}
-	if !strings.Contains(errOut.String(), "acquire") {
-		t.Fatalf("错误信息应提示先 acquire: %s", errOut.String())
+	if !strings.Contains(errOut.String(), "submit") {
+		t.Fatalf("错误信息应提示改用 submit: %s", errOut.String())
 	}
 }
 

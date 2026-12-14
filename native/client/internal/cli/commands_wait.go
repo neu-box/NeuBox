@@ -268,6 +268,7 @@ func (a *app) printWaitResult(response taskResultResponse) {
 		fields = append(fields, outputField{"return_code", fmt.Sprint(*response.Result.ReturnCode)})
 	}
 	fields = append(fields, taskTimeoutFields(response)...)
+	fields = append(fields, taskIdleFields(response)...)
 	if response.Result != nil {
 		if response.Result.TimedOut {
 			fields = append(fields, outputField{"timed_out", "true"})

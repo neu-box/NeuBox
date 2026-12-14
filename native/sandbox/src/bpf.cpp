@@ -59,13 +59,15 @@ struct MapPin {
     std::uint32_t value_size;
 };
 
-constexpr std::array<MapPin, 3> kMaps{{
+constexpr std::array<MapPin, 4> kMaps{{
     {"reserved_devices", kReservedDevicesPin, BPF_MAP_TYPE_HASH, sizeof(DeviceId),
      sizeof(std::uint64_t)},
     {"reserved_majors", kReservedMajorsPin, BPF_MAP_TYPE_HASH, sizeof(CgroupMajorKey),
      sizeof(std::uint8_t)},
     {"container_owner", kContainerOwnerPin, BPF_MAP_TYPE_HASH, sizeof(std::uint64_t),
      sizeof(std::uint64_t)},
+    {"protected_devices", kProtectedDevicesPin, BPF_MAP_TYPE_HASH, sizeof(DeviceId),
+     sizeof(std::uint8_t)},
 }};
 
 void configure_device_block_object(bpf_object* object, const BpfConfig& values);
@@ -335,6 +337,10 @@ void load_fresh_object(const fs::path& object_path, const BpfPolicy& policy) {
         }
         check_libbpf(bpf_program__pin(program, path(kBpfProgramPin).c_str()), "pin BPF program");
 
+        // Populate the long-term pool before the first attach.  The map is not
+        // part of reserved_devices and no sentinel owner is written.
+        populate_protected_devices(policy.protected_devices);
+
         Fd cgroup = open_root_cgroup();
         if (bpf_prog_attach(bpf_program__fd(program), cgroup.get(), BPF_CGROUP_DEVICE,
                             BPF_F_ALLOW_MULTI) != 0) {
@@ -383,6 +389,38 @@ auto read_entries(int descriptor) -> std::vector<std::pair<Key, Value>> {
     }
 }
 
+void validate_pinned_protected_devices(const BpfPolicy& policy) {
+    if (!pin_exists(kProtectedDevicesPin)) {
+        throw_reload_required("缺少 pinned protected_devices map");
+    }
+    Fd map = open_pin(kProtectedDevicesPin);
+    const auto entries = read_entries<DeviceId, std::uint8_t>(map.get());
+    std::vector<DeviceId> actual;
+    for (const auto& entry : entries) {
+        // The protected map is a boolean set.  Anything other than 1 is a
+        // malformed/foreign policy; zero-valued keys are still extra state and
+        // must not be ignored.
+        if (entry.second != 1) {
+            throw_reload_required("pinned protected_devices 含非规范值；不会就地覆盖");
+        }
+        actual.push_back(entry.first);
+    }
+    std::sort(actual.begin(), actual.end(), [](const DeviceId& left,
+                                              const DeviceId& right) {
+        return left.major != right.major ? left.major < right.major
+                                         : left.minor < right.minor;
+    });
+    actual.erase(std::unique(actual.begin(), actual.end(),
+                             [](const DeviceId& left, const DeviceId& right) {
+                                 return left == right;
+                             }),
+                 actual.end());
+    if (actual != policy.protected_devices) {
+        throw_reload_required(
+            "pinned protected_devices 内容与当前配置不一致；不会就地改写长期保护池");
+    }
+}
+
 } // namespace
 
 void validate_bpf_status_ready(const fs::path& object_path) {
@@ -425,6 +463,7 @@ void ensure_bpf_ready(const fs::path& object_path, const BpfPolicy& policy) {
         }
         validate_pinned_policy(program.get(), policy,
                                host_mnt_ns, host_user_ns);
+        validate_pinned_protected_devices(policy);
         Fd cgroup = open_root_cgroup();
         if (!is_attached(cgroup.get(), program.get()) &&
             bpf_prog_attach(program.get(), cgroup.get(), BPF_CGROUP_DEVICE, BPF_F_ALLOW_MULTI) !=
@@ -434,10 +473,10 @@ void ensure_bpf_ready(const fs::path& object_path, const BpfPolicy& policy) {
         return;
     }
     if (any_pin_exists()) {
-        throw std::runtime_error("BPF pin 不完整，请先执行 cleanup");
+        throw_reload_required("BPF pin 不完整或来自旧版本，需要先 cleanup");
     }
     if (!cgroup_names().empty()) {
-        throw std::runtime_error("存在 sandbox cgroup，但 BPF maps 已丢失");
+        throw_reload_required("存在 sandbox cgroup，但 BPF maps 已丢失");
     }
     load_fresh_object(object_path, policy);
 }
@@ -472,6 +511,18 @@ void unload_bpf() {
         throw std::runtime_error("仍有未能确认归属的 cgroup device BPF program，保留 pin 和隔离");
     }
     remove_pins();
+}
+
+void populate_protected_devices(const std::vector<DeviceId>& devices) {
+    Fd protected_map = open_pin(kProtectedDevicesPin);
+    // Fresh-load-only: callers must never use this to silently rewrite an
+    // already pinned compatible policy.  Reuse validates exact content first.
+    for (const DeviceId& device : devices) {
+        const std::uint8_t present = 1;
+        if (bpf_map_update_elem(protected_map.get(), &device, &present, BPF_ANY) != 0) {
+            throw_errno("写入 protected_devices");
+        }
+    }
 }
 
 void reserve_devices(std::uint64_t cgroup_id_value, const std::vector<DeviceId>& devices) {
@@ -619,6 +670,21 @@ void dump_bpf_maps(std::ostream& output) {
         }
         for (const auto& entry : entries) {
             output << "    mnt ns " << entry.first << " -> cgroup " << entry.second << '\n';
+        }
+    }
+
+    output << "  [protected_devices]\n";
+    if (!pin_exists(kProtectedDevicesPin)) {
+        output << "    (未加载)\n";
+    } else {
+        Fd map = open_pin(kProtectedDevicesPin);
+        const auto entries = read_entries<DeviceId, std::uint8_t>(map.get());
+        if (entries.empty()) {
+            output << "    (无)\n";
+        }
+        for (const auto& entry : entries) {
+            output << "    " << entry.first.major << ':' << entry.first.minor
+                   << " -> " << static_cast<unsigned int>(entry.second) << '\n';
         }
     }
 }

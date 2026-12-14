@@ -30,9 +30,11 @@ from neu_box.config import ConfigError
 # 一致。超限一律失败，绝不截断 —— 截断的清单会让剩下的设备变成"范围外放行"。
 MAX_MANAGED_MAJORS = 16
 MAX_SHARED_DEVICES = 16
+MAX_PROTECTED_DEVICES = 16
 
 EXTRA_MAJORS_ENV = 'NEU_BOX_BPF_EXTRA_MAJORS'
 SHARED_DEVICES_ENV = 'NEU_BOX_BPF_SHARED_DEVICES'
+PROTECTED_DEVICES_ENV = 'NEU_BOX_PROTECTED_DEVICES'
 
 DEFAULT_EXTRA_MAJORS = '195'
 DEFAULT_SHARED_DEVICES = '195:255'
@@ -105,12 +107,17 @@ def parse_shared_devices(text: str) -> List[Tuple[int, int]]:
 
 
 def normalize(majors: Iterable[int],
-              shared: Iterable[Tuple[int, int]]) -> Tuple[Tuple[int, ...],
-                                                          Tuple[Tuple[int, int], ...]]:
+              shared: Iterable[Tuple[int, int]],
+              protected: Iterable[Tuple[int, int]] = (),
+              ) -> Tuple[Tuple[int, ...],
+                         Tuple[Tuple[int, int], ...],
+                         Tuple[Tuple[int, int], ...]]:
     """去重排序并按最终集合校验容量。容量按规范化后的条数算。"""
     normalized_majors = tuple(sorted({int(major) for major in majors}))
     normalized_shared = tuple(sorted({(int(major), int(minor))
                                       for major, minor in shared}))
+    normalized_protected = tuple(sorted({(int(major), int(minor))
+                                        for major, minor in protected}))
     if len(normalized_majors) > MAX_MANAGED_MAJORS:
         raise ConfigError(
             f'受管 major 超过上限 {MAX_MANAGED_MAJORS} 项: 实际 '
@@ -119,36 +126,65 @@ def normalize(majors: Iterable[int],
         raise ConfigError(
             f'共享设备超过上限 {MAX_SHARED_DEVICES} 项: 实际 '
             f'{len(normalized_shared)} 项 ({list(normalized_shared)})')
-    return normalized_majors, normalized_shared
+    if len(normalized_protected) > MAX_PROTECTED_DEVICES:
+        raise ConfigError(
+            f'保护设备超过上限 {MAX_PROTECTED_DEVICES} 项: 实际 '
+            f'{len(normalized_protected)} 项 ({list(normalized_protected)})')
+    managed = set(normalized_majors)
+    shared_set = set(normalized_shared)
+    for major, minor in normalized_protected:
+        if major not in managed:
+            raise ConfigError(
+                f'保护设备的 major 不在受管清单内，BPF 不会拦截: {major}:{minor}')
+        if (major, minor) in shared_set:
+            raise ConfigError(
+                f'保护设备同时被声明为共享设备，保护会被绕过: {major}:{minor}')
+    return normalized_majors, normalized_shared, normalized_protected
 
 
-def policy(discovered_major: int | None) -> Tuple[Tuple[int, ...],
-                                                  Tuple[Tuple[int, int], ...]]:
-    """算出这次加载生效的 ``(受管 major 清单, 共享设备清单)``。
-
-    ``discovered_major`` 是 ``NEU_BOX_DEVICE_FILTER`` 扫出来的单一 major，
-    没有受管设备时是 ``None``（或 0）。它只是默认值的一部分：
-    ``受管集合 = {discovered} ∪ extra``，所以"没有受管设备但仍然加载 BPF"
-    的路径（native create 传 major 0）也照旧管控额外 major。
-    """
+def full_policy(discovered_major: int | None,
+                protected_devices: Iterable[Tuple[int, int]] = (),
+                ) -> Tuple[Tuple[int, ...], Tuple[Tuple[int, int], ...],
+                           Tuple[Tuple[int, int], ...]]:
+    """算出 ``(受管 major, 共享设备, 保护设备)`` 三份规范化清单。"""
     majors = parse_majors(_configured_text(EXTRA_MAJORS_ENV, DEFAULT_EXTRA_MAJORS))
     shared = parse_shared_devices(
         _configured_text(SHARED_DEVICES_ENV, DEFAULT_SHARED_DEVICES))
     if discovered_major:
         majors.append(int(discovered_major))
-    return normalize(majors, shared)
+    return normalize(majors, shared, protected_devices)
+
+
+def policy(discovered_major: int | None) -> Tuple[
+        Tuple[int, ...], Tuple[Tuple[int, int], ...]]:
+    """Backward-compatible ``(受管 major, 共享设备)`` view.
+
+    ``discovered_major`` 是 ``NEU_BOX_DEVICE_FILTER`` 扫出来的单一 major，
+    没有受管设备时是 ``None``（或 0）。它只是默认值的一部分：
+    ``受管集合 = {discovered} ∪ extra``。
+    """
+    majors, shared, _protected = full_policy(discovered_major)
+    return majors, shared
 
 
 def native_arguments(
     discovered_major: int | None,
+    protected_devices: Iterable[Tuple[int, int]] = (),
 ) -> List[str]:
     """native CLI 的私有策略参数（必须排在子命令之前）。
 
-    显式空清单会变成 ``''``：它是"没有这一项"，而不是"没配"。
+    显式空清单会变成 ``''``：它是"没有这一项"，而不是"没配"。保护设备参数
+    只在启用时出现；缺失即空清单，保持旧配置的初始加载参数不变。
     """
-    majors, shared = policy(discovered_major)
-    return [
+    majors, shared, protected = full_policy(discovered_major, protected_devices)
+    arguments = [
         '--managed-majors', ','.join(str(major) for major in majors),
         '--shared-devices', ','.join(f'{major}:{minor}'
                                      for major, minor in shared),
     ]
+    if protected:
+        arguments.extend([
+            '--protected-devices',
+            ','.join(f'{major}:{minor}' for major, minor in protected),
+        ])
+    return arguments

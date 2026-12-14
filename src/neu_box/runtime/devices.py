@@ -193,6 +193,39 @@ def node_paths(root: str = '/dev') -> List[str]:
     return merged
 
 
+def info_script_data(timeout: float = 10, details: bool = False) -> dict | None:
+    """跑设备信息脚本并返回解析后的 JSON 对象；失败返回 ``None``。
+
+    这是**原始采集**，不做 ``total``/``busy_ids`` 语义判断；分配路径
+    (:func:`external_busy`) 与展示路径 (:mod:`neu_box.runtime.telemetry`)
+    共用它，但各自保留自己的新鲜度/失败策略。``timeout`` 必须是有界正数。
+
+    ``details=False`` 是默认的轻量口径：分配路径每次都要跑脚本，不能为
+    展示多付一次厂商进程查询；``details=True`` 通过环境变量
+    ``NEU_BOX_DEVICE_INFO_DETAILS=1`` 请求明细。这里**不改变 argv**，所以只接受
+    无参数调用的旧自定义脚本仍然可用（它会忽略该环境变量，只返回旧协议）。
+    最小口径显式写 0，避免父进程环境里的值让分配路径意外多跑查询。
+    """
+    path = env_text("NEU_BOX_DEVICE_INFO_SCRIPT")
+    if not path:
+        logger.error('未配置 NEU_BOX_DEVICE_INFO_SCRIPT')
+        return None
+    try:
+        environment = dict(_process_environ)
+        environment['NEU_BOX_DEVICE_INFO_DETAILS'] = '1' if details else '0'
+        output = subprocess.check_output(
+            [path], timeout=timeout, stderr=subprocess.DEVNULL,
+            env=environment,
+        )
+        data = json.loads(output.decode())
+        if not isinstance(data, dict):
+            raise ValueError('脚本输出不是 JSON 对象')
+        return data
+    except Exception as exc:
+        logger.error('设备状态脚本失败: %s', exc)
+        return None
+
+
 def external_busy() -> set[str] | None:
     """跑配置的信息脚本，返回沙盒外已占用的设备；**查不到返回 None**。
 
@@ -203,15 +236,10 @@ def external_busy() -> set[str] | None:
     "这台机器现在没有空闲卡"处理（fail-closed）
     """
     managed = set(discover_nodes())
-    path = env_text("NEU_BOX_DEVICE_INFO_SCRIPT")
-    if not path:
-        logger.error('未配置 NEU_BOX_DEVICE_INFO_SCRIPT')
+    data = info_script_data()
+    if data is None:
         return None
     try:
-        output = subprocess.check_output(
-            [path], timeout=10, stderr=subprocess.DEVNULL,
-        )
-        data = json.loads(output.decode())
         # 有受管设备时脚本必须报出 total>0；否则视为查询失败（
         # npu-smi 不可用时脚本会输出 {"total":0,...}）。
         if managed and int(data.get('total', 0)) <= 0:

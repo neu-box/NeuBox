@@ -18,7 +18,7 @@ from typing import List, Optional
 
 from neu_box.config import sandbox_executable_path
 from neu_box.execution.kill import DEFAULT_KILL_TIMEOUT, hard_kill_cgroup
-from neu_box.runtime import bpf_policy, cgroup, devices
+from neu_box.runtime import bpf_policy, cgroup, devices, protection
 from neu_box.runtime.containers import (
     ContainerIdentity,
     DockerExecutorError,
@@ -173,7 +173,11 @@ class SbxManager:
         ``NEU_BOX_BPF_SHARED_DEVICES``）并并上本次发现的 major。所有
         load/create 路径都走这里，保证同一份配置给出同一份策略。
         """
-        return bpf_policy.native_arguments(major)
+        protected = protection.protected_devices()
+        return bpf_policy.native_arguments(major, [
+            tuple(int(part) for part in device.split(':', 1))
+            for device in protected
+        ])
 
     def _run_native(self, *args) -> subprocess.CompletedProcess:
         """调用 native sandbox helper，返回 CompletedProcess。"""
@@ -187,16 +191,71 @@ class SbxManager:
         cmd.extend(args)
         return subprocess.run(cmd, capture_output=True, text=True, timeout=30)
 
+    def _reserved_devices_for_owner(self, name: str,
+                                    cgroup_id: int) -> set[str]:
+        """Read the live reserved_devices evidence for one recovered owner.
+
+        ``native status`` is the existing read-only inspection path.  Parsing
+        its ``[reserved_devices]`` section gives the actual map contents; a
+        matching state file/inode alone is not proof that the card is reserved
+        to that cgroup.
+        """
+        result = self._run_native('status', name)
+        if result.returncode != 0:
+            raise RuntimeError(
+                f'读取沙盒 {name} 的 native 预留失败: {result.stderr.strip()}')
+        reserved: set[str] = set()
+        in_section = False
+        for raw in result.stdout.splitlines():
+            line = raw.strip()
+            if line == '[reserved_devices]':
+                in_section = True
+                continue
+            if line.startswith('[') and line.endswith(']'):
+                in_section = False
+                continue
+            if not in_section or '-> cgroup ' not in line:
+                continue
+            device_text, owner_text = line.split('-> cgroup ', 1)
+            try:
+                owner = int(owner_text.strip())
+            except ValueError:
+                continue
+            if owner == int(cgroup_id):
+                reserved.add(device_text.strip())
+        return reserved
+
+    def _reservation_evidence(self, name: str, cgroup_id: int) -> set[str]:
+        return self._reserved_devices_for_owner(name, cgroup_id)
+
     def load_bpf(self) -> bool:
-        """Ensure the native BPF program is loaded for managed devices."""
+        """Ensure the native BPF program is loaded for managed devices.
+
+        A configured protected pool is activated only when no outside identity
+        already holds one of its cards.  The same check runs again after the
+        program is active, closing the check/attach race without killing any
+        pre-existing external workload.
+        """
         major = self._device_major()
+        protected = protection.protected_devices()
         # CPU-only installations have no managed device major; there is nothing
-        # to enforce, so the program is not loaded at all.
+        # to enforce, so the program is not loaded at all.  Invalid configured
+        # protected IDs have already failed in ``protected_devices`` above.
         if major is None:
             return True
+        if protected:
+            protection.verify_protected_pool(
+                protected, phase='加载保护池前',
+                reservation_lookup=self._reservation_evidence,
+            )
         result = self._run_native(*self._policy_arguments(major), 'load')
         if result.returncode != 0:
             raise RuntimeError(f'加载 sandbox BPF 失败: {result.stderr.strip()}')
+        if protected:
+            protection.verify_protected_pool(
+                protected, phase='保护池生效后',
+                reservation_lookup=self._reservation_evidence,
+            )
         return True
 
     def set_allocations_paused(self, paused: bool) -> None:
@@ -482,6 +541,23 @@ class SbxManager:
                     logger.warning('读取容器 %s 失败', ref, exc_info=True)
                     ok = False
                     continue
+                def running() -> bool | None:
+                    reload = getattr(container, 'reload', None)
+                    if callable(reload):
+                        try:
+                            reload()
+                        except Exception:
+                            logger.warning('刷新容器 %s 状态失败', ref, exc_info=True)
+                            return None
+                    state = (getattr(container, 'attrs', None) or {}).get('State') or {}
+                    value = state.get('Running')
+                    return value if isinstance(value, bool) else None
+
+                state = running()
+                if state is False:
+                    # stop_for_idle may have already stopped it; an already
+                    # stopped container is a confirmed empty scope.
+                    continue
                 try:
                     container.kill(signal='SIGKILL')
                 except TypeError:
@@ -492,12 +568,16 @@ class SbxManager:
                     except not_found:
                         continue
                     except Exception:
-                        logger.warning('硬杀容器 %s 失败', ref, exc_info=True)
-                        ok = False
+                        pass
                 except not_found:
                     continue
                 except Exception:
-                    logger.warning('硬杀容器 %s 失败', ref, exc_info=True)
+                    pass
+                # Kill/stop races can return 409 after the container already
+                # stopped.  Re-read authoritative Docker state; only a still
+                # running container is a failure.
+                if running() is not False:
+                    logger.warning('硬杀容器 %s 后仍未确认停止', ref)
                     ok = False
         finally:
             try:

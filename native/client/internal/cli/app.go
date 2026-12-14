@@ -25,7 +25,6 @@ type app struct {
 	out             io.Writer
 	errOut          io.Writer
 	jsonOutput      bool
-	acquiredSandbox string
 	worker          *api.Client
 	getPID          func() int
 	getPPID         func() int
@@ -166,26 +165,24 @@ func (a *app) run(args []string) int {
 			printFields(a.out, outputField{"version", version})
 		}
 		return 0
-	case "acquire", "a":
-		return a.runAcquire(args[1:])
-	case "shell":
-		return a.runShell(args[1:])
+	case "acquire", "a", "shell", "join", "j":
+		return a.runRetiredTerminalCommand(args[0])
 	case "submit", "sub":
 		return a.runSubmit(args[1:])
 	case "release", "r":
-		return a.runRelease(args[1:])
+		return a.runRetiredTerminalCommand(args[0])
 	case "list", "ls":
 		return a.runList(args[1:])
 	case "status", "st":
-		return a.runStatus(args[1:])
+		return a.runRetiredTerminalCommand(args[0])
+	case "devices", "dv":
+		return a.runDevices(args[1:])
 	case "check", "ck":
 		return a.runCheck(args[1:])
 	case "node":
 		return a.runNode(args[1:])
 	case "docker", "dk":
 		return a.runDocker(args[1:])
-	case "join", "j":
-		return a.runJoin(args[1:])
 	case "cancel", "c":
 		return a.runCancel(args[1:])
 	case "tasks", "t":

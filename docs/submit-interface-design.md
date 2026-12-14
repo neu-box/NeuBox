@@ -1,13 +1,16 @@
-# neubox 终端、容器与 submit 接口设计
+# neubox 命令任务、容器与 submit 接口设计
 
 日期：2026-09-27
 
-状态：CLI、Worker 与 runtime 按本文实现；第 7 节的 WebUI 交互留待后续实现。
+状态：命令任务、CLI 与 runtime 按本文实现；交互终端入口（`shell` / `acquire` /
+`join` / `status` / `release`）已按用户要求移除，新工作只通过 `submit` 或
+`POST /tasks`。第 7 节的 WebUI 交互留待后续实现，且不得依赖已移除的终端入口。
 设备授权和 Docker 时序仍需在维护窗口做真机验证。
 
 ## 1. 已确定的接口方向
 
-- 保留 `neubox acquire`，用 `neubox shell` 提供退出即释放的终端体验。
+- 不再保留 `neubox acquire/shell/join/status/release`：持卡工作统一提交为命令任务，
+  任务沙盒随任务结束清理，不为终端或任意 PID 创建授权。
 - 资源参数继续使用 `--device-num`，不引入 `-n` 替代写法。
 - `submit` 接收一条命令或完整脚本。任务以入口命令或脚本退出为结束依据，随后清理资源。
 - 需要借卡的容器通过 `neubox docker run/start/restart` 启动。Docker 业务参数继续透传。
@@ -20,14 +23,15 @@
 
 ## 2. 沙盒、任务与容器的关系
 
-**沙盒持有设备授权；终端会话或任务决定沙盒的生命周期；容器在启动时取得沙盒委托。**
+**沙盒持有设备授权；命令任务决定沙盒的生命周期；容器在启动时取得沙盒委托。**
 
 | 使用方式 | 申请入口 | 执行业务 | 释放时机 |
 | --- | --- | --- | --- |
-| 终端 + Host | `shell` / `acquire` | 在宿主机运行程序 | 退出子 shell / `release` |
-| 终端 + Docker | `shell` / `acquire` | 启动容器，再在其中操作 | 退出子 shell / `release` |
 | Submit + Host | `submit` | 执行命令或脚本 | 入口退出后清理 |
 | Submit + Docker | `submit` | 命令或脚本调用容器包装命令 | 入口退出后清理 |
+
+历史终端会话和沙盒仍可由 Worker 的 legacy release/收尸路径收尾，但不再有新的
+创建入口。
 
 一个任务可以包含多个步骤，也可以启动多个受委托容器。它们共享任务申请的设备，不会各自再获得一份独立配额。
 
@@ -35,67 +39,26 @@
 
 容器授权必须在用户程序首次访问设备之前完成。对于当前 Ascend/CANN 路径，不能指望在 `docker exec` 时补发或更换授权。Docker 的 `run`、停止容器的 `start` 以及停止后重新启动的 `restart` 才是需要管理的启动入口。
 
-## 3. 终端接口
+## 3. 已移除的终端接口
 
-### 3.1 新开一个有资源的 shell
+`neubox shell`、`neubox acquire`、`neubox join`、`neubox status` 和
+`neubox release` 已移除。旧的 `POST /sandbox/acquire` 与 `POST /sandbox/join`
+固定返回 `410 interactive_terminal_removed`，不会排队、分配或改写 PID。
 
-```bash
-neubox shell --device-num 2
-python train.py
-exit
-```
-
-`shell` 排队申请资源，在沙盒内启动子 shell。子 shell 退出后清理沙盒和受委托容器，再返回原来的终端。
-
-### 3.2 让当前 shell 获得资源
+需要交互式操作时，把操作写进命令任务的命令或脚本；任务沙盒由 Worker 创建并随
+任务结束清理。例如：
 
 ```bash
-neubox acquire --device-num 2
-python train.py
-neubox release
-```
-
-`acquire` 保留现有语义，当前 shell 进入沙盒，不额外打开一层 shell。
-
-| 命令 | 用途 |
-| --- | --- |
-| `neubox status` | 查询当前 shell 的沙盒与资源 |
-| `neubox list` | 列出所有用户的活跃任务、申请和沙盒；`--sandboxes` 只看沙盒 |
-| `neubox release` | 释放当前 shell 的沙盒 |
-| `neubox release SANDBOX` | 释放指定沙盒 |
-
-### 3.3 在终端中使用容器
-
-新建容器：
-
-```bash
-neubox shell --device-num 2
+neubox submit --wait --device-num 2 --script - <<'SH'
+set -e
 neubox docker run --rm -it -v /data:/data IMAGE bash
+SH
 ```
 
-启动已有停止容器并进入：
-
-```bash
-neubox shell --device-num 2
-neubox docker start dev
-docker exec -it dev bash
-```
-
-第二个示例要求 `dev` 是可被 runtime 管理的容器，其原启动程序能够保持运行。
-
-| 命令 | 行为 |
-| --- | --- |
-| `neubox docker run ...` | 透传 Docker 参数，启动时绑定当前沙盒 |
-| `neubox docker start CONTAINER` | 启动停止容器，绑定当前沙盒 |
-| `neubox docker restart CONTAINER` | 明确停止运行中的容器，再按当前沙盒重新启动 |
-| `neubox docker status CONTAINER` | 查询容器状态、当前沙盒和授权设备 |
-| `docker exec ...` | 在运行中的容器执行命令，沿用已有授权 |
-| `neubox docker exec ...` | 报错并引导使用原生 exec，说明 exec 不能借卡 |
-| `docker stop CONTAINER` | 停止容器，终端持有的沙盒仍然存在 |
-
-普通 `start` 不自动重启运行中的容器，也不把已经运行视为本次绑定成功。主动中断并换卡使用 `restart`。
-
-沙盒释放时，其委托容器也进入清理流程。退出 `docker exec` 的交互 shell 本身，不等于释放外层 `neubox shell/acquire` 持有的资源。
+`neubox list --sandboxes`、`neubox docker status` 和 `GET /sandbox/status` 仍可用于
+诊断任务沙盒与容器授权。`neubox docker start/restart` 必须在命令任务内运行，
+按当前任务 PID 的 cgroup 借沙盒。已有历史沙盒必要时由 Worker 的 release 路径
+收尾；CLI 不再提供 `release` 子命令。
 
 ## 4. submit 接口与示例
 
@@ -212,7 +175,7 @@ start 启动并确认授权后返回
 | 容器在别的沙盒中运行 | 新任务不能通过 exec 把本次申请的卡交给它 |
 | 容器运行但没有设备授权 | exec 不能补发授权；需要从停止状态重新受管启动 |
 
-新任务不自动停止或接管正在使用的外部容器。需要主动中断并换卡时，在终端显式使用受管 `restart`。
+新任务不自动停止或接管正在使用的外部容器。需要主动中断并换卡时，在命令任务脚本中显式使用受管 `restart`。
 
 本方案不代理原生 Docker，因此也不承诺逐条拦截脚本中的原生 `docker exec`。直接对任务外容器执行 exec，只会使用那个容器原来的授权，并受 Docker 本身的访问权限约束；它不因此成为当前任务的受托容器。当前任务取消时，不应误停那个外部容器。
 
@@ -247,7 +210,7 @@ start 启动并确认授权后返回
   可选的每任务执行超时（HTTP `timeout` 秒 / `submit --timeout`）到点强制终止
   任务进程树和本任务容器；超时记录为 `failed`、退出码 124、`timed_out=true`。
 - 脚本的正常 stdin 不承担交互输入。`--script -` 是提交时读取脚本，脚本内部仍可通过管道或 heredoc 给 `docker exec -i` 等命令提供输入。
-- 需要人交互的终端任务使用 `shell/acquire`，批任务不提供隐含的交互终端。
+- 不提供面向终端的交互沙盒；需要交互步骤时写进 `submit --script` 的命令序列。
 
 ### 5.3 取消与容器去向
 
@@ -274,7 +237,7 @@ Docker 业务参数交由 Docker 自己解释。现有包装命令负责传递�
 
 ### 6.2 启动授权
 
-`neubox docker start` 从自身 PID 所在的沙盒取得委托，不另行申请一份资源。因此它既能用于终端，也能用于任务脚本。
+`neubox docker start` 从自身 PID 所在的任务沙盒取得委托，不另行申请一份资源；因此它必须运行在 `submit` 的任务脚本/命令中。
 
 目标契约要求：
 
@@ -381,10 +344,10 @@ neubox docker help
 | `cancel` | 取消任务并触发清理 |
 | `result` | 查询状态、业务退出码及失败原因 |
 
-neubox 自身元数据采用顶格、对齐的两列输出，不加标题或 `next`。业务日志和原生 Docker 输出保留原样。`status` 与 `acquire` 使用一致的资源字段，例如：
+neubox 自身元数据采用顶格、对齐的两列输出，不加标题或 `next`。业务日志和原生 Docker 输出保留原样。任务/历史沙盒诊断使用一致的资源字段，例如：
 
 ```text
-sandbox : sbx_yuxd_199460.slice
+sandbox : sbx_yuxd_task-199460.slice
 devices : 0, 1
 cpu     : unlimited
 memory  : unlimited

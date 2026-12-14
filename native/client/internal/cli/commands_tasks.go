@@ -270,6 +270,7 @@ func (a *app) runList(args []string) int {
 		} else {
 			item = append(item, taskResourceFields(task)...)
 			item = append(item, taskTimeoutFields(task)...)
+			item = append(item, taskIdleFields(task)...)
 		}
 		printFields(a.out, item...)
 	}
@@ -404,6 +405,15 @@ type taskResult struct {
 	Error      any  `json:"error"`
 }
 
+type idleWatchdog struct {
+	Phase               string   `json:"phase"`
+	ObservedIdleSeconds *float64 `json:"observed_idle_seconds"`
+	RemainingSeconds    *float64 `json:"remaining_seconds"`
+	TimeoutSeconds      *float64 `json:"timeout_seconds"`
+	WarningSeconds      *float64 `json:"warning_seconds"`
+	Reason              string   `json:"reason"`
+}
+
 type taskResultResponse struct {
 	TaskID                  string         `json:"task_id"`
 	Kind                    string         `json:"kind"`
@@ -426,6 +436,7 @@ type taskResultResponse struct {
 	EffectiveTimeoutSeconds *float64       `json:"effective_timeout_seconds"`
 	ExecutionStartedAt      *float64       `json:"execution_started_at"`
 	DeadlineAt              *float64       `json:"deadline_at"`
+	IdleWatchdog            *idleWatchdog  `json:"idle_watchdog"`
 	Result                  *taskResult    `json:"result"`
 }
 
@@ -489,6 +500,7 @@ func (a *app) runResult(args []string) int {
 	)
 	fields = append(fields, taskResourceFields(response)...)
 	fields = append(fields, taskTimeoutFields(response)...)
+	fields = append(fields, taskIdleFields(response)...)
 	timestamp := response.FinishedAt
 	if timestamp == nil {
 		timestamp = response.CreatedAt
@@ -518,6 +530,33 @@ func taskTimeoutFields(task taskResultResponse) []outputField {
 	if task.EffectiveTimeoutSeconds != nil &&
 		(task.TimeoutSeconds == nil || *task.EffectiveTimeoutSeconds != *task.TimeoutSeconds) {
 		fields = append(fields, outputField{"effective_timeout", formatTimeoutSeconds(*task.EffectiveTimeoutSeconds)})
+	}
+	return fields
+}
+
+func taskIdleFields(task taskResultResponse) []outputField {
+	watchdog := task.IdleWatchdog
+	if watchdog == nil {
+		return nil
+	}
+	switch watchdog.Phase {
+	case "idle", "warning", "terminating", "unknown":
+	default:
+		return nil
+	}
+	fields := []outputField{{"idle", watchdog.Phase}}
+	if watchdog.ObservedIdleSeconds != nil {
+		fields = append(fields, outputField{
+			"idle_for", formatTimeoutSeconds(*watchdog.ObservedIdleSeconds),
+		})
+	}
+	if watchdog.RemainingSeconds != nil {
+		fields = append(fields, outputField{
+			"idle_remaining", formatTimeoutSeconds(*watchdog.RemainingSeconds),
+		})
+	}
+	if watchdog.Reason != "" {
+		fields = append(fields, outputField{"idle_reason", watchdog.Reason})
 	}
 	return fields
 }

@@ -210,11 +210,7 @@ def test_submit_script_starts_stopped_container_and_preserves_it(
 
     # start 只接管已有 sandbox_cgroup annotation 的受管容器。用真实临时沙盒
     # 给原生 docker create 配置 annotation，释放它以后再让任务重新借卡。
-    preparer = single_card.spawn_sleeper(180)
-    with single_card.sandbox(
-        single_card.acquire_payload(preparer.pid, device_ids=[device]),
-    ) as prepared:
-        old_sandbox = prepared["sandbox_name"]
+    with single_card.task_sandbox(device_ids=[device]) as old_sandbox:
         created = single_card.docker(
             "create", "--name", name,
             "--annotation", f"sandbox_cgroup={old_sandbox}",

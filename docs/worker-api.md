@@ -21,15 +21,15 @@ Neu Box `0.5.0`。Worker 默认监听 `http://<worker-host>:59075`，所有接�
 | `GET` | `/tasks/<task_id>` | 查询任务状态和退出结果 |
 | `GET` | `/tasks/<task_id>/log` | 读取实时任务日志 |
 | `DELETE` | `/tasks` | 删除或取消任务 |
-| `POST` | `/sandbox/acquire` | 为现有进程排队申请终端沙盒 |
-| `GET` | `/sandbox/acquire/<acquire_id>` | 查询终端沙盒申请 |
+| `POST` | `/sandbox/acquire` | 已移除；固定 `410 interactive_terminal_removed` |
+| `GET` | `/sandbox/acquire/<acquire_id>` | 查询历史终端沙盒申请（不新建） |
 | `POST` | `/container/register` | 容器归属登记（由节点 OCI runtime hook 调用，非用户接口） |
 | `POST` | `/container/intent` | 登记 start 借条（由 `neubox docker start/restart` 调用） |
 | `GET` | `/container/intent` | 查询借条有没有被认领（`neubox docker start/restart` 用它确认） |
-| `POST` | `/sandbox/release` | 销毁终端沙盒，释放设备 |
-| `POST` | `/sandbox/join` | 将 Host PID 加入已有沙盒 |
-| `GET` | `/sandbox/status` | 按 Host PID 或已登记容器查询沙盒 |
-| `GET` | `/sandbox/list` | 查询终端沙盒 |
+| `POST` | `/sandbox/release` | 释放已有沙盒（历史/遗留清理，不创建新沙盒） |
+| `POST` | `/sandbox/join` | 已移除；固定 `410 interactive_terminal_removed` |
+| `GET` | `/sandbox/status` | 按 PID 或已登记容器查询任务沙盒 |
+| `GET` | `/sandbox/list` | 查询沙盒诊断信息 |
 
 ## 接入前须知
 
@@ -38,8 +38,11 @@ Neu Box `0.5.0`。Worker 默认监听 `http://<worker-host>:59075`，所有接�
   可以指定 Worker 宿主机上任意已存在的用户。
 - 直接调用 Worker 时不传 `node_id`。`node_id` 是 WebUI 转发请求时使用的字段，
   不属于 Worker API。
-- 命令任务使用 `/tasks` 资源接口并持久化；终端沙盒使用 `/sandbox/*`。
-  两种申请共用 Worker 调度队列，避免绕过已经排队的任务抢占设备。
+- 命令任务使用 `/tasks` 资源接口并持久化；新的持卡工作只能通过 `POST /tasks`
+  提交。面向终端的 `POST /sandbox/acquire` 与 `POST /sandbox/join` 已移除，
+  固定返回 `410 interactive_terminal_removed`，不会排入队列或改动 PID。
+- `/sandbox/status`、`/sandbox/list` 和 `/sandbox/release` 保留用于命令任务
+  Docker 路径、诊断与历史沙盒收尾；它们不创建新的终端授权。
 - 当前没有 API 版本前缀、幂等键、回调或 Webhook。接入方应记录 `task_id` 并
   轮询结果；不要在响应不确定时盲目重试提交，否则可能产生重复任务。
 
@@ -162,6 +165,13 @@ curl --noproxy '*' -sS \
 节点配置。计时从**任务真正开始执行**时开始，不包含排队等待、HTTP 请求超时、节点
 维护等待或 Docker API 超时；实际看门狗使用单调时钟。
 
+`timeout` 是**总执行硬上限**，不是 GPU 空闲阈值。它不替代、也不豁免默认启用的
+持卡任务持续空闲回收（默认所有已分配卡连续 900 秒低利用率即终止），也不豁免
+节点管理员上限。请预留足够时间并在长任务中主动保存检查点；硬终止后未保存的结果
+或检查点可能丢失。显式有限时限只在当前试探窗口与空闲设备允许时可能让后续任务
+提前执行/回填，不保证启动顺序、不抢占，也不会自动设置 `priority=1` 或绕过已有
+高优先级/设备约束；需要优先级请显式提交 `priority`。
+
 到点后 Worker 执行硬终止：
 
 - Host 任务：向任务自己的 cgroup 写 `cgroup.kill`；不可用时对 cgroup 内 PID
@@ -184,6 +194,50 @@ Worker 重启不会恢复运行中的任务：排队任务重新入队，重启�
 为失败；持久化的执行开始/截止时间仅用于结果和排障，不重建后台看门狗。升级前遗留
 的 queued 行若没有生效超时元数据，恢复时会用请求值 + 当前节点上限计算并持久化一次；
 已经是新格式的行不会被后续配置变更刷新。
+
+### 持续空闲回收（节点策略，默认启用）
+
+持有至少一张已分配加速卡、并且已经实际开始执行的 NeuBox 命令任务（Host 或 Docker）
+受节点持续空闲回收约束。默认 `NEU_BOX_TASK_IDLE_TIMEOUT=900` 秒、
+`NEU_BOX_TASK_IDLE_WARMUP=600` 秒、`NEU_BOX_TASK_IDLE_SAMPLE_INTERVAL=30` 秒、
+`NEU_BOX_TASK_IDLE_WARNING=300` 秒、`NEU_BOX_TASK_IDLE_UTILIZATION_THRESHOLD=1.0`%。
+管理员设置 timeout `0` 才在节点范围关闭；客户端没有每任务豁免参数。
+
+Worker 后台每轮做一次新鲜的有界厂商采集，供所有合格任务复用；不依赖本 API 被轮询，
+也不读 WebUI 遥测缓存。预热从任务真正开始执行算，排队和派发准备不算。预热后的
+第一个有效低利用率样本才启动空闲计时，不回填更早时间。多卡任务必须所有分配卡都有
+已知、可信且 `<=` 阈值的利用率才推进；任一张已知高于阈值即重置。未知/不可用/过期
+指标、采样或评估异常、映射不确定、重复/缺失卡、卡身份变化或过长采样间隔都会清空
+累计空闲/警告并从新的观察开始。Worker 重启不继承旧计时，也不新增表或迁移。
+
+运行中任务的 `GET /tasks` 与 `GET /tasks/<task_id>` 响应可带只读
+`idle_watchdog` 对象（老客户端忽略即可）：
+
+```json
+"idle_watchdog": {
+  "phase": "warning",
+  "observed_idle_seconds": 604.2,
+  "remaining_seconds": 295.8,
+  "warmup_remaining_seconds": 0,
+  "timeout_seconds": 900,
+  "warning_seconds": 300,
+  "sample_interval_seconds": 30,
+  "utilization_threshold_percent": 1.0,
+  "last_observation_at": 1786740604.2,
+  "idle_since_at": 1786740000.2,
+  "expires_at": 1786740900.2,
+  "reason": "idle_warning"
+}
+```
+
+`phase` 可能是 `warmup`、`active`、`idle`、`warning`、`unknown`、`terminating`。
+`GET /status` 的 `maintenance.idle_watchdog` 另外给出节点策略是否启用及各项配置值。
+这只是低利用率回收策略，不能据此断言进程已死。到期时复用既有任务 scope 硬终止和
+已登记容器清理路径；终态为 `failed`、`returncode=124`、`timed_out=true`、
+`error="idle_timeout"`（清理或硬杀未确认时可能追加
+`;sandbox_cleanup_failed` / `;hard_kill_failed`），与 `execution_timeout` 及
+`cancelled` 区分。不能确认清理时保留 sandbox/设备预留给现有 reaper 重试。总执行
+时限仍然是独立的硬截止；已到达总时限时不会让空闲回收覆盖 `execution_timeout`。
 
 设备节点的 major 不是 API 常量。Worker 根据 `NEU_BOX_DEVICE_FILTER` 匹配本机
 实际设备节点，并通过 `stat(2)` 取得设备号。调用方应优先只传 minor；若传
@@ -339,10 +393,11 @@ curl --noproxy '*' -sS "$WORKER/tasks"
 }
 ```
 
-`queue` 是**统一队列视图**：命令任务 + acquire 会话，两类条目都在里面，靠
-`kind`（`task` / `acquire`）区分。顺序是"在跑的"（任务的 `running`、会话的
-`active`）→"排队中的"（任务的 `queued`、会话的 `queued`/`allocating`，两类一起
-按优先级降序、提交时间升序编号 `position`/`eta`）→ 最近结束的（两类各取最近
+`queue` 是**统一队列视图**：命令任务 + 历史 acquire 会话，两类条目都在里面，靠
+`kind`（`task` / `acquire`）区分。新的 acquire 已经不能创建；`acquire` 条目
+用于查看/收尾旧会话。顺序是"在跑的"（任务的 `running`、历史会话的 `active`）→
+"排队中的"（任务的 `queued`、历史会话的 `queued`/`allocating`，两类一起按优先级
+降序、提交时间升序编号 `position`/`eta`）→ 最近结束的（两类各取最近
 `NEU_BOX_COMMAND_QUEUE_RECENT` 条，按结束时间倒序合并）。
 
 可用 `?kind=task|acquire`、`?state=<状态>` 过滤。任务条目沿用原来的字段（另加
@@ -353,7 +408,7 @@ curl --noproxy '*' -sS "$WORKER/tasks"
 以前 acquire 根本不在这个列表里（排队中的会话甚至没有列表接口）。
 
 `queue` 包含所有用户的 running、queued 任务以及最近 completed/failed 任务，不含
-日志和退出结果。`total_pending` 统计排队中的 task 和 acquire，不包含 running。
+日志和退出结果。`total_pending` 统计排队中的 task 和历史 acquire，不包含 running。
 
 `eta` 的单位是分钟，只在 queued 任务上计算；它是前方排队任务 `est_time` 的
 简单累加，不包含正在运行任务的剩余时间，因此只能用于展示，不能作为调度保证。
@@ -361,7 +416,7 @@ curl --noproxy '*' -sS "$WORKER/tasks"
 排队顺序按 `priority` 降序、`created_at` 升序排列。当前优先级为 0=普通、
 1=赶论文，同优先级内按提交时间 FIFO；`position` 保留原有全局数字排位，
 `queue_position` 给出 `{ "priority": 1, "rank": 2 }`，其中 rank 从 1 开始，
-**任务和 acquire 会话一起编号**。新客户端将其显示为
+**任务和历史 acquire 会话一起编号**。新客户端将其显示为
 `position: priority 1, rank 2`。
 
 调度先选择可运行的高优先级条目。高优先级等待指定卡时，这些卡为它保留；
@@ -497,7 +552,7 @@ curl --noproxy '*' -sS \
 - **completed / failed / cancelled：删除**记录与对应日志（这才是真正的"删除"）；
 - `deleted` 表示本次请求处理的 ID 数量，不应被用来证明每个 ID 原来都存在。
 
-### 取消单个条目（任务或 acquire 会话）
+### 取消单个条目（任务或历史 acquire 会话）
 
 ```http
 DELETE /tasks/<id>?kind=task|acquire
@@ -508,7 +563,7 @@ Content-Type: application/json
 # 取消一个还在排队的命令任务
 curl --noproxy '*' -sS -X DELETE "$WORKER/tasks/7c65d5ac21f4?kind=task"
 
-# 取消一个 acquire 会话：还没拿到卡就摘出队列，已经拿到卡就就地释放
+# 历史 acquire 会话收尾：还没拿到卡就摘出队列，已经拿到卡就就地释放
 curl --noproxy '*' -sS -X DELETE \
   -H 'Content-Type: application/json' \
   -d '{"host_pid": 12345}' \
@@ -521,16 +576,16 @@ curl --noproxy '*' -sS -X DELETE \
 |---|---|
 | `cancelled` | 排队中的条目被摘出队列（任务留痕 `cancelled`；会话账本写 `cancelled`），永远不会被执行 |
 | `cancelling` | 运行中的任务已发取消信号，终态由执行体落成 `cancelled` |
-| `released` | acquire 已经拿到卡：**在同一个调用里**完成释放（归还借出的进程、收掉长出来的进程与容器、还卡），响应里带 `sandbox_name` |
+| `released` | 历史 acquire 已经拿到卡：**在同一个调用里**完成释放（归还借出的进程、收掉长出来的进程与容器、还卡），响应里带 `sandbox_name` |
 | `deleted` | 该任务已经是终态，按"删除"处理（记录与日志删除） |
 
 id 既不在队列里也不在运行中 → `404`；`kind` 不是 task/acquire 或 `host_pid`
 不是整数 → `400`。重复取消天然幂等（第二次得到 404）。
 
-`host_pid` 只有 acquire 用得上，而且只在"已经拿到卡"时起作用：调用方可能是被借
-出去的 shell 的**子进程**（`neubox acquire` 阻塞期间按下 Ctrl-C 的 neubox 就是
-这样，cgroup 成员身份随 fork 继承），Worker 会先把它搬回父进程的 origin 再销毁
-沙盒 —— 否则它会被这次释放的 `cgroup.kill` 一起带走。
+`host_pid` 只有历史 acquire 会话用得上，而且只在"已经拿到卡"时起作用：旧版
+`neubox acquire` 阻塞期间按下 Ctrl-C 的 neubox 可能是被借出去的 shell 的**子
+进程**（cgroup 成员身份随 fork 继承），Worker 会先把它搬回父进程的 origin 再销毁
+沙盒 —— 否则它会被这次释放的 `cgroup.kill` 一起带走。新客户端不再产生这种会话。
 
 ## 队列行为
 
@@ -629,12 +684,112 @@ GET /status
     },
     "quiet": false
   },
+  "device_telemetry": {
+    "available": true,
+    "reason": null,
+    "vendor": "nvidia",
+    "collected_at": 1786740000.5,
+    "age_seconds": 0.2,
+    "stale": false,
+    "reservations_known": true,
+    "protected_pool_known": true,
+    "protected_devices": [0, 1],
+    "devices": [
+      {
+        "minor": 0,
+        "path": "/dev/nvidia0",
+        "device": "195:0",
+        "vendor": "nvidia",
+        "pci_bus_id": "3b:00.0",
+        "uuid": "GPU-...",
+        "numa_node": 0,
+        "protected": true,
+        "protected_idle": false,
+        "npu_id": null,
+        "chip_id": null,
+        "vendor_visible": true,
+        "busy": true,
+        "scheduler_free": false,
+        "memory_total_mb": 24576,
+        "memory_used_mb": 1024,
+        "memory_used_percent": 4.2,
+        "utilization_percent": 37,
+        "metrics_available": true,
+        "mapping_certain": true,
+        "identity_ambiguous": false,
+        "processes_known": true,
+        "processes_coverage": "compute",
+        "processes": [
+          {"pid": 1234, "uid": 1000, "user": "alice", "name": "python",
+           "alive": true, "memory_mb": 512}
+        ],
+        "users": ["alice"],
+        "reservations": [
+          {"sandbox": "sbx_alice_task-1.slice", "owner": "alice",
+           "kind": "task", "task_id": "task-1", "created_at": 1786739000.1,
+           "devices": ["195:0"]}
+        ],
+        "reservations_known": true
+      }
+    ]
+  },
   "api_version": 2
 }
 ```
 
 内存单位是字节；`idle_cpu` 是百分比；`dev_status` 中 `0` 表示空闲，`1` 表示
 忙碌，JSON 对象中的设备号键为字符串。
+
+`dev_status` 现在是**展示口径**：由缓存的 `device_telemetry` 加当次数据库分配记录
+派生。厂商脚本失败、缓存过期/未知或预留读不到时，对应卡一律报 `1`（忙），保持
+原有整数字段形状。真正的分配准入仍在调度器内部每次干净重采
+`devices.external_busy()`；`device_telemetry`/`dev_status` 的缓存不会放松准入。
+因此 `idle_devices` 适合展示和选卡提示，不应作为调度正确性的唯一证据。
+
+`device_telemetry` 是附加的可选字段，旧客户端可以忽略：
+
+- `memory_used_mb / memory_total_mb / memory_used_percent` 是显存占用，
+  与 `utilization_percent`（NVIDIA `utilization.gpu` / 昇腾 `AICore%`）是两件事；
+  任一字段未知时为 `null`，不会用 `0` 或“空闲”代替。越界/错位数据也按未知处理。
+- `busy` 是厂商侧忙闲，`scheduler_free` 还叠加 NeuBox 预留；二者都不确定时为 `null`。
+  `reservations` 是 NeuBox 沙盒/任务预留人，`processes` 是宿主机实际进程，
+  `users` 只是进程里能解析出的 Linux 账户，三者不合并。
+- `numa_node` 是通用 sysfs（缺失时可用厂商 `pci_bus_id` fallback）解析出的真实
+  NUMA 节点；未知或 `-1` 为 `null`，不会被当成节点 0。
+- `protected` 表示这张卡属于 `NEU_BOX_PROTECTED_DEVICES` 固定保护池；
+  `protected_idle` 区分“保护池空闲卡”（true）与“保护池但已分配/忙”（false），
+  未知为 `null`。池成员身份本身不是占用，不减少 `idle_devices`，也不改变
+  `scheduler_free`。顶层 `protected_devices` / `protected_pool_known` 给出配置
+  清单与是否读取成功；旧 Worker 不返回这些字段。
+- 进程账户/名称来自 `/proc/<pid>/status` 的真实 UID；PID 已退出或不可读时保留
+  `pid`，`alive=false` 或 `user/name=null`。不采集完整命令行或环境变量。
+- `processes_known=false` 表示进程表未查询/查询失败/卡被隔离，**不表示没有用户**；
+  `processes_coverage` 说明覆盖范围：NVIDIA 目前是 `compute`
+  （`--query-compute-apps`，不含纯图形进程），昇腾是 `process-table`。
+- `mapping_certain=false`（例如昇腾多芯片共用 Bus-Id）或
+  `identity_ambiguous=true`（重复/矛盾 ID）时，该行的显存/进程/忙闲不参与可信
+  读数，页面会提示卡号映射待确认。
+
+### 设备明细
+
+```http
+GET /devices
+GET /devices?refresh=1
+```
+
+返回与上面 `device_telemetry` 相同的对象。默认读缓存（TTL 8 秒，单飞采集，脚本
+单次上限由 `NEU_BOX_TELEMETRY_SCRIPT_TIMEOUT` 配置，范围为 1–30 秒；NVIDIA
+profile 为 10 秒，Ascend 为 3 秒），不会每个 HTTP 请求都启动厂商工具；`refresh=1` 供管理员/CLI 显式
+同步刷新。`collected_at` 是 Unix 秒，`age_seconds`/`stale` 给出新鲜度。
+
+设备脚本默认只输出旧的 `total/idle/busy_ids`（分配路径每次仍干净重采，且不多跑
+进程查询）。遥测采集时通过环境变量 `NEU_BOX_DEVICE_INFO_DETAILS=1` 请求明细，
+argv 始终只有脚本路径；分配路径显式设 `0`，不会被父进程环境意外打开。随包脚本
+也支持手动 `--details`。只接受无参数调用的旧自定义脚本可以忽略该环境变量：此时
+`devices` 明细为空、每卡指标显示 Unknown，但旧 `total/idle/busy_ids` 仍可用于
+展示与状态计数，分配不受影响。NVIDIA 用 procfs
+`Device Minor` + PCI/UUID 做稳定身份，不拿 `nvidia-smi` 的显示序号当 `/dev`
+minor；昇腾使用厂商表中的 NPU ID/Chip ID/Bus-Id，多芯片映射不确定时显式标未知。
 
 `maintenance` 是队列的维护快照：`pending_*` / `running_*` 分别是排队中和运行中
 的任务与 acquire 数量，`dispatching` 是正在调度中的请求数，`sandbox_lifecycle`
@@ -653,8 +808,9 @@ POST /maintenance/resume
 
 pause/resume 只接受 loopback 请求，只设置暂停状态并返回，不等待任务结束，也不
 停服、备份或清理 BPF。pause 不清空 tasks 的 pending 队列，不中断已经运行的任务，
-但会取消仍在排队的 acquire（以 `worker_paused` 失败结束，恢复后需重新申请）；
-`POST /tasks` 和 `POST /sandbox/acquire` 均拒绝新建请求，返回 `503 worker_paused`。
+但会取消仍在排队的历史 acquire 会话（以 `worker_paused` 失败结束）；
+`POST /tasks` 在暂停时拒绝新建请求并返回 `503 worker_paused`。已移除的
+`POST /sandbox/acquire` 始终返回 `410 interactive_terminal_removed`。
 显式调用过 `POST /maintenance/pause` 后，`POST /maintenance/resume` 返回
 `409 maintenance_in_progress`，直到 Worker 重启。
 
@@ -678,57 +834,37 @@ resume 删除该标记并恢复调度。直接以 root 调用 `neubox node sandb
 日常升级不需要逐条执行这些命令：`neubox node update <package.rpm>` 会按
 暂停 → 安装或重装 → 新程序 setup + 健康检查 的顺序完成。
 
-## 终端沙盒 API
+## 沙盒诊断与历史清理 API
 
-这些接口用于把已经存在的进程加入设备沙盒。`acquire` 与命令任务共用调度队列，
-第三方任务调度系统一般只需使用 `/tasks`。
+新的持卡工作只能提交 `POST /tasks`。下面这些接口不再创建终端授权：
+`POST /sandbox/acquire` 与 `POST /sandbox/join` 固定返回
+`410 interactive_terminal_removed`；`GET /sandbox/acquire/<acquire_id>`、
+`GET /sandbox/status`、`GET /sandbox/list` 只读；`POST /sandbox/release`
+只释放已有沙盒，供历史会话和任务清理使用。
 
-### 申请终端沙盒
+### 已移除：申请终端沙盒与加入沙盒
 
 ```http
 POST /sandbox/acquire
+POST /sandbox/join
 ```
 
-Host 进程（`pid` 是宿主机 PID）：
+两个入口在解析请求体之前就拒绝，任何负载（包括畸形 JSON）都返回 HTTP `410`：
 
 ```json
 {
-  "username": "yuxd",
-  "pid": 45678,
-  "device_num": 1,
-  "device_ids": [],
-  "cpu": 4,
-  "memory": 8,
-  "mem_unit": "GB",
-  "priority": 0
+  "code": "interactive_terminal_removed",
+  "error": "交互终端沙盒入口已移除……请在 Worker 节点提交命令任务：neubox submit ..."
 }
 ```
 
-`priority` 可选，语义与 `POST /tasks` 完全一致：取值 `0`（普通）或 `1`（赶论文），
-默认 `0`，数值越大越先拿设备；超范围或非整数返回 `400`。acquire 与命令任务**共用
-同一个调度队列**（同一个优先级顺序），只是抢到设备之后一个去 join 已有 PID、一个
-去起新进程。
+它们不会写入队列、创建沙盒、修改 cgroup/BPF 或搬动 PID。旧客户端和 WebUI 应改为
+`POST /tasks`；本仓库不提供替代的交互式终端 API。
 
-`pid` 必须是宿主机 PID，并校验它属于 `username`。容器不走 `acquire`：容器本身
-不持有授权，也不搬进沙盒 cgroup，由节点级 OCI runtime hook 在启动时登记归属
-（见 `/container/register`）。
+历史 acquire 申请仍可用 `GET /sandbox/acquire/<acquire_id>` 查询；查询完成时会消费
+一次内存结果，但不会创建新授权。没有历史记录的 ID 返回 `404`。
 
-成功返回 HTTP `201`：
-
-```json
-{
-  "sandbox_name": "sbx_yuxd_45678.slice",
-  "devices": ["<actual-major>:0"],
-  "message": "PID 45678 已加入沙盒 sbx_yuxd_45678.slice，独占设备 ['<actual-major>:0']"
-}
-```
-
-资源不足时请求留在 Worker 调度队列中，接口立即返回 `202` 和 `acquire_id`，调用方
-轮询 `GET /sandbox/acquire/<acquire_id>`；分配成功并把 PID 加入沙盒后返回 `201`。
-Worker 已暂停时返回 `503 worker_paused`。目标 PID 已在终端沙盒时返回 `409`，调用方
-必须先显式 release，Worker 不会隐式销毁旧沙盒。
-
-### 释放终端沙盒
+### 释放已有沙盒
 
 ```http
 POST /sandbox/release
@@ -738,13 +874,13 @@ POST /sandbox/release
 {"sandbox_name":"sbx_yuxd_45678.slice"}
 ```
 
-`release` 只接收沙盒名，销毁整个沙盒：归还 acquire 借出去的那个终端、收掉沙盒
-里长出来的进程，并**停掉**挂靠的容器（撤登记 → `docker stop` → 等容器真的退出 →
+`release` 只接收沙盒名，销毁整个沙盒：归还历史 acquire 借出去的那个终端（若有
+origin 记录）、收掉沙盒里长出来的进程，并**停掉**挂靠的容器（撤登记 → `docker stop` → 等容器真的退出 →
 放 pin）。**只停不删** —— 删容器会连可写层一起销毁，用户可能还要 commit / cp
 出来；容器留着，下次 `docker start` 重新走 hook，登记被拒就起不来。是否涉及容器
 由 Worker 在内部判断，调用方不需要报容器。
 
-acquire 会话在 Worker 侧有一份**账本**（`sessions` 表）：`queued` → `allocating`
+历史 acquire 会话在 Worker 侧有一份**账本**（`sessions` 表）：`queued` → `allocating`
 → `active` → `released`，旁路 `cancelled`（客户端取消 / 停机维护批量取消）与
 `failed`（校验或 join 失败，`code` 说明原因）。中间态照记，但**运行时逻辑不依赖
 它** —— 调度看的是内存队列与沙盒的实际状态；进程异常退出后只做"修表"：把没有
@@ -753,31 +889,13 @@ acquire 会话在 Worker 侧有一份**账本**（`sessions` 表）：`queued` �
 `GET /tasks?kind=acquire` 查询（含历史）。
 
 可选的 `host_pid` 是**调用方自己的 PID**（`{"sandbox_name":"…","host_pid":45678}`）：
-调用方可能是被借出去的那个 shell 的**子进程**（`neubox release` 就是这样，
-cgroup 成员身份随 fork 继承），而销毁的最后一步是 `cgroup.kill` —— 不先把它
-搬出去，它会跟着自己这次 release 一起被杀（表现为 `zsh: killed`、退出码 137）。
+调用方可能是旧版被借出去的那个 shell 的**子进程**（cgroup 成员身份随 fork
+继承），而销毁的最后一步是 `cgroup.kill` —— 不先把它搬出去，它会跟着自己这次
+release 一起被杀（表现为 `zsh: killed`、退出码 137）。
 给了 `host_pid` 时 Worker 会在销毁前把它搬回**它父进程的 origin**（也就是被借
 进程原来的 cgroup），只搬它自己：它的子树与"沙盒里长出来的进程"照旧随沙盒
 一起收掉。搬不动（不在本沙盒、父进程没有 origin）不算错误，不影响 release
 本身的语义。
-
-### 加入已有沙盒
-
-```http
-POST /sandbox/join
-```
-
-把 host PID 写进沙盒 cgroup：
-
-```json
-{
-  "username": "yuxd",
-  "pid": 45678,
-  "sandbox_name": "sbx_yuxd_12345.slice"
-}
-```
-
-要求 PID 属于 `username`，并且沙盒名称中的 owner 与 `username` 相同。
 
 ### 登记容器归属（runtime hook 专用）
 
@@ -975,14 +1093,15 @@ Worker SQLite 记录；查询接口不会自动删除记录。
 
 | 状态码 | 含义 |
 |---:|---|
-| `200` | 查询、释放、删除或加入成功 |
-| `201` | 终端沙盒创建成功，或容器归属登记成功 |
-| `202` | 命令任务成功入队，或终端沙盒申请进入队列 |
+| `200` | 查询、释放或删除成功 |
+| `201` | 容器归属登记成功（或历史 acquire 结果） |
+| `202` | 命令任务成功入队（或历史 acquire 仍在排队） |
 | `400` | JSON 字段缺失、类型错误或目标参数不合法 |
-| `403` | Host PID 与用户名不匹配，或沙盒 owner 不匹配 |
+| `403` | 任务执行用户不合法，或维护接口非本机访问 |
 | `404` | 任务不存在，或沙盒名对不上（`sandbox_not_found`） |
-| `409` | PID 已加入其他沙盒、沙盒正在销毁，或容器身份冲突 |
-| `500` | cgroup、进程迁移、日志读取或沙盒销毁失败 |
+| `409` | 沙盒正在销毁、容器身份冲突或历史会话状态冲突 |
+| `410` | 交互终端入口已移除（`interactive_terminal_removed`） |
+| `500` | cgroup、日志读取或沙盒销毁失败 |
 | `503` | Worker 处于暂停维护，或 Docker 服务不可用 |
 
 对于 `POST /tasks`，HTTP `202` 只代表成功入队。执行阶段的非零退出码、超时、

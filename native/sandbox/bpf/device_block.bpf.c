@@ -132,6 +132,15 @@ struct {
     __type(value, __u8);
 } reserved_majors SEC(".maps");
 
+// 长期保护池: key=(major,minor) → value=1。它不是动态预留，不写 owner，
+// 释放沙盒也绝不删除这里；只有维护窗口重新加载才改变它。
+struct {
+    __uint(type, BPF_MAP_TYPE_HASH);
+    __uint(max_entries, 256);
+    __type(key, struct dev_key);
+    __type(value, __u8);
+} protected_devices SEC(".maps");
+
 // 容器归属表: key=容器 init 的 mount namespace inum → value=委托方沙盒 cgroup_id
 // 由 native CLI 在容器放行之前写入（bind-container），容器退出时删除。
 // 容器不持有授权，它只是受托方: 沙盒结束即失去这条记录。
@@ -235,6 +244,7 @@ int device_reserve(struct bpf_cgroup_dev_ctx* ctx) {
     int host_exact_reserved = 0;
     int host_exact_owner_matches = 0;
     int host_major_reserved = 0;
+    int host_protected = 0;
     int root_exempt = 0;
 
     if (is_container) {
@@ -259,10 +269,14 @@ int device_reserve(struct bpf_cgroup_dev_ctx* ctx) {
         struct cg_major_key mk = {.cgid = my_cgid, .major = ctx->major, .__pad = 0};
         __u8* has_major = bpf_map_lookup_elem(&reserved_majors, &mk);
         host_major_reserved = has_major && *has_major;
+        __u8* protected_device =
+            bpf_map_lookup_elem(&protected_devices, &exact_key);
+        host_protected = protected_device && *protected_device;
     }
 
     return nb_device_access_decision(1, 1, 0, is_container,
                                      container_registered, container_owner_matches,
                                      root_exempt, host_exact_reserved,
-                                     host_exact_owner_matches, host_major_reserved);
+                                     host_exact_owner_matches, host_protected,
+                                     host_major_reserved);
 }

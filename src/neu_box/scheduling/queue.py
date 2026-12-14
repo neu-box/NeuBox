@@ -37,7 +37,7 @@ from neu_box.storage import (
 )
 from neu_box.runtime import devices
 from neu_box.runtime.sandbox import SandboxAllocationPaused, SbxManager
-from neu_box.scheduling import entries, resources, tasks as task_shape
+from neu_box.scheduling import entries, idle as idle_watchdog, resources, tasks as task_shape
 from neu_box.scheduling import sessions as session_shape
 from neu_box.scheduling.scheduler import SchedulerMixin
 from neu_box.scheduling.sessions import AcquireFailure, AcquireRequest
@@ -106,6 +106,14 @@ class TaskQueue(SchedulerMixin):
         self._loop: asyncio.AbstractEventLoop | None = None
         self._wake: asyncio.Event | None = None
         self._db = Database.get_instance()
+        # Node-wide sustained-idle policy is read once per Worker process.
+        # Invalid configuration fails startup; it is never treated as disabled.
+        self._idle_policy = idle_watchdog.IdlePolicy.from_env()
+        self._idle_trackers: dict[str, idle_watchdog.IdleTracker] = {}
+        self._idle_sample_fn = idle_watchdog.collect_utilization_sample
+        self._idle_clock = time.monotonic
+        self._idle_watchdog_task: asyncio.Task | None = None
+        self._idle_expiry_tasks: dict[str, asyncio.Task] = {}
         # Validate scheduling window configuration at start-up; an invalid env
         # value must stop the Worker instead of killing the scheduler thread.
         self._trial_window = TrialWindow(WindowConfig.from_env())
@@ -543,6 +551,7 @@ class TaskQueue(SchedulerMixin):
             task['_execution_started_mono'] = monotonic_start
             task['_execution_started_at'] = wall_start
             task['deadline_at'] = deadline
+            self._idle_track_started_locked(task, monotonic_start)
         try:
             self._db.update_task_execution_start(
                 task['task_id'], wall_start, deadline,
@@ -554,6 +563,444 @@ class TaskQueue(SchedulerMixin):
                     f'保存任务执行开始时间失败: {exc}'
                 )
         return monotonic_start
+
+    # ── 持续空闲回收（节点策略，只存在于内存） ─────────────────────
+
+    @staticmethod
+    def _idle_task_generation(task: dict) -> tuple:
+        return (
+            task.get('_execution_started_mono'),
+            task.get('_dispatch_seq'),
+            task_shape.sandbox_name(task),
+            tuple(str(item) for item in (task.get('devices') or [])),
+        )
+
+    @staticmethod
+    def _idle_eligible_task(task: dict) -> bool:
+        return bool(
+            task
+            and task.get('status', 'running') == 'running'
+            and task.get('_execution_started_mono') is not None
+            and task.get('_executor') is not None
+            and task.get('devices')
+            and not task.get('_canceled')
+            and not task.get('_stop_reason')
+            and not task.get('_executor_finished')
+        )
+
+    def _idle_track_started_locked(self, task: dict,
+                                   started_mono: float) -> None:
+        policy = getattr(self, '_idle_policy', None)
+        if policy is None or not policy.enabled:
+            return
+        devices = tuple(str(item) for item in (task.get('devices') or []))
+        if not devices:
+            return
+        task_id = task.get('task_id')
+        if not task_id:
+            return
+        trackers = getattr(self, '_idle_trackers', None)
+        if trackers is None:
+            trackers = {}
+            self._idle_trackers = trackers
+        trackers[task_id] = idle_watchdog.IdleTracker(
+            task_id=task_id,
+            execution_started_mono=float(started_mono),
+            dispatch_seq=task.get('_dispatch_seq'),
+            sandbox_name=task_shape.sandbox_name(task),
+            devices=devices,
+        )
+
+    def _idle_drop_tracker(self, task_id: str) -> None:
+        trackers = getattr(self, '_idle_trackers', None)
+        if trackers is not None:
+            trackers.pop(task_id, None)
+
+    def idle_status(self, task_id: str) -> dict | None:
+        """Read-only volatile idle countdown for one running task."""
+        policy = getattr(self, '_idle_policy', None)
+        trackers = getattr(self, '_idle_trackers', None)
+        if policy is None or not policy.enabled or not trackers:
+            return None
+        with self._lock:
+            tracker = trackers.get(task_id)
+            if tracker is None:
+                return None
+            now = getattr(self, '_idle_clock', time.monotonic)()
+            return tracker.public(policy, now)
+
+    def idle_policy_status(self) -> dict:
+        policy = getattr(self, '_idle_policy', None)
+        if policy is None:
+            return {'enabled': False, 'reason': 'not_initialized'}
+        return policy.status()
+
+    async def _start_idle_watchdog(self) -> None:
+        policy = getattr(self, '_idle_policy', None)
+        if policy is None or not policy.enabled:
+            return
+        current = getattr(self, '_idle_watchdog_task', None)
+        if current is not None and not current.done():
+            return
+        self._idle_watchdog_task = asyncio.create_task(
+            self._idle_watchdog_loop(), name='task-idle-watchdog',
+        )
+
+    async def _stop_idle_watchdog(self) -> None:
+        current = getattr(self, '_idle_watchdog_task', None)
+        if current is not None:
+            self._idle_watchdog_task = None
+            current.cancel()
+            await asyncio.gather(current, return_exceptions=True)
+        await self._wait_idle_expiry_actions()
+
+    async def _wait_idle_expiry_actions(self) -> None:
+        tasks = list(getattr(self, '_idle_expiry_tasks', {}).values())
+        if tasks:
+            await asyncio.gather(*tasks, return_exceptions=True)
+
+    async def _await_idle_expiry_action(self, task_id: str) -> None:
+        """Let an in-flight idle hard-kill publish its outcome before settle.
+
+        This is called outside queue locks by the task's own finalizer.  The
+        action never waits for the finalizer, so there is no cyclic wait; the
+        sampler remains independent because only this task's finalizer joins.
+        """
+        action = getattr(self, '_idle_expiry_tasks', {}).get(task_id)
+        if action is None or action is asyncio.current_task():
+            return
+        await asyncio.gather(action, return_exceptions=True)
+
+    async def _idle_watchdog_loop(self) -> None:
+        policy = getattr(self, '_idle_policy', None)
+        if policy is None or not policy.enabled:
+            return
+        interval = policy.sample_interval_seconds
+        logger.info(
+            '任务空闲看门狗已启动: timeout=%ss warmup=%ss interval=%ss '
+            'warning=%ss util<=%s%%',
+            policy.timeout_seconds, policy.warmup_seconds, interval,
+            policy.warning_seconds, policy.utilization_threshold_percent,
+        )
+        while True:
+            await asyncio.sleep(interval)
+            try:
+                await self._run_idle_watchdog_once()
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                logger.exception('任务空闲看门狗采样失败，等待下一轮')
+
+    def _idle_snapshot_tasks(self) -> list[dict]:
+        with self._lock:
+            refs = []
+            current_ids = set()
+            for task_id, task in list(self._running.items()):
+                if not self._idle_eligible_task(task):
+                    # Keep a claimed terminating tracker visible until the
+                    # executor settles or terminal cleanup bookkeeping removes
+                    # it; do not hide the quarantine from API/status.
+                    if (task_id in getattr(self, '_idle_trackers', {})
+                            and task.get('_stop_reason') == 'idle_timeout'):
+                        current_ids.add(task_id)
+                    else:
+                        self._idle_drop_tracker(task_id)
+                    continue
+                current_ids.add(task_id)
+                refs.append({
+                    'task_id': task_id,
+                    'task': task,
+                    'generation': self._idle_task_generation(task),
+                })
+            trackers = getattr(self, '_idle_trackers', {})
+            for task_id in list(trackers):
+                if task_id not in current_ids:
+                    trackers.pop(task_id, None)
+        return refs
+
+    def _invalidate_idle_refs(self, refs: list[dict], reason: str) -> None:
+        """Invalidate still-matching eligible trackers after a failed cycle.
+
+        Terminating tasks are intentionally excluded: their hard-kill/cleanup
+        action is already authoritative and keeps its own visible outcome.
+        """
+        with self._lock:
+            trackers = getattr(self, '_idle_trackers', {})
+            for ref in refs:
+                task_id = ref['task_id']
+                task = self._running.get(task_id)
+                if task is not ref['task']:
+                    continue
+                if task.get('_stop_reason') == 'idle_timeout':
+                    continue
+                if not self._idle_eligible_task(task):
+                    continue
+                tracker = trackers.get(task_id)
+                if tracker is not None and tracker.matches(
+                        execution_started_mono=task['_execution_started_mono'],
+                        dispatch_seq=task.get('_dispatch_seq'),
+                        sandbox_name=task_shape.sandbox_name(task),
+                        devices=tuple(
+                            str(item) for item in (task.get('devices') or []))):
+                    tracker.invalidate(reason)
+
+    def _idle_log(self, task_id: str, message: str) -> None:
+        try:
+            logs.TaskLog(logs.log_path(task_id)).write(message)
+        except Exception:
+            logger.exception('写入任务 %s 的空闲回收日志失败', task_id)
+
+    async def _run_idle_watchdog_once(self) -> dict | None:
+        """One fresh vendor batch for all eligible tasks.
+
+        No queue lock is held while the vendor script runs.  The same sample is
+        then evaluated per task under the normal queue lock only for in-memory
+        bookkeeping.  Warning/expiry/cleanup actions run after that lock is
+        released.
+        """
+        policy = getattr(self, '_idle_policy', None)
+        if policy is None or not policy.enabled:
+            return None
+        refs = self._idle_snapshot_tasks()
+        if not refs:
+            return None
+
+        sample_fn = getattr(
+            self, '_idle_sample_fn',
+            idle_watchdog.collect_utilization_sample,
+        )
+        try:
+            sample = await asyncio.to_thread(sample_fn)
+        except Exception:
+            logger.exception(
+                '任务空闲采样失败，清空所有合格任务的累计空闲/警告')
+            self._invalidate_idle_refs(refs, 'sampling_error')
+            return {
+                'sampled': False, 'processed': 0,
+                'warnings': [], 'expired': [], 'error': 'sampling_error',
+            }
+        clock = getattr(self, '_idle_clock', time.monotonic)
+        now = clock()
+
+        warnings: list[tuple[str, dict]] = []
+        expired: list[tuple[str, tuple, dict]] = []
+        try:
+            with self._lock:
+                trackers = getattr(self, '_idle_trackers', None)
+                if trackers is None:
+                    trackers = {}
+                    self._idle_trackers = trackers
+                for ref in refs:
+                    task_id = ref['task_id']
+                    task = self._running.get(task_id)
+                    if (task is not ref['task']
+                            or not self._idle_eligible_task(task)
+                            or self._idle_task_generation(task) != ref['generation']
+                            or self._idle_hard_deadline_passed(task, now)):
+                        trackers.pop(task_id, None)
+                        continue
+                    devices = tuple(
+                        str(item) for item in (task.get('devices') or []))
+                    tracker = trackers.get(task_id)
+                    if tracker is None or not tracker.matches(
+                            execution_started_mono=task['_execution_started_mono'],
+                            dispatch_seq=task.get('_dispatch_seq'),
+                            sandbox_name=task_shape.sandbox_name(task),
+                            devices=devices):
+                        tracker = idle_watchdog.IdleTracker(
+                            task_id=task_id,
+                            execution_started_mono=float(
+                                task['_execution_started_mono']),
+                            dispatch_seq=task.get('_dispatch_seq'),
+                            sandbox_name=task_shape.sandbox_name(task),
+                            devices=devices,
+                        )
+                        trackers[task_id] = tracker
+                    decision = tracker.observe(
+                        now=now, sample=sample, policy=policy,
+                    )
+                    if decision.warning_started:
+                        warnings.append((task_id, tracker.public(policy, now)))
+                    if decision.expired:
+                        expired.append((
+                            task_id, ref['generation'],
+                            tracker.public(policy, now),
+                        ))
+        except Exception:
+            # A partial evaluation must not leave some trackers advanced and
+            # others not.  No warning/expiry decided in this cycle is acted on.
+            logger.exception(
+                '任务空闲状态评估异常，清空本轮所有累计空闲/警告')
+            self._invalidate_idle_refs(refs, 'evaluation_error')
+            return {
+                'sampled': True, 'processed': 0,
+                'warnings': [], 'expired': [], 'error': 'evaluation_error',
+            }
+
+        for task_id, status in warnings:
+            self._idle_log(
+                task_id,
+                '\n[neu-box] 检测到分配的加速卡持续低利用率（'
+                f'<= {status["utilization_threshold_percent"]:g}%），'
+                f'任务已空闲 {status["observed_idle_seconds"]:.0f} 秒，'
+                f'约 {status["remaining_seconds"]:.0f} 秒后将由节点策略终止 '
+                '(idle_timeout)。低利用率是回收策略判据，不代表进程已死亡；'
+                '如有数据等待请及时保存。\n',
+            )
+
+        for task_id, generation, status in expired:
+            if self._claim_idle_expiry(task_id, generation):
+                # Do not await slow Docker/native cleanup here: one D-state
+                # task must not stop the next sample interval for everyone
+                # else.  Bounded actions are deduplicated per task.
+                self._schedule_idle_expiry(task_id)
+                self._idle_log(
+                    task_id,
+                    '\n[neu-box] 分配的加速卡持续空闲达到节点上限 '
+                    f'{status["timeout_seconds"]:.0f} 秒，按策略终止任务 '
+                    '(idle_timeout)。\n',
+                )
+
+        return {
+            'sampled': True,
+            'processed': len(refs),
+            'warnings': [task_id for task_id, _status in warnings],
+            'expired': [task_id for task_id, _gen, _status in expired],
+        }
+
+    @staticmethod
+    def _idle_hard_deadline_passed(task: dict, now: float) -> bool:
+        timeout = task.get('effective_timeout_seconds')
+        started = task.get('_execution_started_mono')
+        if timeout is None or started is None:
+            return False
+        try:
+            return now >= float(started) + float(timeout)
+        except (TypeError, ValueError):
+            return False
+
+    def _claim_idle_expiry(self, task_id: str, generation: tuple) -> bool:
+        """Atomically claim an idle stop under ``_lock`` only.
+
+        ``_round_lock`` is deliberately not taken: the scheduler holds it across
+        await points, so a synchronous acquire from this event-loop coroutine
+        could deadlock the whole scheduler.  A later manual cancel, completion
+        or hard timeout cannot overwrite an already claimed reason.
+        """
+        now = getattr(self, '_idle_clock', time.monotonic)()
+        with self._lock:
+            task = self._running.get(task_id)
+            if (task is None or not self._idle_eligible_task(task)
+                    or self._idle_task_generation(task) != generation
+                    or task.get('_stop_reason') or task.get('_canceled')
+                    or self._idle_hard_deadline_passed(task, now)):
+                return False
+            policy = getattr(self, '_idle_policy', None)
+            tracker = getattr(self, '_idle_trackers', {}).get(task_id)
+            if policy is None or tracker is None:
+                return False
+            if tracker.idle_since_mono is None:
+                return False
+            # Re-read the real clock at the kill boundary.  Expiry decided on a
+            # sample that is now stale must not be acted on.
+            if now - tracker.idle_since_mono < policy.timeout_seconds:
+                return False
+            if (tracker.last_sample_mono is None
+                    or now - tracker.last_sample_mono
+                    > policy.max_observation_gap_seconds):
+                return False
+            if task.get('_executor') is None:
+                return False
+            task['_stop_reason'] = 'idle_timeout'
+            task['_idle_expired'] = True
+            tracker.phase = idle_watchdog.PHASE_TERMINATING
+            tracker.last_reason = 'idle_timeout'
+        return True
+
+    def _schedule_idle_expiry(self, task_id: str) -> asyncio.Task:
+        tasks = getattr(self, '_idle_expiry_tasks', None)
+        if tasks is None:
+            tasks = {}
+            self._idle_expiry_tasks = tasks
+        existing = tasks.get(task_id)
+        if existing is not None and not existing.done():
+            return existing
+        action = asyncio.create_task(
+            self._run_idle_expiry_action(task_id),
+            name=f'idle-expiry-{task_id}',
+        )
+        tasks[task_id] = action
+
+        def _done(done: asyncio.Task, task_id=task_id):
+            if tasks.get(task_id) is done:
+                tasks.pop(task_id, None)
+            if not done.cancelled():
+                try:
+                    done.result()
+                except Exception:
+                    logger.exception('任务 %s 空闲终止动作异常', task_id)
+
+        action.add_done_callback(_done)
+        return action
+
+    async def _run_idle_expiry_action(self, task_id: str) -> None:
+        with self._lock:
+            task = self._running.get(task_id)
+            if (task is None
+                    or task.get('_stop_reason') != 'idle_timeout'
+                    or task.get('_canceled')):
+                return
+            executor = task.get('_executor')
+            sandbox_name = task_shape.sandbox_name(task)
+        if executor is None:
+            return
+
+        # Executor-specific stop is only a notification/event.  It must never
+        # raw-signal a PID: the authoritative scoped kill below uses the
+        # sandbox cgroup.kill/pidfd path plus verified registered containers.
+        stop_for_idle = getattr(executor, 'stop_for_idle', None)
+        if stop_for_idle is not None:
+            try:
+                await asyncio.to_thread(stop_for_idle)
+            except Exception:
+                logger.exception('任务 %s 空闲终止通知执行器失败', task_id)
+
+        hard_kill_ok = False
+        try:
+            hard_kill_ok = await asyncio.to_thread(
+                SbxManager.get_instance().hard_kill_sandbox, sandbox_name,
+            )
+        except Exception:
+            logger.exception(
+                '任务 %s 空闲终止的沙盒硬杀异常，保留分配等待清理重试',
+                task_id,
+            )
+        if not hard_kill_ok:
+            with self._lock:
+                current = self._running.get(task_id)
+                if current is not None:
+                    current['_idle_hard_kill_failed'] = True
+                errors = getattr(self, '_maintenance_errors', None)
+                if errors is not None:
+                    errors[task_id] = 'idle_hard_kill_failed'
+            self._idle_log(
+                task_id,
+                '\n[neu-box] 空闲终止未能确认任务 scope 已清空；设备分配保留，'
+                '等待现有清理/收尸路径重试 (idle_timeout;hard_kill_failed)。\n',
+            )
+
+    async def _expire_idle_task(self, task_id: str,
+                                generation: tuple) -> bool:
+        """Claim an idle stop and await its bounded cleanup action.
+
+        The background watcher uses :meth:`_claim_idle_expiry` plus
+        :meth:`_schedule_idle_expiry` so slow cleanup cannot delay the next
+        sample.  This direct form is kept for focused callers/tests.
+        """
+        if not self._claim_idle_expiry(task_id, generation):
+            return False
+        await self._run_idle_expiry_action(task_id)
+        return True
 
     def _build_executor(self, task: dict, sandbox_name: str):
         on_started = lambda: self._mark_execution_started(task)
@@ -582,6 +1029,17 @@ class TaskQueue(SchedulerMixin):
                 'returncode': -1, 'timed_out': False,
                 'error': f'执行器异常: {exc}',
             }
+        # From this point the executor has returned.  A later idle sample must
+        # not overwrite this already-finished execution with a new stop reason.
+        with self._lock:
+            task['_executor_finished'] = True
+
+        # A stop-notified executor can return before the background idle
+        # action's authoritative hard kill finishes.  Join that one action now
+        # (outside locks) so its hard_kill_failed/maintenance outcome is part of
+        # the terminal result and cannot race a later duplicate cleanup.
+        if task.get('_stop_reason') == 'idle_timeout':
+            await self._await_idle_expiry_action(task_id)
 
         try:
             cleanup_ok = await asyncio.to_thread(
@@ -590,9 +1048,43 @@ class TaskQueue(SchedulerMixin):
         except Exception as exc:
             cleanup_ok = False
             logger.exception('任务 %s 清理 sandbox 失败', task_id)
-        if task.get('_canceled'):
+        stop_reason = task.get('_stop_reason')
+        if stop_reason is None and task.get('_canceled'):
+            stop_reason = 'cancelled'
+        if stop_reason == 'cancelled':
             result = {**(result or {}), 'timed_out': False,
                       'error': '用户手动取消'}
+        elif stop_reason == 'idle_timeout':
+            # Idle reclamation has its own terminal reason but keeps the same
+            # hard-timeout-like metadata shape (124/timed_out=true).
+            previous_error = (result or {}).get('error')
+            error = 'idle_timeout'
+            if (task.get('_idle_hard_kill_failed')
+                    or (previous_error
+                        and 'hard_kill_failed' in str(previous_error))):
+                error += ';hard_kill_failed'
+            result = {
+                **(result or {}), 'returncode': 124, 'timed_out': True,
+                'error': error,
+            }
+        if stop_reason == 'idle_timeout' and cleanup_ok:
+            # destroy_sandbox returning True is the authoritative confirmation
+            # that this task generation's cgroup/containers/rows are gone.  A
+            # prior hard-kill request failure was a false negative (already
+            # stopped container/cgroup race); do not leave a sticky error or
+            # clear it without this confirmation.
+            with self._lock:
+                if self._running.get(task_id) is task:
+                    task['_idle_hard_kill_failed'] = False
+                    errors = getattr(self, '_maintenance_errors', None)
+                    if errors is not None:
+                        errors.pop(task_id, None)
+                    previous_error = (result or {}).get('error')
+                    if previous_error and 'hard_kill_failed' in str(previous_error):
+                        result = {
+                            **(result or {}),
+                            'error': 'idle_timeout',
+                        }
         if not cleanup_ok:
             previous_error = (result or {}).get('error')
             cleanup_error = 'sandbox_cleanup_failed'
@@ -601,7 +1093,7 @@ class TaskQueue(SchedulerMixin):
                 'error': (f'{previous_error}; {cleanup_error}'
                           if previous_error else cleanup_error),
             }
-        if task.get('_canceled'):
+        if stop_reason == 'cancelled':
             # 取消是独立终态：以前混在 failed 里靠 error 文案区分，统一队列视图
             # 里有 acquire 的 cancelled，任务这边也用同一个词。
             status = 'cancelled'
@@ -624,6 +1116,7 @@ class TaskQueue(SchedulerMixin):
         with self._lock:
             task.update(result=result, status=status, finished_at=finished_at)
             self._running.pop(task_id, None)
+            self._idle_drop_tracker(task_id)
         logger.info('执行完成: %s status=%s', task_id, status)
 
     def _finish_start_failure(self, task: dict, exc: Exception):
@@ -643,6 +1136,7 @@ class TaskQueue(SchedulerMixin):
         with self._lock:
             self._dequeue('task', task_id)
             self._running.pop(task_id, None)
+            self._idle_drop_tracker(task_id)
 
     def delete_tasks(self, task_ids: list[str]) -> int:
         """删除或取消任务（`DELETE /tasks` 的兼容入口）。
@@ -703,7 +1197,12 @@ class TaskQueue(SchedulerMixin):
                 )
                 return {'status': 'cancelled', 'id': identifier, 'kind': kind}
             if running is not None:
-                running['_canceled'] = True
+                # First stop reason wins.  An idle timeout that already claimed
+                # this execution must not be rewritten as a manual cancel (and
+                # vice versa).
+                if not running.get('_stop_reason'):
+                    running['_stop_reason'] = 'cancelled'
+                    running['_canceled'] = True
                 try:
                     running['_executor'].cancel()
                 except Exception:
@@ -780,10 +1279,15 @@ class TaskQueue(SchedulerMixin):
         recent_tasks = self._db.get_recent_tasks(limit=QUEUE_RECENT_LIMIT)
         recent_sessions = self._db.list_recent_sessions(limit=QUEUE_RECENT_LIMIT)
 
-        running = [
-            (_task_public(task), 'task')
-            for task in active_tasks if task['status'] == 'running'
-        ]
+        running = []
+        for task in active_tasks:
+            if task['status'] != 'running':
+                continue
+            item = _task_public(task)
+            idle_status = self.idle_status(task['task_id'])
+            if idle_status is not None:
+                item['idle_watchdog'] = idle_status
+            running.append((item, 'task'))
         running += [
             (session_shape.public(session), 'acquire')
             for session in active_sessions if session['state'] == SESSION_ACTIVE
@@ -875,6 +1379,9 @@ class TaskQueue(SchedulerMixin):
             'timed_out': bool(task.get('timed_out')),
             'error': task.get('error'),
         }
+        idle_status = self.idle_status(task_id)
+        if idle_status is not None:
+            result['idle_watchdog'] = idle_status
         return result
 
     def set_paused(self, paused: bool, maintenance_request: bool = False) -> dict:
@@ -1011,6 +1518,7 @@ class TaskQueue(SchedulerMixin):
             'paused': allocation['paused'],
             'allocations_in_flight': allocation['in_flight'],
             'sandbox_lifecycle': lifecycle,
+            'idle_watchdog': self.idle_policy_status(),
             'quiet': (
                 allocation['paused'] and allocation['in_flight'] == 0
                 and running == 0 and running_acquires == 0

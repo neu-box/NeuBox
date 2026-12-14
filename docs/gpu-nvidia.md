@@ -130,6 +130,9 @@ capabilities 隔离 GPU；文件里残留的旧值（哪怕无效）不会拦住
 ```bash
 NEU_BOX_DEVICE_FILTER=nvidia[0-9]+
 NEU_BOX_DEVICE_INFO_SCRIPT=/usr/share/neu-box/info/gpu_info.sh
+# GPU 脚本在负载高时可能超过 3s；展示/空闲观测的采集上限设为 10s。
+# 注意：冷启动或显式 force 刷新的 HTTP 等待上限会变成约 12s。
+NEU_BOX_TELEMETRY_SCRIPT_TIMEOUT=10
 # 官方 ToolKit 自己注入 /dev/nvidia* 与驱动库，不需要额外的辅助节点
 # （nvidia profile 的包内模板就是空；不写这个键也等同于空）
 NEU_BOX_AUXILIARY_DEVICES=
@@ -184,21 +187,21 @@ nvidia-smi -L                                     # GPU-UUID 列表
 # 3. 起一个普通容器：不该被碰
 docker run --rm ubuntu:22.04 echo ok
 
-# 4. 在宿主机终端申请两张卡，再创建测试容器；替换为本机可用的 CUDA 镜像
-neubox acquire --device-num 2
+# 4. 提交一个命令任务，在任务沙盒里创建测试容器；替换为本机可用的 CUDA 镜像
+neubox submit --wait --device-num 2 --script - <<'SH'
+set -e
 neubox docker run -d --name neubox-gpu-check --gpus all <cuda-image> sleep infinity
 docker exec neubox-gpu-check nvidia-smi -L          # 只该看见租约里的两张卡
 docker exec neubox-gpu-check env | grep NVIDIA_VISIBLE_DEVICES
-
-# 5. 对照 neubox docker status 的租约与 nvidia-smi UUID；环境变量仍可能显示原值
 neubox docker status neubox-gpu-check
-docker stop neubox-gpu-check
-docker rm neubox-gpu-check
-neubox release
+SH
+
+# 5. 任务结束会停止它登记的容器并清理任务沙盒；容器只停不删
 ```
 
-已有的 Neu Box 受管容器可在取得新沙盒后通过 `neubox docker start <容器>` 启动；
+已有 Neu Box 受管容器可在命令任务中通过 `neubox docker start <容器>` 借卡启动；
 原生 Docker 创建、没有 Neu Box annotation 的旧容器需要用 `neubox docker run` 重建。
+面向终端的 `neubox acquire/shell/join/release` 已移除。
 
 第 4、5 步检查真实设备注入与租约是否一致（假 Worker/假 procfs 证明不了真驱动
 的行为）；CUDA 任务还需用实际工作负载验证。如果失败，先看

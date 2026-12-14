@@ -133,3 +133,27 @@ def test_missing_sandbox_executable_is_reported_not_crashed(tmp_path, monkeypatc
     )
     assert node_maintenance.main(["sandbox", "list"]) == 1
     assert "无法执行" in capsys.readouterr().err
+
+
+def test_node_test_separator_forwards_pytest_options(monkeypatch):
+    captured = {}
+
+    def fake_exec(path, args):
+        captured['path'] = path
+        captured['args'] = list(args)
+        return 0
+
+    monkeypatch.setattr(node_maintenance, 'load_role_environment',
+                        lambda *_args, **_kwargs: object())
+    monkeypatch.setattr(node_maintenance, '_exec_or_fail', fake_exec)
+    code = node_maintenance.main([
+        'test', '--', '-q', '--user', 'pengyt',
+        '--junitxml', '/tmp/junit.xml',
+        'test_single_device.py::test_device_task_allocates_and_releases',
+    ])
+    assert code == 0
+    assert captured['args'][0] == '-q'
+    assert '--' not in captured['args']
+    assert '--user' in captured['args']
+    # Bare options without the separator are still rejected by the top-level
+    # argparse contract; the documented invocation is `test -- <pytest args>`.

@@ -100,7 +100,8 @@ int main(int argc, char** argv) {
         goto done;
     }
     for (const char* map_name :
-         {"reserved_devices", "reserved_majors", "container_owner"}) {
+         {"reserved_devices", "reserved_majors", "container_owner",
+          "protected_devices"}) {
         if (bpf_object__find_map_by_name(object, map_name) == nullptr) {
             std::fprintf(stderr, "probe failed: map %s missing\n", map_name);
             goto done;
@@ -141,7 +142,7 @@ int main(int argc, char** argv) {
             fail("bpf_map__set_initial_value(.rodata)");
             goto done;
         }
-        std::printf("probe: .rodata majors=195 shared=195:255 "
+        std::printf("probe: .rodata majors=195 shared=195:255 protected=empty "
                     "host_mnt_ns=%llu host_user_ns=%llu\n",
                     static_cast<unsigned long long>(config.host_mnt_ns),
                     static_cast<unsigned long long>(config.host_user_ns));

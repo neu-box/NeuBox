@@ -11,6 +11,7 @@ import logging
 from typing import List, Optional
 
 from neu_box.scheduling import entries
+from neu_box.scheduling.selection import select_devices
 from neu_box.runtime import devices
 from neu_box.runtime.sandbox import SbxManager
 from neu_box.storage import Database
@@ -94,11 +95,11 @@ def allocate(owner: str, sandbox_id: str, cpu: int = 0, mem: str = "0",
         elif device_num > 0:
             # 自动分配：从空闲池选取 device_num 个
             free = free_devices()
-            if len(free) < device_num:
+            devices_for_this = select_devices(None, device_num, free)
+            if len(devices_for_this) < device_num:
                 logger.warning(
                     "设备不足: 需要 %s 个, 空闲 %s 个", device_num, len(free))
                 return None
-            devices_for_this = free[:device_num]
             logger.warning(
                 "自动分配设备: %s (从空闲池 %s 选取)", devices_for_this, free)
 

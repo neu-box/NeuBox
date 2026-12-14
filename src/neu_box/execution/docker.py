@@ -105,6 +105,15 @@ class DockerCommandExecutor(CommandBackend):
 
     # ── 取消 ─────────────────────────────────────────────────────
 
+    def stop_for_idle(self):
+        """Wake the wait loop; Docker API kill is the only action it needs.
+
+        Unlike cancel(), this never raw-signals the init PID.  The queue also
+        calls SbxManager.hard_kill_sandbox, which verifies registered container
+        identity before SIGKILL.
+        """
+        self._cancel_event.set()
+
     def cancel(self):
         """按记下的 init 进程身份终止容器，避免旧 PID 复用误杀。"""
         self._cancel_event.set()
@@ -219,6 +228,9 @@ class DockerCommandExecutor(CommandBackend):
         while time.monotonic() < registration_deadline:
             if deadline is not None and time.monotonic() >= deadline:
                 raise _ExecutionTimeout('execution deadline expired')
+            if self._cancel_event.is_set():
+                self._kill(client)
+                return None
             try:
                 remaining = max(1, int(registration_deadline - time.monotonic()))
                 return container_identity(self._container_id, timeout=remaining)

@@ -86,8 +86,9 @@ static inline int nb_host_root_exempt(const volatile struct bpf_config *config,
 
 // Final allow/deny decision.  Container classification and authorization run
 // before the host-root exemption: a root credential must never bypass the
-// container branch.  For host processes the old per-cgroup reservation rules
-// remain unchanged for non-root callers.
+// container branch.  For host processes an owned dynamic reservation wins;
+// then protected-pool denial applies; then the old per-cgroup major/unreserved
+// rules remain for non-root callers.
 static inline int nb_device_access_decision(int config_ok,
                                             int managed,
                                             int shared,
@@ -97,6 +98,7 @@ static inline int nb_device_access_decision(int config_ok,
                                             int host_root_exempt,
                                             int host_exact_reserved,
                                             int host_exact_owner_matches,
+                                            int host_protected,
                                             int host_major_reserved) {
     if (!config_ok) {
         return 0;
@@ -118,6 +120,13 @@ static inline int nb_device_access_decision(int config_ok,
     }
     if (host_exact_reserved) {
         return host_exact_owner_matches ? 1 : 0;
+    }
+    // A long-term protected card denies ordinary host callers unless their own
+    // dynamic reservation was found above.  It is checked before the
+    // historical major/unreserved fallbacks, but never before the container
+    // branch or a verified host-root exemption.
+    if (host_protected) {
+        return 0;
     }
     if (host_major_reserved) {
         return 0;

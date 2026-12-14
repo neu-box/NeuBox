@@ -517,7 +517,7 @@ func TestDockerHelpStillPrintsRootHelp(t *testing.T) {
 	if code := application.run([]string{"docker", "--help"}); code != 0 {
 		t.Fatalf("exit=%d", code)
 	}
-	if !strings.Contains(out.String(), "终端沙盒:") {
+	if !strings.Contains(out.String(), "命令任务与设备沙盒") {
 		t.Fatalf("docker --help 应为根帮助:\n%s", out.String())
 	}
 }

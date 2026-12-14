@@ -18,12 +18,6 @@ type resourceOptions struct {
 	memorySet    bool
 }
 
-type acquireOptions struct {
-	resourceOptions
-	pid    int
-	pidSet bool
-}
-
 type submitOptions struct {
 	resourceOptions
 	priority      int

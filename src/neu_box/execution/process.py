@@ -37,3 +37,13 @@ class CommandBackend:
     def cancel(self) -> None:
         """让这个任务停下来并收干净（幂等）。"""
         raise NotImplementedError
+
+    def stop_for_idle(self) -> None:
+        """Notify the backend that the idle watchdog claimed termination.
+
+        This must not raw-signal a PID.  The queue calls the sandbox hard-kill
+        primitive as the authority; this hook only unblocks backend wait loops
+        or requests a safe container stop through the backend's own API.  It is
+        optional for test/custom backends.
+        """
+        return None

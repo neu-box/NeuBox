@@ -19,7 +19,7 @@ func TestWorkerErrorReturnsNonZero(t *testing.T) {
 	defer server.Close()
 
 	application, _, errOut := testApplication(server.URL)
-	code := application.run([]string{"acquire", "--device-num", "1"})
+	code := application.run([]string{"list"})
 	if code != 1 {
 		t.Fatalf("exit=%d", code)
 	}
@@ -35,13 +35,11 @@ func TestHelpUsesReadableIndentation(t *testing.T) {
 		t.Fatalf("exit=%d stderr=%s", code, errOut.String())
 	}
 	for _, expected := range []string{
-		"\n    neubox shell",
-		"\n    neubox acquire",
 		"neubox submit --wait --device-num 2 -- neubox docker run --rm",
 		"neubox submit --wait --device-num 2 -- neubox docker start train-1 -a",
 		"neubox submit --wait --device-num 2 --script - <<'SH'\nset -e\n",
 		"\ndocker exec dev python /workspace/train.py\nSH\n",
-		"\n    neubox docker restart",
+		"neubox docker restart train-1",
 		"\n    neubox docker status",
 		"neubox help verbose",
 	} {

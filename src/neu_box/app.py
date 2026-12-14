@@ -50,11 +50,13 @@ def create_app() -> flask.Flask:
     from neu_box.api.status import status_bp
     from neu_box.api.maintenance import maintenance_bp
     from neu_box.api.containers import container_bp
+    from neu_box.api.devices import devices_bp
 
     app.register_blueprint(command_bp, url_prefix="/tasks")
     app.register_blueprint(sandbox_bp, url_prefix="/sandbox")
     app.register_blueprint(container_bp, url_prefix="/container")
     app.register_blueprint(status_bp)
+    app.register_blueprint(devices_bp)
     app.register_blueprint(maintenance_bp)
 
     @app.get("/")

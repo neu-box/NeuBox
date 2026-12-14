@@ -33,9 +33,10 @@ OCI runtime 通过 `NEU_BOX_DRIVER_HANDLER` 调用独立的驱动处理程序：
 
 | 能力 | 说明 |
 |---|---|
-| 终端沙盒 | 把宿主机终端进程迁入 cgroup 独占设备；容器不搬迁，按 mount namespace 登记归属、借用所在沙盒的授权 |
-| 命令任务 | 异步提交、优先级排队、可选执行超时硬终止、自动分配资源、隔离执行并持久化任务日志 |
+| 任务沙盒 | 命令任务进程在 cgroup 中独占设备；容器不搬迁，按 mount namespace 登记归属、借用所在任务沙盒的授权 |
+| 命令任务 | 异步提交、优先级排队、可选执行超时硬终止、持卡任务持续空闲自动回收、自动分配资源、隔离执行并持久化任务日志 |
 | 设备仲裁 | 综合 Neu Box 分配记录与驱动侧外部占用信息，避免把忙碌设备重复分配 |
+| 设备遥测 | 每张卡的显存占用/利用率、宿主机实际用户和 NeuBox 预留分开显示；指标未知不会显示成 0 |
 | 内核访问控制 | 通过 cgroup v2 与 eBPF 限制未获授权进程后续打开已预留设备 |
 | RPM 生命周期 | 使用架构相关 RPM 管理程序文件，以显式数据库迁移和健康检查完成部署 |
 | Agent 接入 | Worker API v2 可直接通过 `curl` 使用；`neubox` 提供确定性的命令行接口 |
@@ -180,13 +181,6 @@ neubox check
 sudo neubox node status
 sudo neubox node update ./neubox-<profile>-latest.<arch>.rpm
 
-# 当前终端独占两张设备卡
-neubox acquire --device-num 2
-neubox release
-
-# 新开临时宿主机 shell；退出后自动释放
-neubox shell --device-num 2
-
 # 提交四卡任务并增量跟踪日志；1 小时后仍未结束则硬杀任务进程树（仍受节点上限约束）
 neubox submit --device-num 4 --priority 1 --timeout 1h --wait -- python train.py
 
@@ -201,12 +195,30 @@ SH
 neubox submit --image training:v1 --project --output ./runs/exp1 \
   --wait -- python train.py
 
-# 已有容器的授权状态；换卡需在目标沙盒里重启容器
+# 已有容器的授权状态；换卡需在命令任务里重启容器
 neubox docker status my-container
+neubox submit --wait --device-num 2 --script - <<'SH'
 neubox docker restart my-container
+SH
 ```
 
+持卡工作统一使用 `submit`；面向终端的 `shell` / `acquire` / `join` /
+`status` / `release` 入口已移除，不会再为终端或任意 PID 创建沙盒。
+
 完整参数见 [客户端说明](native/client/README.md)。
+
+## 持卡任务持续空闲回收
+
+默认启用：真正开始执行、持有加速卡的 NeuBox 命令任务（Host 或 Docker）在**所有**
+已分配卡连续 900 秒低于等于 1.0% 利用率时会被节点策略终止；执行开始后前 600 秒
+为预热，每 30 秒做一次新鲜采样，空闲 600 秒起在任务日志/API/界面警告。阈值百分比
+和连续空闲时长均可配置（见 [Worker 配置](docs/configuration.md)）。
+
+CPU 忙碌、日志/IO 活跃、等待数据/请求、服务名、没有 TTY 都不豁免，也没有任务级
+opt-out；管理员设置 `NEU_BOX_TASK_IDLE_TIMEOUT=0` 才能关闭全节点策略。未知/过期
+指标、卡映射不确定、缺失卡或过长采样间隔会清零重新观察。终态是 `failed` +
+`error="idle_timeout"`，与总执行超时 `execution_timeout` 区分；清理不能确认时保留
+分配等待 reaper 重试。该策略不新增数据库表，Worker 重启后从零重新观察。
 
 ## HTTP API
 
@@ -226,8 +238,10 @@ curl http://127.0.0.1:59075/status
 | `GET /tasks/<task_id>/log` | 分段或完整读取任务日志 |
 | `DELETE /tasks` | 删除或取消任务 |
 | `GET /maintenance` | 查询暂停状态以及是否已可维护 |
-| `POST /sandbox/acquire` | 为 Worker 宿主机 PID 分配终端沙盒 |
-| `POST /sandbox/release` | 释放终端沙盒与设备 |
+| `POST /sandbox/acquire` | 已移除；固定返回 `410 interactive_terminal_removed` |
+| `POST /sandbox/join` | 已移除；固定返回 `410 interactive_terminal_removed` |
+| `POST /sandbox/release` | 历史/遗留沙盒收尾（不创建新沙盒） |
+| `GET /sandbox/status` | 按 PID 或已登记容器查询当前任务沙盒 |
 | `GET /sandbox/list` | 查询沙盒、设备与 PID 快照 |
 
 请求格式、状态码、日志轮询方式和容器身份模型见
@@ -309,10 +323,10 @@ thirds/webui/         WebUI submodule
 |---|---|
 | [部署与升级手册](docs/deployment.md) | RPM 安装、升级、权限与日志 |
 | [Debian/Ubuntu 手册](docs/debian.md) | DEB 安装、升级、静态 libbpf 构建与旧 /opt 迁移 |
-| [提交接口设计](docs/submit-interface-design.md) | 终端、容器与 submit 的交互约定 |
+| [提交接口设计](docs/submit-interface-design.md) | 命令任务、容器与 submit 的交互约定；交互终端入口已移除 |
 | [Worker 配置](docs/configuration.md) | `worker.env` 变量、旧键迁移与生效方式 |
 | [Worker 测试](docs/testing.md) | 单元、集成、native 与发布前测试 |
-| [Worker HTTP API](docs/worker-api.md) | API v2 契约、任务、日志和终端沙盒 |
+| [Worker HTTP API](docs/worker-api.md) | API v2 契约、任务、日志、沙盒诊断与历史清理 |
 | [容器归属登记](docs/container-registration.md) | `/container/register` 的 Worker 侧流程、锁序与失败语义；runtime 侧见 [runtime hook](native/runtime/docs/runtime-hook.md) |
 | [设备隔离原理](docs/isolation.md) | 预留表 / mnt ns 委托 / 驱动 UDA 表三层怎么合起来保证隔离，以及 release、exec、stop→start 各条路径的结论 |
 | [NVIDIA 节点](docs/gpu-nvidia.md) | 驱动处理程序配置、Toolkit legacy 注入、整卡支持范围与实机验收 |

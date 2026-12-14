@@ -4,6 +4,7 @@
 #include <charconv>
 #include <cstring>
 #include <limits>
+#include <set>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -79,7 +80,8 @@ auto device_list_text(const std::vector<DeviceId>& devices) -> std::string {
     return text;
 }
 
-void check_capacity(std::size_t majors, std::size_t shared) {
+void check_capacity(std::size_t majors, std::size_t shared,
+                    std::size_t protected_count) {
     if (majors > kMaxManagedMajors) {
         throw std::invalid_argument("受管 major 清单超过上限 " +
                                     std::to_string(kMaxManagedMajors) + " 项: 实际 " +
@@ -89,6 +91,11 @@ void check_capacity(std::size_t majors, std::size_t shared) {
         throw std::invalid_argument("共享设备清单超过上限 " +
                                     std::to_string(kMaxSharedDevices) + " 项: 实际 " +
                                     std::to_string(shared) + " 项");
+    }
+    if (protected_count > kMaxProtectedDevices) {
+        throw std::invalid_argument("保护设备清单超过上限 " +
+                                    std::to_string(kMaxProtectedDevices) + " 项: 实际 " +
+                                    std::to_string(protected_count) + " 项");
     }
 }
 
@@ -103,9 +110,14 @@ auto operator!=(const DeviceId& left, const DeviceId& right) -> bool {
 }
 
 auto normalize_bpf_policy(const BpfPolicy& policy) -> BpfPolicy {
+    const auto device_less = [](const DeviceId& left, const DeviceId& right) {
+        return left.major != right.major ? left.major < right.major
+                                         : left.minor < right.minor;
+    };
     BpfPolicy normalized;
     normalized.managed_majors = policy.managed_majors;
     normalized.shared_devices = policy.shared_devices;
+    normalized.protected_devices = policy.protected_devices;
     // 先去重排序再校验容量: 容量按最终规范化集合计算，重复项不该占用名额。
     std::sort(normalized.managed_majors.begin(), normalized.managed_majors.end());
     normalized.managed_majors.erase(
@@ -122,7 +134,34 @@ auto normalize_bpf_policy(const BpfPolicy& policy) -> BpfPolicy {
                         return left.major == right.major && left.minor == right.minor;
                     }),
         normalized.shared_devices.end());
-    check_capacity(normalized.managed_majors.size(), normalized.shared_devices.size());
+    std::sort(normalized.protected_devices.begin(), normalized.protected_devices.end(),
+              [](const DeviceId& left, const DeviceId& right) {
+                  return left.major != right.major ? left.major < right.major
+                                                   : left.minor < right.minor;
+              });
+    normalized.protected_devices.erase(
+        std::unique(normalized.protected_devices.begin(), normalized.protected_devices.end(),
+                    [](const DeviceId& left, const DeviceId& right) {
+                        return left.major == right.major && left.minor == right.minor;
+                    }),
+        normalized.protected_devices.end());
+    check_capacity(normalized.managed_majors.size(), normalized.shared_devices.size(),
+                   normalized.protected_devices.size());
+    const std::set<std::uint32_t> managed(normalized.managed_majors.begin(),
+                                           normalized.managed_majors.end());
+    const std::set<DeviceId, decltype(device_less)> shared(
+        normalized.shared_devices.begin(), normalized.shared_devices.end(),
+        device_less);
+    for (const DeviceId& device : normalized.protected_devices) {
+        if (managed.count(device.major) == 0) {
+            throw std::invalid_argument(
+                "保护设备的 major 不在受管清单内: " + device_text(device));
+        }
+        if (shared.count(device) != 0) {
+            throw std::invalid_argument(
+                "保护设备同时被声明为共享设备: " + device_text(device));
+        }
+    }
     return normalized;
 }
 
@@ -146,6 +185,21 @@ auto parse_shared_devices(std::string_view text) -> std::vector<DeviceId> {
         }
         const std::uint32_t major = parse_u32(token.substr(0, colon), "共享设备 major");
         const std::uint32_t minor = parse_u32(token.substr(colon + 1), "共享设备 minor");
+        devices.push_back({major, minor});
+    }
+    return devices;
+}
+
+auto parse_protected_devices(std::string_view text) -> std::vector<DeviceId> {
+    std::vector<DeviceId> devices;
+    for (const std::string_view token : split_tokens(text)) {
+        const std::size_t colon = token.find(':');
+        if (colon == std::string_view::npos) {
+            throw std::invalid_argument("非法保护设备（需要精确 major:minor）: " +
+                                        std::string(token));
+        }
+        const std::uint32_t major = parse_u32(token.substr(0, colon), "保护设备 major");
+        const std::uint32_t minor = parse_u32(token.substr(colon + 1), "保护设备 minor");
         devices.push_back({major, minor});
     }
     return devices;

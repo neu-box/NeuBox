@@ -25,6 +25,7 @@ import threading
 from neu_box.runtime import devices
 from neu_box.runtime.sandbox import SbxManager
 from neu_box.scheduling import resources
+from neu_box.scheduling.selection import select_devices
 from neu_box.scheduling.window import TrialWindow, WindowConfig
 
 logger = logging.getLogger(__name__)
@@ -95,7 +96,8 @@ class SchedulerMixin:
                 return kind, identifier
             if ids and (reserve_all or reserved.intersection(ids)):
                 continue
-            if num > 0 and (reserve_all or reserved.intersection(free[:num])):
+            if num > 0 and (reserve_all or reserved.intersection(
+                    select_devices(None, num, free))):
                 continue
             return kind, identifier
         return None
@@ -188,43 +190,48 @@ class SchedulerMixin:
     async def _consume_loop(self):
         self._loop = asyncio.get_running_loop()
         self._wake = asyncio.Event()
-        while self._running_flag:
-            # 一整个回合（探设备池 → 扫队列 → allocate → 摘队 + 置 running）都在
-            # 回合锁里，期间没人能改队列：既不用复查"条目还在不在"，取消 pending
-            # 也只要等回合结束再摘。详见 TaskQueue.__init__ 的回合锁注释。
-            with self._round_lock:
-                entry = await self._pick_schedulable_async()
-                if entry is not None:
-                    with self._lock:
-                        self._dispatching += 1
-                    try:
-                        await self._dispatch(*entry)
-                    finally:
+        await self._start_idle_watchdog()
+        try:
+            while self._running_flag:
+                # 一整个回合（探设备池 → 扫队列 → allocate → 摘队 + 置 running）都在
+                # 回合锁里，期间没人能改队列：既不用复查"条目还在不在"，取消 pending
+                # 也只要等回合结束再摘。详见 TaskQueue.__init__ 的回合锁注释。
+                with self._round_lock:
+                    entry = await self._pick_schedulable_async()
+                    if entry is not None:
                         with self._lock:
-                            self._dispatching -= 1
+                            self._dispatching += 1
+                        try:
+                            await self._dispatch(*entry)
+                        finally:
+                            with self._lock:
+                                self._dispatching -= 1
+
+                if self._active:
+                    # ★ 每轮让一次权。``_dispatch`` 里的 ``create_task`` 只是入队，
+                    #   必须让出控制权它才会跑；顺手把跑完的收掉。
+                    done, _pending = await asyncio.wait(
+                        tuple(self._active), timeout=0.05,
+                    )
+                    for task in done:
+                        try:
+                            task.result()
+                        except Exception:
+                            logger.exception('调度队列处理失败')
+                elif entry is None:
+                    # 没有在跑的任务：等唤醒（新提交 / 卡释放），超时兜底。
+                    self._wake.clear()
+                    try:
+                        await asyncio.wait_for(self._wake.wait(), timeout=1)
+                    except asyncio.TimeoutError:
+                        pass
+                else:
+                    # 刚投放了一个条目，但它没留下协程（acquire 是同步完成的）。
+                    # 让一次权就够，别在这里睡满 1 秒 —— 那会把队列吞吐压到 1/s。
+                    await asyncio.sleep(0)
 
             if self._active:
-                # ★ 每轮让一次权。``_dispatch`` 里的 ``create_task`` 只是入队，
-                #   必须让出控制权它才会跑；顺手把跑完的收掉。
-                done, _pending = await asyncio.wait(
-                    tuple(self._active), timeout=0.05,
-                )
-                for task in done:
-                    try:
-                        task.result()
-                    except Exception:
-                        logger.exception('调度队列处理失败')
-            elif entry is None:
-                # 没有在跑的任务：等唤醒（新提交 / 卡释放），超时兜底。
-                self._wake.clear()
-                try:
-                    await asyncio.wait_for(self._wake.wait(), timeout=1)
-                except asyncio.TimeoutError:
-                    pass
-            else:
-                # 刚投放了一个条目，但它没留下协程（acquire 是同步完成的）。
-                # 让一次权就够，别在这里睡满 1 秒 —— 那会把队列吞吐压到 1/s。
-                await asyncio.sleep(0)
-
-        if self._active:
-            await asyncio.gather(*tuple(self._active), return_exceptions=True)
+                await asyncio.gather(
+                    *tuple(self._active), return_exceptions=True)
+        finally:
+            await self._stop_idle_watchdog()

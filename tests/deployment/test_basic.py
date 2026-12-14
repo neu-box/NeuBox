@@ -9,9 +9,11 @@ skip** —— 缺前置一律失败并写清缺什么，前置在 ``conftest.py`
 
 from __future__ import annotations
 
+import os
 import re
 import secrets
 import time
+from pathlib import Path
 
 import pytest
 
@@ -61,7 +63,9 @@ def test_version_agrees_across_manifest_healthz_schema(basic):
                   "migrations"):
         assert field in manifest, f"manifest.json 缺少字段 {field!r}: {manifest}"
 
-    assert manifest["component"] == "neuboxd", manifest
+    # User-facing package/manifest contract is ``neubox`` (the systemd unit is
+    # still ``neuboxd.service``; the old component spelling was outdated).
+    assert manifest["component"] == "neubox", manifest
     assert manifest["version"] == health["version"], (
         f"manifest.json 版本 {manifest['version']!r} 与 /healthz 的 "
         f"{health['version']!r} 不一致（RPM 版本与 Worker 自报版本不同步）"
@@ -155,6 +159,26 @@ def test_removed_routes_are_gone(basic, method, path):
     )
     # 反向对照：新路由必须是活的，避免"整站 404"被误判为通过。
     assert basic.client.list_tasks().status == 200
+
+
+@pytest.mark.parametrize("method,path,payload", [
+    ("POST", "/sandbox/acquire", {"username": "nobody", "pid": 1}),
+    ("POST", "/sandbox/join", {"username": "nobody", "pid": 1,
+                                "sandbox_name": "sbx_nobody_1.slice"}),
+])
+def test_removed_terminal_routes_fail_closed(basic, method, path, payload):
+    """5b · 交互终端创建入口已移除：稳定 410，不分配、不改 PID。"""
+    before = {item["name"] for item in basic.sandboxes()}
+    result = basic.client.request(method, path, payload=payload)
+    assert result.status == 410, (
+        f"{method} {path} 返回 HTTP {result.status}，应为 410；"
+        f"旧的创建入口被重新打开了:\n{result.text[:500]}"
+    )
+    assert result.value("code") == "interactive_terminal_removed", result.text
+    after = {item["name"] for item in basic.sandboxes()}
+    assert after == before, (
+        f"已移除的 {path} 仍然改变了沙盒集合:\nbefore={before}\nafter={after}"
+    )
 
 
 def test_submit_with_unknown_user_is_rejected(basic):
@@ -413,32 +437,80 @@ def test_delete_queued_task_never_runs(single_card):
 
 
 def test_cgroup_cpu_and_memory_limits(basic):
-    """16 · cgroup CPU/内存上限写入。"""
-    command = (
-        "cg_rel=$(awk -F: '$1 == \"0\" {print $3}' /proc/self/cgroup); "
-        "printf 'NEU_CPU_MAX='; cat \"/sys/fs/cgroup${cg_rel}/cpu.max\"; "
-        "printf 'NEU_MEMORY_MAX='; cat \"/sys/fs/cgroup${cg_rel}/memory.max\""
-    )
+    """16 · cgroup CPU/内存上限由 root 从内核读取。
+
+    任务用户不能直接读沙盒的私有 cgroup 文件（Permission denied 不代表限额
+    没写进去）。这里保持权限不变，由 root 测试进程在 OWN 的 0 卡任务运行期间
+    读取同一 cgroup 的 kernel values。
+    """
+    if os.geteuid() != 0:
+        pytest.fail(
+            "test_cgroup_cpu_and_memory_limits 需要 root 测试进程读取私有 cgroup；"
+            "不要 chmod cgroup 或改产品权限。请用 root 运行这条验收用例。",
+            pytrace=False,
+        )
+
+    command = "printf 'NEU_CGROUP_RUNNING\\n'; sleep 15"
     task_id = basic.submit(command, device_num=0, cpu=1, memory=128, mem_unit="MB")
-    task = basic.wait_task(task_id)
-    assert task["status"] == "completed", (
-        f"资源限制检查任务未完成（状态 {task['status']}）:\n"
-        f"{basic.task_log_text(task_id)[:2000]}"
+    running = basic.wait_task_running(task_id)
+
+    sandbox_name = running.get("sandbox_name") or ""
+    if not sandbox_name:
+        matches = [
+            item.get("name") or "" for item in basic.sandboxes(basic.user)
+            if task_id in (item.get("name") or "")
+        ]
+        assert len(matches) == 1, (
+            f"无法从 running 任务或 /sandbox/list 唯一定位 own sandbox: "
+            f"task={task_id}, matches={matches!r}, task_view={running!r}"
+        )
+        sandbox_name = matches[0]
+    assert re.fullmatch(
+        rf"sbx_{re.escape(basic.user)}_[0-9a-f]+\.slice", sandbox_name,
+    ), f"own sandbox name 不合规: {sandbox_name!r}"
+
+    record = next(
+        (item for item in basic.sandboxes(basic.user)
+         if item.get("name") == sandbox_name), None)
+    assert record is not None, (
+        f"/sandbox/list 没有 own sandbox {sandbox_name!r}: "
+        f"{basic.sandboxes(basic.user)!r}"
+    )
+    pids = [int(pid) for pid in (record.get("pids") or [])]
+    assert pids, f"own sandbox {sandbox_name!r} 没有 PIDs: {record!r}"
+    expected_cgroup_suffix = f"/sandbox_{sandbox_name}"
+    assert any(
+        basic.process_cgroup(pid).rstrip("/").endswith(expected_cgroup_suffix)
+        for pid in pids
+    ), (
+        f"own sandbox {sandbox_name!r} 的 PIDs {pids!r} 不在预期 cgroup "
+        f"{expected_cgroup_suffix!r} 中"
     )
 
-    text = basic.task_log_text(task_id)
-    cpu_max = _log_value(text, "NEU_CPU_MAX")
-    memory_max = _log_value(text, "NEU_MEMORY_MAX")
+    cgroup = Path("/sys/fs/cgroup") / f"sandbox_{sandbox_name}"
+    cpu_path = cgroup / "cpu.max"
+    memory_path = cgroup / "memory.max"
+    deadline = time.time() + 10
+    while time.time() < deadline:
+        if cpu_path.is_file() and memory_path.is_file():
+            break
+        time.sleep(0.1)
+    assert cpu_path.is_file(), f"own task cgroup 缺少 kernel cpu.max: {cpu_path}"
+    assert memory_path.is_file(), f"own task cgroup 缺少 kernel memory.max: {memory_path}"
+
+    cpu_max = cpu_path.read_text(encoding="utf-8").strip()
+    memory_max = memory_path.read_text(encoding="utf-8").strip()
     assert cpu_max == "100000 100000", (
-        f"1 核任务的 cpu.max 应为 '100000 100000'，实际为 {cpu_max!r}；"
-        f"任务没有跑在自己的沙盒 cgroup 里，或限制没写进去"
+        f"1 核任务的 kernel cpu.max 应为 '100000 100000'，实际为 {cpu_max!r}；"
+        f"cgroup={cgroup}"
     )
     assert memory_max == "134217728", (
-        f"128 MB 任务的 memory.max 应为 134217728，实际为 {memory_max!r}"
+        f"128 MB 任务的 kernel memory.max 应为 134217728，实际为 {memory_max!r}；"
+        f"cgroup={cgroup}"
     )
 
-
-def _log_value(text: str, key: str) -> str:
-    match = re.search(rf"^{key}=(.*)$", text, re.M)
-    assert match, f"任务日志里没有 {key}:\n{text[:2000]}"
-    return match.group(1).strip()
+    task = basic.wait_task(task_id)
+    assert task["status"] == "completed", (
+        f"资源限制检查任务未正常完成（状态 {task['status']}）:\n"
+        f"{basic.task_log_text(task_id)[:2000]}"
+    )

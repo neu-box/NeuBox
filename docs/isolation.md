@@ -22,18 +22,30 @@ UDA 设备表。** 三处必须同时对，隔离才成立；任何一处被绕�
 
 ## ① 预留：写在 cgroup 上
 
-`neubox acquire`（`POST /sandbox/acquire`）建一个沙盒 cgroup，把设备写进
+`neubox submit`（`POST /tasks`）建一个任务沙盒 cgroup，把设备写进
 `reserved_devices`：`(major, minor) → 沙盒 cgroup id`，同时写
-`reserved_majors[(cgid, major)]` 表示"这个沙盒在该 major 上受管"。借出去的
-shell 被直接写进沙盒 cgroup（`cgroup.procs`，没有嵌套层级，所以判定只做精确
-匹配、不向上找祖先）。
+`reserved_majors[(cgid, major)]` 表示"这个沙盒在该 major 上受管"。任务入口
+进程及子进程被写进沙盒 cgroup（`cgroup.procs`，没有嵌套层级，所以判定只做精确
+匹配、不向上找祖先）。面向终端的 `POST /sandbox/acquire` 已移除，返回 410，
+不再产生新的借用进程；历史 acquire 沙盒仍按原有 release/收尸路径收尾。
 
-宿主进程的判定与历史行为逐字一致：
+宿主进程的判定在历史行为上增加了一层**固定保护池**（仅当
+`NEU_BOX_PROTECTED_DEVICES` 显式配置时）：
 
 1. 精确命中预留且预留者是自己的 cgroup → 放行；
 2. 精确命中但预留者是别人 → 拒绝；
-3. 该 major 上有自己的预留、这张卡却没拿到 → 拒绝；
-4. 其余（未受管的 major、其他设备）→ 放行。
+3. 卡在长期保护池里且没有自己的动态预留 → 拒绝；
+4. 该 major 上有自己的预留、这张卡却没拿到 → 拒绝；
+5. 其余（未受管的 major、其他设备）→ 放行。
+
+保护池是独立 BPF map `protected_devices[(major,minor)] = 1`，**不写**
+`reserved_devices`，也没有 sentinel owner。沙盒释放只清动态预留，永远不会删除
+长期保护；宿主 root 例外和容器分支顺序不变。它阻止新的 open，不能撤销已有的
+FD，因此启动时会拒绝夺取已被外部 FD/作业使用的保护卡，而不是杀进程。
+
+保护池里的卡仍然可以正常分配给任务，空闲保护卡也仍然算空闲；保护只是“没有这张
+卡动态预留的普通 host 调用者不能再打开它”。容器仍然必须显式委托且实际持有该卡，
+容器 root 不能绕过。
 
 "受管 major"是一份由部署配置算出来的清单（`NEU_BOX_DEVICE_FILTER` 扫出的单一
 major 并上 `NEU_BOX_BPF_EXTRA_MAJORS`），精确共享设备是另一份清单
@@ -167,7 +179,7 @@ GPU 的隔离靠官方 Container Toolkit 按 Worker 租约注入设备，见
 | **`docker start` 一个沙盒已释放的老容器** | Worker 回答沙盒不存在或不可用（404/409）→ hook 拒绝 | 容器仍停止，可写层保留；在新沙盒中用 `neubox docker start` 借卡 |
 | 其它任何登记失败（连不上 Worker / 超时 / 5xx / 身份冲突 409） | hook 退非 0 → `runc create` 失败 | 不降级放行：维护窗口里 BPF 可能已拆除，放行可能暴露设备 |
 | annotation 指向不存在的沙盒 | hook 404 → 退非 0 → `runc create` 失败 | 容器起不来 |
-| worker 重启（崩溃后拉起） | 排队任务重新入队；**running 任务标 failed，任务沙盒连 cgroup 一起清**；acquire 沙盒保留；**名下还活着的容器一律停掉（不删）+ 撤绑定** | 重启不续授权：容器要 `docker start` 重新登记，任务要重新提交 |
+| worker 重启（崩溃后拉起） | 排队任务重新入队；**running 任务标 failed，任务沙盒连 cgroup 一起清**；历史 acquire 沙盒保留；**名下还活着的容器一律停掉（不删）+ 撤绑定** | 重启不续授权：容器要 `docker start` 重新登记，任务要重新提交 |
 | `--cap-add=ALL` / `--privileged` | Ascend handler 剪掉 `CAP_AUDIT_READ` → 非 admin → 走"占到的卡" | 表 = 沙盒预留的卡 |
 
 ## 不变量（改代码时要守住的）
@@ -200,9 +212,9 @@ GPU 的隔离靠官方 Container Toolkit 按 Worker 租约注入设备，见
   在 `/proc/uda/udevice` 的 share 列表里留下 `128` 之类的占位。
 * share 关闭时"一张卡只能被一个非 admin ns 占用"；宿主与容器共卡不受影响（宿主
   不占用），但**两个容器共卡**必须开着 share。
-* `acquire` 的沙盒名是 `sbx_<owner>_<pid>`，pid 复用后同名重建有一个极窄窗口：
-  老容器的 annotation 可能正好匹配上别人的新沙盒。命令任务的沙盒名带 uuid，
-  只有 acquire 这条没有，后续考虑统一。
+* 历史 `acquire` 的沙盒名是 `sbx_<owner>_<pid>`，pid 复用后同名重建有一个极窄
+  窗口：老容器的 annotation 可能正好匹配上别人的新沙盒。该入口已移除；命令任务
+  的沙盒名带 uuid，不再产生新的按 PID 命名的沙盒。
 * 鉴权还没做（见 `container-registration.md`）。
 
 ## 自己验一遍
@@ -219,7 +231,7 @@ GPU 的隔离靠官方 Container Toolkit 按 Worker 租约注入设备，见
 | 容器重启后重复登记幂等 | 39 |
 | release → 名下容器被一并停掉、不删（含借出的终端不被误杀） | 42 |
 | 崩溃重启：占卡任务变 failed、任务沙盒被清、卡回池 | 81 |
-| 崩溃重启：acquire 沙盒保留，但名下容器被停掉、`docker start` 能重新登记回来 | 82 |
+| 崩溃重启：历史 acquire 沙盒保留，但名下容器被停掉、`docker start` 能重新登记回来 | 82 |
 | 已登记容器的 UDA 表只有自己沙盒那几张 | 61 |
 | 未登记容器的 UDA 表为空 | 62 |
 | `--cap-add=ALL` 容器仍非 admin（init 与 exec 的 CapEff 都剪了位） | 64 |
@@ -233,12 +245,12 @@ GPU 的隔离靠官方 Container Toolkit 按 Worker 租约注入设备，见
 | `neubox docker run` 注入 annotation → 登记到自己那个沙盒 | 67 |
 | 不在沙盒里的 `neubox docker run` 拒绝启动 | 68 |
 | 容器里只开得到自己沙盒的卡（空闲卡也不行） | 69 |
-| `neubox release` 停掉 client 起的容器（不删） | 70 |
+| 任务结束/历史 release 停掉 client 起的容器（不删） | 70 |
 | 沙盒还在时 `docker stop` → `docker start`：重新登记、卡照旧能用 | 73 |
-| stop 之后再 release：容器留着（可写层不丢），原生 start 被拒绝 | 74 |
-| 停着的老容器不挡路：原生 start 被拒绝，同一张卡照常交给下一个沙盒 | 75 |
-| 跨 shell：`neubox docker start` 把**当前**沙盒借给老容器，同一个容器（annotation 没改）重新拿到卡 | 84 |
-| 不在沙盒里的 `neubox docker start`：命令失败，容器保持停止 | 85 |
+| stop 之后再释放：容器留着（可写层不丢），原生 start 被拒绝 | 74 |
+| 停着的老容器不挡路：原生 start 被拒绝，同一张卡照常交给下一个任务沙盒 | 75 |
+| 跨任务：`neubox docker start` 把**当前**任务沙盒借给老容器，同一个容器（annotation 没改）重新拿到卡 | 84 |
+| 不在任务沙盒里的 `neubox docker start`：命令失败，容器保持停止 | 85 |
 
 调度的队列语义（`test_scheduling.py`）：
 
@@ -248,7 +260,7 @@ GPU 的隔离靠官方 Container Toolkit 按 Worker 租约注入设备，见
 | 高优先级要 2 张、只有 1 张空：整单排队、不预占空卡 | 77 |
 | 取消排队条目之后 position 连续、顺序不变 | 78 |
 | 同优先级 8 条任务严格 FIFO | 79 |
-| 同优先级下 task 与 acquire 交错也按提交顺序 | 80 |
+| 同优先级下 task 与历史 acquire 交错也按提交顺序 | 80 |
 
 手工看现场三件套：
 

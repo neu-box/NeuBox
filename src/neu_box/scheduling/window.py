@@ -37,6 +37,7 @@ from typing import Any, Callable, Iterable
 
 from neu_box.config import ConfigError, env_float
 from neu_box.scheduling import entries
+from neu_box.scheduling.selection import select_devices
 
 EPS = 1e-9
 
@@ -111,11 +112,7 @@ def _fits(request: tuple[list[str], int], available: Iterable[str]) -> bool:
 
 def _candidate_devices(value: Any, free: list[str]) -> list[str]:
     device_ids, device_num = entries.device_request(value)
-    if device_ids:
-        return list(device_ids)
-    if device_num > 0:
-        return list(free[:device_num])
-    return []
+    return select_devices(device_ids, device_num, free)
 
 
 @dataclass

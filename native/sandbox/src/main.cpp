@@ -26,7 +26,7 @@ void print_usage(std::ostream& output, std::string_view executable) {
     output << "cgroup 版本: v2\n\n"
            << "用法: " << executable
            << " [--bpf-object PATH] [--managed-majors LIST] [--shared-devices LIST]"
-              " [--device-major MAJOR]"
+              " [--protected-devices LIST] [--device-major MAJOR]"
               " {load|create|join|bind-container|unbind-container"
               "|status|destroy|list|cleanup}"
               " [参数]\n\n"
@@ -34,6 +34,7 @@ void print_usage(std::ostream& output, std::string_view executable) {
            << "  --bpf-object PATH\n"
            << "  --managed-majors LIST  受管设备 major 清单（逗号分隔，可为空 = 无受管设备）\n"
            << "  --shared-devices LIST  精确共享设备清单（major:minor，逗号分隔，可为空）\n"
+           << "  --protected-devices LIST  长期保护设备清单（major:minor，逗号分隔，可为空）\n"
            << "  --device-major MAJOR   单个受管 major（与 --managed-majors 取并集）\n"
            << "  load\n"
            << "  create <name> <cpu> <mem> [major:minor ...]\n"
@@ -431,6 +432,7 @@ auto main(int argc, char* argv[]) -> int {
         // 后者是这台机器没有受管设备/没有共享例外（合法配置）。
         std::optional<std::vector<std::uint32_t>> managed_majors;
         std::optional<std::vector<DeviceId>> shared_devices;
+        std::optional<std::vector<DeviceId>> protected_devices;
         std::optional<std::uint32_t> device_major;
         int index = 1;
         while (index < argc) {
@@ -471,11 +473,20 @@ auto main(int argc, char* argv[]) -> int {
                 index += 2;
                 continue;
             }
+            if (option == "--protected-devices") {
+                if (index + 1 >= argc) {
+                    throw std::invalid_argument("--protected-devices 缺少值（显式空清单请传空串）");
+                }
+                protected_devices = parse_protected_devices(argv[index + 1]);
+                index += 2;
+                continue;
+            }
             break;
         }
 
         std::optional<BpfPolicy> policy;
-        if (managed_majors.has_value() || device_major.has_value()) {
+        if (managed_majors.has_value() || device_major.has_value() ||
+            protected_devices.has_value()) {
             BpfPolicy values;
             values.managed_majors = managed_majors.value_or(std::vector<std::uint32_t>{});
             // --device-major 沿用旧语义: 0 表示"没有受管设备"，不是真实的
@@ -484,6 +495,8 @@ auto main(int argc, char* argv[]) -> int {
                 values.managed_majors.push_back(*device_major);
             }
             values.shared_devices = shared_devices.value_or(std::vector<DeviceId>{});
+            values.protected_devices =
+                protected_devices.value_or(std::vector<DeviceId>{});
             // 规范化同时校验容量: 超限在这里就失败，不会被带进 .rodata。
             policy = normalize_bpf_policy(values);
         } else if (shared_devices.has_value()) {

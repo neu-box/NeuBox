@@ -1,4 +1,4 @@
-"""第 3 层 · 停机维护（manifest 17、18、36、41、43、54、81、82）。
+"""第 3 层 · 停机维护（manifest 17、18、36、43、54、81）。
 
 这一组全是**会动服务**的用例：`POST /maintenance/pause`、SIGTERM MainPID、
 `neubox node setup` 起服、停服窗口里的容器行为、以及重启时的对账。它们必须排在
@@ -21,15 +21,7 @@ import secrets
 
 import pytest
 
-from deployment_support import (
-    CONTAINER_OPEN_OK,
-    CONTAINER_PROBE_MARKER,
-    container_probe_command,
-    process_alive,
-    require_container_not_running,
-    run_container,
-    wait_container_log_count,
-)
+from deployment_support import require_container_not_running, run_container
 
 
 @pytest.mark.deployment_restart
@@ -64,14 +56,14 @@ def test_pause_refuses_new_work_until_restart(basic):
     )
     assert task.value("code") == "worker_paused", task.text
 
-    terminal = basic.spawn_terminal()
-    acquire = basic.client.acquire(
-        basic.acquire_payload(terminal.pid, device_num=0),
+    removed = basic.client.post(
+        '/sandbox/acquire', {'username': 'nobody', 'pid': 1},
     )
-    assert acquire.status == 503, (
-        f"暂停期间 acquire 没有被拒绝（HTTP {acquire.status}）:\n{acquire.text[:500]}"
+    assert removed.status == 410, (
+        f"暂停期间已移除的 acquire 不应产生别的状态（HTTP {removed.status}）:\n"
+        f"{removed.text[:500]}"
     )
-    assert acquire.value("code") == "worker_paused", acquire.text
+    assert removed.value("code") == "interactive_terminal_removed", removed.text
 
     resumed = basic.client.resume()
     assert resumed.status == 409, (
@@ -139,7 +131,7 @@ def test_restart_recovers_state(basic):
 
 @pytest.mark.deployment_restart
 def test_worker_down_blocks_annotated_container(container, container_image):
-    """36 · Worker 停掉 → 容器起不来。
+    """36 · Worker 停掉 → 容器起不来；恢复后新任务沙盒可正常登记。
 
     口径：Worker 返回拒绝（35、83）或无法连接时，hook 都必须阻止
     带受管 annotation 的容器启动。
@@ -149,14 +141,13 @@ def test_worker_down_blocks_annotated_container(container, container_image):
     ``start_worker()``（``neubox node setup``）。这里不能用
     ``neubox node pause`` 停：它要先等到 ``quiet=true``，而本用例手里
     还攥着一个 active 沙盒，pause 只会一直等。
+
+    交互终端 acquire 已移除；这里用有界的 sleep 命令任务持有一个任务沙盒，
+    不再借用任意 PID。Worker 重启会按设计清掉运行中的任务沙盒，所以恢复后的
+    正例使用一个新的任务沙盒。
     """
     container.require_service_control()
-    terminal = container.spawn_terminal()
-    with container.sandbox(
-        container.acquire_payload(terminal.pid, device_num=0),
-    ) as sandbox:
-        name = sandbox["sandbox_name"]
-
+    with container.task_sandbox(device_num=0) as name:
         container.stop_worker()
         try:
             reference, down = run_container(
@@ -175,93 +166,18 @@ def test_worker_down_blocks_annotated_container(container, container_image):
         finally:
             container.start_worker()
 
+    with container.task_sandbox(device_num=0) as recovered:
         reference, up = run_container(
-            container, container_image, annotation=name, command="sleep 60",
+            container, container_image, annotation=recovered, command="sleep 60",
         )
         assert up.returncode == 0, (
-            f"Worker 恢复后同一个容器仍然起不来（退出码 {up.returncode}）:\n"
+            f"Worker 恢复后容器仍然起不来（退出码 {up.returncode}）：\n"
             f"{(up.stdout or '')[:2000]}"
         )
         container_id = container.container_id_of(reference)
-        assert container.wait_container_registered(container_id) == name
-
+        assert container.wait_container_registered(container_id) == recovered
         container.remove_container(reference)
 
-@pytest.mark.deployment_restart
-def test_restart_reconciles_orphan_registration(single_card):
-    """41 · Worker 重启后对账掉孤儿容器登记。
-
-    造一条"容器已经消失、登记还在"的记录：把一个位于别的 mount namespace 的
-    进程登记成容器，然后在 Worker 停着的时候把它杀掉 —— 收尸线程的 pidfd
-    epoll 收不到这个事件（进程都重启了，fd 全丢），只剩启动时的
-    ``reconcile_containers`` 兜底。
-
-    没人兜底的话，残留的 mnt ns inum 在内核复用之后会让新容器白捡一份授权。
-
-    停/起用 ``stop_worker()`` / ``start_worker()``（SIGTERM MainPID 后由
-    ``neubox node setup`` 拉起）：单元的 ``RefuseManualStop=yes`` 拒绝
-    ``systemctl stop/restart``，而 ``neubox node pause`` 会先等沙盒
-    全部回收 —— 本用例正需要带着一个 active 沙盒重启。启动对账
-    （``SbxManager.reconcile_containers``）在标记检查之前执行，所以走 setup
-    的暂停启动同样会跑到。
-    """
-    single_card.require_service_control()
-    # 前置必须先验：造不出非宿主 mount namespace 时立刻失败，而不是先占住一
-    # 张卡、留下 ``sleep 600`` 的终端，再把失败现场交给后面的用例。
-    # ``unshare --mount`` 在部分环境里命令在、进程活着，但 ns 根本没换。
-    orphan = single_card.spawn_foreign_namespace_process(seconds=600)
-
-    try:
-        baseline = single_card.idle_devices()
-        device = single_card.idle_minors()[0]
-        terminal = single_card.spawn_terminal()
-        # 沙盒用 with：这一块里任何断言失败都不会把卡留在场上。
-        with single_card.sandbox(
-            single_card.acquire_payload(terminal.pid, device_ids=[device]),
-        ) as sandbox:
-            name = sandbox["sandbox_name"]
-            container_id = secrets.token_hex(32)
-
-            registered = single_card.client.register_container({
-                "container_id": container_id,
-                "host_pid": orphan.pid,
-                "sandbox_cgroup": name,
-            })
-            assert registered.status == 201, (
-                f"登记容器替身失败（HTTP {registered.status}）:\n"
-                f"{registered.text[:1000]}\n"
-                f"409 same_mount_namespace 说明 unshare 没有真的开出新的 mount "
-                f"namespace；409 registered_elsewhere 说明这个 mnt ns 已经被别的"
-                f"沙盒登记了"
-            )
-            assert single_card.sandbox_of_container(container_id).json().get(
-                "sandbox_name") == name
-
-            single_card.stop_worker()
-            try:
-                single_card.kill(orphan.pid)
-                single_card.wait_process_gone(orphan.pid)
-            finally:
-                single_card.start_worker()
-
-            single_card.wait_container_unregistered(container_id)
-
-            # 对账只清容器：沙盒自己是好的，借出去的终端也不该被牵连。
-            record = single_card.find_sandbox(name)
-            assert record is not None, (
-                f"重启对账把沙盒 {name} 也一起清掉了；启动恢复只该丢弃孤儿的"
-                f"容器登记"
-            )
-            assert record["state"] == "ACTIVE", record
-            assert process_alive(terminal.pid), (
-                f"重启之后借出去的终端 {terminal.pid} 不见了"
-            )
-    finally:
-        # 沙盒替身进程不能比用例活得久：它和别的 ``sleep 600`` 不一样，
-        # 外面没有任何东西会来收它。
-        if process_alive(orphan.pid):
-            single_card.kill(orphan.pid)
-    single_card.wait_idle_at_least(baseline)
 
 @pytest.mark.deployment_restart
 def test_node_pause_setup_roundtrip(basic):
@@ -367,80 +283,3 @@ def test_restart_fails_running_task_and_cleans_its_sandbox(single_card):
     assert sandbox not in errors, (
         f"孤儿任务沙盒 {sandbox} 没清干净，维护状态里还记着错：{errors}"
     )
-
-
-@pytest.mark.deployment_restart
-def test_restart_keeps_acquire_sandbox_but_stops_its_container(
-        container, single_card, container_image):
-    """82 · 崩溃重启：acquire 沙盒保留，但它名下**活着的**容器被停掉（授权不续）。
-
-    两条不同的口径，这里一次验完：
-
-    * 沙盒属于用户的终端，Worker 崩一次不该把它带走（清场入口是
-      ``neubox node pause``）；借出去的终端和它的卡都还在。
-    * 容器则相反 —— 跨崩溃续授权不闭环：容器退出监听（mnt ns fd + pidfd）是
-      内存态，重启后全丢，而驱动那张按 mnt ns 缓存的 UDA 表还在，等于把崩溃前
-      发出的授权接回来。所以启动时一律停掉（容器不删，可写层留着）。
-
-    ``docker start`` 会把这条正例收尾：重走 runtime hook，登记回同一个沙盒，
-    容器里的 NPU 照旧能用 —— 停掉不等于用户丢了容器。
-    """
-    single_card.require_service_control()
-    device = single_card.require_idle(1)[0]
-    node = single_card.device_node(device)
-    terminal = single_card.spawn_terminal()
-
-    with single_card.sandbox(
-        single_card.acquire_payload(terminal.pid, device_ids=[device]),
-    ) as sandbox:
-        name = sandbox["sandbox_name"]
-        reference, result = run_container(
-            single_card, container_image, annotation=name,
-            command=container_probe_command(node),
-        )
-        assert result.returncode == 0, (result.stdout or "")[:2000]
-        container_id = single_card.container_id_of(reference)
-        assert single_card.wait_container_registered(container_id) == name
-        first = wait_container_log_count(
-            single_card, reference, CONTAINER_PROBE_MARKER, 1,
-        )
-        assert CONTAINER_OPEN_OK in first, first[:1000]
-
-        single_card.restart_worker()
-
-        # 沙盒与借出去的终端都还在。
-        record = single_card.find_sandbox(name)
-        assert record is not None, (
-            f"重启把 acquire 沙盒 {name} 也清掉了 —— 它属于用户的终端，"
-            f"只有 neubox node pause 才是清场入口"
-        )
-        assert record["state"] == "ACTIVE", record
-        assert process_alive(terminal.pid), (
-            f"重启之后借出去的终端 {terminal.pid} 不见了"
-        )
-
-        # 容器：还在、但被停掉、归属被撤（不续授权）。
-        single_card.wait_container_stopped(reference)
-        assert single_card.sandbox_of_container(container_id).json().get(
-            "sandbox_name") is None, (
-            f"重启后容器 {container_id} 的归属还挂着 —— 跨崩溃把授权续上了"
-        )
-
-        # start 回来：重新走 hook，登记回同一个沙盒，卡照旧能用。
-        started = single_card.docker("start", reference, timeout=90)
-        assert started.returncode == 0, (
-            f"沙盒 {name} 还在，`docker start` 却失败了："
-            f"{(started.stdout or '')[:1000]}"
-        )
-        assert single_card.wait_container_registered(container_id) == name, (
-            f"容器重启后没有重新登记到沙盒 {name}"
-        )
-        text = wait_container_log_count(
-            single_card, reference, CONTAINER_PROBE_MARKER, 2, timeout=90,
-        )
-        assert text.count(CONTAINER_OPEN_OK) >= 2, (
-            f"重启后容器里打不开自己沙盒的卡（登记回来了、授权没回来）：\n"
-            f"{text[:1500]}"
-        )
-
-    single_card.remove_container(reference)

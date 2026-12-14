@@ -1,8 +1,11 @@
-"""第 3 层 · client(neubox) 的基本路径（manifest 58-60、65-66）。
+"""第 3 层 · client(neubox) 的命令任务基本路径（manifest 59-60、65 + 移除回归）。
 
 这一组用**真 neubox 二进制**打真 Worker：别的组都绕过 client 直接调 HTTP / docker
 CLI，所以 client 自己的参数拼装、退出码、轮询与取消逻辑一直没有真机覆盖（历史上
-`docker run` 少传 argv[0]、`release` 把自己杀掉，都是只在这条路径上出现的）。
+`docker run` 少传 argv[0] 就是只在这条路径上出现的）。
+
+交互终端 acquire/shell 与其 SIGINT 用例已随入口移除而退役；这里保留一条
+"移除命令必须本地失败并提示 submit"的回归。
 
 容器路径（`neubox docker run` 与 stop / start / release / exec 生命周期）单独一组：
 它要 dockerd + `neu-box-runtime`，见 `test_client_docker.py`。这一组只要卡。
@@ -12,13 +15,9 @@ CLI，所以 client 自己的参数拼装、退出码、轮询与取消逻辑一
 
 from __future__ import annotations
 
-import os
 import re
 import secrets
-import shlex
-import signal
 import subprocess
-import time
 
 from deployment_support import neubox_cli
 
@@ -26,58 +25,6 @@ from deployment_support import neubox_cli
 def _neubox(neubox_bin: str, *args: str, timeout: float = 120.0) -> str:
     """跑一条 neubox 命令；非 0 退出直接把 stdout/stderr 贴进失败信息。"""
     return neubox_cli(neubox_bin, *args, timeout=timeout)
-
-
-def test_client_acquire_list_release_roundtrip(neubox_bin, single_card):
-    """58 · 真 neubox：acquire → list → release 走通。"""
-    baseline = single_card.idle_devices()
-    device = single_card.idle_minors()[0]
-    terminal = single_card.spawn_terminal()
-
-    output = _neubox(
-        neubox_bin, "acquire", "--pid", str(terminal.pid),
-        "--device", str(device),
-    )
-    match = re.search(r"(sbx_\S+\.slice)", output)
-    assert match, f"neubox acquire 的输出里没有沙盒名:\n{output}"
-    sandbox = match.group(1)
-
-    listing = _neubox(neubox_bin, "list")
-    assert sandbox in listing, f"neubox list 里看不到刚建的沙盒:\n{listing}"
-
-    _neubox(neubox_bin, "release", sandbox)
-    single_card.wait_sandbox_gone(sandbox)
-    assert single_card.idle_devices() == baseline, (
-        f"release 之后卡没有全部回到空闲池: {single_card.idle_devices()} != {baseline}"
-    )
-
-
-def test_client_shell_child_inherits_card_and_exit_releases_it(
-        neubox_bin, single_card):
-    """真 neubox shell：子 shell 能查到卡，退出后沙盒和占卡自动消失。"""
-    baseline = single_card.idle_devices()
-    device = single_card.require_idle(1)[0]
-    environment = dict(os.environ, SHELL="/bin/sh")
-    result = subprocess.run(
-        [neubox_bin, "shell", "--device", str(device)],
-        input=f"{shlex.quote(neubox_bin)} status\nexit\n",
-        capture_output=True, text=True, timeout=120, env=environment,
-    )
-    output = f"{result.stdout}\n{result.stderr}"
-    match = re.search(r"sandbox:\s+(sbx_\S+\.slice)", output)
-    assert match, f"shell 没报告新沙盒：\n{output[:2000]}"
-    sandbox = match.group(1)
-    single_card.track_sandbox(sandbox)  # 失败时只清理本用例新建的沙盒
-    assert result.returncode == 0, (
-        f"neubox shell 退出码 {result.returncode}：\n{output[:2000]}"
-    )
-    assert output.count(f"sandbox: {sandbox}") >= 2, (
-        f"子 shell 里的 neubox status 没看到自己的沙盒：\n{output[:2000]}"
-    )
-    assert "released" in output, f"退出时没有自动释放结果：\n{output[:2000]}"
-    single_card.wait_sandbox_gone(sandbox)
-    single_card.created_sandboxes.remove(sandbox)
-    single_card.wait_idle_at_least(baseline)
 
 
 def test_client_submit_and_result(neubox_bin, single_card):
@@ -149,65 +96,27 @@ def test_client_cancel_running_task_releases_device(neubox_bin, single_card):
     )
 
 
-def test_client_acquire_sigint_cancels_queued_acquire(neubox_bin, single_card):
-    """66 · 真 neubox：排队期间按 Ctrl-C → 只发一次取消、退出 130、队列干净。
-
-    这是 `neubox acquire` 阻塞轮询那条路上的真机回归：客户端收到 SIGINT 后发一个
-    取消请求，worker 内部决定"摘出队列"还是"就地释放"，客户端不补第二次调用。
-    """
-    baseline = single_card.idle_devices()
-    device = single_card.require_idle(1)[0]
-
-    blocker = single_card.submit("sleep 30", device_ids=[device])
-    single_card.wait_task_running(blocker)
-
-    terminal = single_card.spawn_terminal()
-    process = subprocess.Popen(
-        [neubox_bin, "acquire", "--pid", str(terminal.pid),
-         "--device", str(device)],
-        stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
-    )
-    try:
-        # 等到它在 worker 侧真的排上了队（统一视图里能看到 queued 的会话）。
-        deadline = time.time() + 30.0
-        request_id = None
-        while time.time() < deadline:
-            pending = [
-                entry for entry in single_card.queue(kind="acquire")
-                if entry["status"] == "queued"
-            ]
-            if pending:
-                request_id = pending[0]["id"]
-                break
-            time.sleep(0.25)
-        assert request_id, (
-            f"30s 内没看到排队中的 acquire（卡 {device} 应当被 blocker 占着）"
+def test_client_interactive_terminal_commands_are_removed(neubox_bin):
+    """已移除的 CLI 入口必须本地失败，并给出 submit 迁移提示。"""
+    cases = [
+        ["acquire", "--device-num", "1"],
+        ["a"],
+        ["shell", "--device-num", "1"],
+        ["join", "sbx_user_1.slice"],
+        ["j", "sbx_user_1.slice"],
+        ["release"],
+        ["r", "sbx_user_1.slice"],
+        ["status"],
+        ["st"],
+    ]
+    for args in cases:
+        result = subprocess.run(
+            [neubox_bin, *args], capture_output=True, text=True, timeout=30,
         )
-
-        process.send_signal(signal.SIGINT)
-        out, _ = process.communicate(timeout=30)
-    finally:
-        if process.poll() is None:
-            process.kill()
-            process.communicate()
-        single_card.client.delete_tasks([blocker])
-        single_card.wait_task(blocker)
-
-    assert process.returncode == 130, (
-        f"Ctrl-C 之后应当以 130 退出（128+SIGINT），实际 {process.returncode}；"
-        f"输出：\n{out[:1000]}"
-    )
-    assert re.search(r"(?m)^result:[ \t]+cancelled[ \t]*$", out), (
-        f"输出里没有结构化的取消结果：\n{out[:1000]}"
-    )
-    assert re.search(r"(?m)^kind:[ \t]+acquire[ \t]*$", out), (
-        f"取消结果没有标明 acquire 类型：\n{out[:1000]}"
-    )
-
-    entry = single_card.queue_item(request_id, kind="acquire")
-    assert entry is not None and entry["status"] == "cancelled", (
-        f"取消之后这个 acquire 应当以 cancelled 留痕，实际 {entry}"
-    )
-    assert single_card.idle_devices() == baseline, (
-        f"取消排队 acquire 不该改变卡数：{single_card.idle_devices()} != {baseline}"
-    )
+        output = f"{result.stdout}\n{result.stderr}"
+        assert result.returncode != 0, (
+            f"`neubox {' '.join(args)}` 仍然成功（退出码 0）：\n{output[:1000]}"
+        )
+        assert "已移除" in output and "submit" in output, (
+            f"`neubox {' '.join(args)}` 没有给出移除/迁移提示：\n{output[:1000]}"
+        )

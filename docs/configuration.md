@@ -16,11 +16,18 @@ Worker 从 `/etc/neu-box/worker.env` 读取配置，读取 `NEU_BOX_*` 变量和
 | `NEU_BOX_BACKUP_DIR` | `/var/backups/neu-box` | 数据库及维护时的配置备份目录 |
 | `NEU_BOX_SANDBOX_EXECUTABLE` | `/usr/libexec/neu-box/neu-box-sandbox` | 沙盒管理 CLI |
 | `NEU_BOX_DEVICE_INFO_SCRIPT` | `/usr/share/neu-box/info/gpu_info.sh` | 设备状态脚本；昇腾 NPU 节点设为 `npu_info.sh` |
+| `NEU_BOX_TELEMETRY_SCRIPT_TIMEOUT` | `3` | 展示/空闲观测的遥测脚本单次上限（秒，1..30）。nvidia profile 模板为 `10`，ascend 为 `3` |
 | `NEU_BOX_AUXILIARY_DEVICES` | 空 | 容器要额外挂载、但**不算卡**的辅助设备节点名（逗号/空白分隔）。默认空（NVIDIA：官方 Container Toolkit 自己注入设备与驱动库）。昇腾节点显式写 `davinci_manager,devmm_svm,hisi_hdc`。它只影响挂载口径，分配口径永远只认 `NEU_BOX_DEVICE_FILTER` |
 | `NEU_BOX_BPF_EXTRA_MAJORS` | `195` | eBPF 额外管控的设备 major（逗号/空白分隔）。见下方「eBPF 受管范围」 |
 | `NEU_BOX_BPF_SHARED_DEVICES` | `195:255` | 精确共享（不隔离）的设备 `major:minor` 清单，无通配。见下方「eBPF 受管范围」 |
+| `NEU_BOX_PROTECTED_DEVICES` | 空/未配置（关闭） | 固定保护卡池的物理 minor（逗号/空白分隔）。新装 profile 示例为 `0,1`；缺失或空值关闭该功能。见下方「保护卡池」 |
 | `NEU_BOX_SANDBOX_REAPER_INTERVAL` | `30` | Reaper 扫描间隔（秒） |
 | `NEU_BOX_COMMAND_TIMEOUT` | `0` | 可选全节点执行上限（秒）；`0` 表示不设上限。请求自己不设时限时仍受此上限约束 |
+| `NEU_BOX_TASK_IDLE_TIMEOUT` | `900` | 加速卡持续空闲回收的连续空闲上限（秒）；`0` 关闭整个节点策略。默认启用 |
+| `NEU_BOX_TASK_IDLE_WARMUP` | `600` | 从实际执行开始算起的观察预热期（秒），期间不累计空闲 |
+| `NEU_BOX_TASK_IDLE_SAMPLE_INTERVAL` | `30` | 后台新鲜利用率采样间隔（秒），至少 1 秒且不大于空闲上限 |
+| `NEU_BOX_TASK_IDLE_WARNING` | `300` | 到期前多久写任务日志并在任务 API/界面显示倒计时（秒） |
+| `NEU_BOX_TASK_IDLE_UTILIZATION_THRESHOLD` | `1.0` | 低利用率阈值（百分比，0..100）；所有已分配卡都小于等于该值才算空闲 |
 | `NEU_BOX_SCHED_WINDOW_INITIAL` | `300` | 调度试探窗口初值（秒）；默认 5 分钟 |
 | `NEU_BOX_SCHED_WINDOW_MAX` | `1200` | 试探窗口上限（秒）；默认 20 分钟 |
 | `NEU_BOX_SCHED_WINDOW_GROWTH` | `1.5` | 窗口到期后的增长倍数，必须大于 1 |
@@ -28,6 +35,20 @@ Worker 从 `/etc/neu-box/worker.env` 读取配置，读取 `NEU_BOX_*` 变量和
 | `NEU_BOX_COMMAND_MAX_COMPLETED` | `200` | 已完成任务保留上限 |
 | `NEU_BOX_COMMAND_QUEUE_RECENT` | `30` | 状态接口返回的近期任务上限 |
 | `LOG_LEVEL` | `INFO` | 日志级别 |
+
+## 遥测采集超时
+
+`NEU_BOX_TELEMETRY_SCRIPT_TIMEOUT` 只控制**展示与持卡空闲观测**所用的遥测脚本
+单次采集上限，默认 `3` 秒；读取发生在 `worker.env` 加载之后，取值必须是
+`1..30` 的有限秒数，非法值会让该次遥测按 `available=false` /
+`vendor_config_invalid` 失败，而不是把未知指标当成空闲或可分配。它不改变调度
+准入的 `info_script_data` 收集路径，也不改变 BPF/设备预留。
+
+包内 profile 模板：nvidia 为 `10`（GPU 脚本在负载高时可能超过 3 秒），ascend
+为 `3`。采集仍由过期后的第一个请求同步刷新、同一时刻只跑一次，等待上限为
+**配置的采集上限 + 2 秒**；因此调大到 `10` 会让冷启动或显式 `force` 刷新的
+HTTP 等待可能延长到约 12 秒。调用方的 HTTP 超时必须大于“采集上限 + 余量”；
+缓存等待仍有界，失败/未知指标不会推进空闲计时，也不会被当成空闲。
 
 ## 默认配置 profile（nvidia / ascend）
 
@@ -91,6 +112,41 @@ profile）都要自己补上，否则受管设备集合为空。
 增长只发生在窗口到期时；提前结束、新任务到达或每次派发都不会滑动窗口。上限表示
 "试探窗口宽度"，不承诺单个任务的 FIFO 实际等待上界。
 
+## 持续空闲回收（默认启用）
+
+NeuBox 管理的命令任务（Host 或 Docker）只要**实际开始执行**并且持有至少一张分配
+的加速卡，就受节点持续空闲策略约束。所有已分配卡每轮都有已知、可信的利用率且
+**全部小于等于** `NEU_BOX_TASK_IDLE_UTILIZATION_THRESHOLD` 时，连续空闲计时推进；
+任一张卡高于阈值就清零。默认：空闲 900 秒、执行开始后预热 600 秒、每 30 秒采样、
+到期前 300 秒（即空闲 600 秒起）警告，低利用率阈值 1.0%。
+
+这是**回收策略**，不是"进程已死"的证明。WAITING FOR DATA 的训练任务、WAITING
+FOR REQUEST 的推理服务、CPU 忙碌、日志/IO 活跃、没有 TTY、命令名像服务等都不豁免；
+也没有每任务/每用户 opt-out，客户端不能提交参数关闭。管理员只能把
+`NEU_BOX_TASK_IDLE_TIMEOUT` 设为 `0` 在节点范围关闭。
+
+- 采样由 Worker 后台按间隔做一次**新鲜的、有界的**厂商采集，供所有合格任务复用；
+  不读取 WebUI 轮询缓存，也不依赖请求触发。
+- 预热从实际执行开始计时，排队/派发准备不算。预热结束后的**第一个有效低利用率
+  样本**才启动空闲计时，不回填预热结束到样本之间的时间。
+- 未知/不可用/过期指标、采样或评估异常、卡映射不确定、重复或缺失的已分配卡、
+  卡身份变化、过长的采样间隔都会清空已累计的空闲/警告时间，从新的观察重新开始。
+  采样必须仍然是"新鲜"的；延迟很久才处理的旧样本不会被用来终止任务。
+- 多卡任务只有所有分配卡都可信且都低利用率才推进；任何一张已知高于阈值都会重置。
+- Worker 重启丢弃内存中的观察计数并从零重新观察，不新增表/迁移，schema 不变。
+- 到期时复用既有任务执行器和沙盒 scope 硬终止路径（cgroup.kill/pidfd 与已登记的
+  容器身份校验），不裸杀 PID；终态为 `failed`、`returncode=124`、
+  `timed_out=true`、`error="idle_timeout"`，与 `execution_timeout` 和用户取消可区分。
+  硬杀/清理不能确认时保留 sandbox 与设备预留，标记清理问题交给现有 reaper 重试。
+- 运行中的任务在 `GET /tasks` / `GET /tasks/<id>` 中带只读 `idle_watchdog`
+  倒计时（phase/observed_idle_seconds/remaining_seconds 等）；到期前的警告同时写入
+  任务日志并在现有 CLI/WebUI 任务视图显示。旧客户端忽略新增字段即可。
+- 配置值必须是有限、有界数值；非法值让 Worker 启动失败，不会静默当作关闭或截断。
+
+该策略不改变 `timeout` / `NEU_BOX_COMMAND_TIMEOUT` 的总执行时限语义：总时限仍是
+独立的硬截止。已经到达/超过总时限时，空闲回收不会抢占 `execution_timeout` 的
+终止权。
+
 ## eBPF 受管范围
 
 `NEU_BOX_BPF_EXTRA_MAJORS` 和 `NEU_BOX_BPF_SHARED_DEVICES` 决定
@@ -123,6 +179,44 @@ BPF 程序本身不认识任何厂商常量：加载时把两份规范化清单�
 `neubox node setup`。已经 pin 的 BPF 程序如果携带旧布局或与当前配置不同的
 策略，会被明确拒绝并要求重载，而不是就地替换或自动 detach。
 
+## 保护卡池
+
+`NEU_BOX_PROTECTED_DEVICES` 是一份**持久隔离策略**，不是假的占用，也不是
+sandbox/task：保护池里的卡仍然出现在遥测里、仍然可被 NeuBox 正常调度，空闲时
+也不减少 `idle_devices` / `scheduler_free`。区别只在宿主机普通调用者：没有实际
+动态预留这张卡的普通 host 进程不得再 `open` 它；实际分配了这张卡的沙盒所有者
+照旧可以访问，验证过的宿主 root 例外也照旧。容器分支语义完全不变，仍然只认
+显式委托 + 实际设备预留，容器 root 不能绕过。
+
+配置值是物理 **minor**，必须唯一、十进制且当前存在；不存在、重复、歧义、非法
+值都会让 Worker 启动失败。保护卡不能同时出现在
+`NEU_BOX_BPF_SHARED_DEVICES`（共享设备在 BPF 早期分支就被放行，保护会被绕过）。
+未配置或显式空值 = 关闭，既有 `worker.env` 不需要改动；两个新装 profile 显式写
+`NEU_BOX_PROTECTED_DEVICES=0,1` 作为两卡示例。
+
+保护状态单独存在 `protected_devices` BPF map（`dev -> 1`），**不写**
+`reserved_devices`，也没有 sentinel owner。普通任务/沙盒释放只删除动态预留，绝不
+删除长期保护。启动时 Worker 先读取实际 `reserved_devices` 与 cgroup 身份，确认
+可恢复的 NeuBox 所有者；若保护卡已有沙盒外 FD/外部 busy 作业，启动失败并保持
+维护暂停，不会杀死外部作业。保护生效后还会再检查一次，覆盖 check/attach 竞态。
+无法确认身份时 fail closed。
+
+修改这个键只在维护窗口生效：`neubox node pause` → 修改配置 →
+`neubox node setup`。pin 里的 map 内容/程序 tag 不匹配会明确拒绝并要求维护重载，
+不会就地改写。维护窗口里卸载 BPF 后保护自然暂时消失，直到下一次 setup 重新加载。
+这个策略阻止**新**打开，不能撤销已经存在的 FD；发布稳定的最终判定仍以真机验收
+为准。
+
+## 自动选卡与 NUMA
+
+自动分配（只给 `device_num`）优先把请求完整放在一个已知 NUMA 节点上；没有单节点
+能容纳时立即按确定性顺序跨节点取卡，不会等待同一节点凑齐。显式 `device_ids`
+完全不变。物理卡到 PCI BDF 的解析优先走通用 sysfs，厂商脚本的 `pci_bus_id` 只
+作为独立 fallback；`/sys/bus/pci/devices/<BDF>/numa_node` 缺失、不可读或 `-1`
+都视为未知，绝不把未知卡归成一个假 NUMA 节点。拓扑映射可缓存（稳定），占用
+集合每次决策都重新采样。该功能只读拓扑，不做 cpuset/CPU/内存绑定、NVLink/HCCS
+优化或调度窗口/优先级改造。
+
 ## GPU 节点（nvidia profile）与昇腾 NPU 节点（ascend profile）
 
 `nvidia` profile（缺省）：`NEU_BOX_DEVICE_FILTER=nvidia[0-9]+`、设备信息脚本
@@ -154,8 +248,10 @@ NEU_BOX_DRIVER_HANDLER=/usr/libexec/neu-box/neu-box-ascend-guard
 # 可选：NEU_BOX_CAP_GUARD=drop|deny|off（Ascend handler 私有，默认 drop）
 ```
 
-`NEU_BOX_BPF_EXTRA_MAJORS=195` / `NEU_BOX_BPF_SHARED_DEVICES=195:255` 两种节点
-都保持默认值，不需要改。
+``NEU_BOX_BPF_EXTRA_MAJORS=195` / `NEU_BOX_BPF_SHARED_DEVICES=195:255` 两种节点
+都保持默认值，不需要改。新装 profile 另带保护池示例
+`NEU_BOX_PROTECTED_DEVICES=0,1`；旧 `worker.env` 没有这个键时功能关闭，升级不
+会自动获得保护池。
 
 ## 旧配置迁移
 

@@ -1,67 +1,36 @@
-"""沙盒服务 API — 允许用户将当前终端进程加入独占设备的 cgroup 沙盒。
+"""沙盒服务 API：命令任务沙盒的诊断与历史清理。
 
-内网用户可通过 HTTP 或 neubox 客户端调用：
-  POST /sandbox/acquire   → 创建沙盒，把调用者的 shell PID 加入
-  POST /sandbox/join      → 把 host PID 加入沙盒
-  POST /sandbox/release   → 销毁沙盒，释放设备
-  GET  /sandbox/list      → 列出自己的沙盒
+面向用户的交互终端入口已经移除，不再提供"把任意宿主机 PID 借进沙盒"的
+创建路径：
 
-容器不走"搬进程": 容器留在 docker 自己的 cgroup 里，由节点级 OCI runtime
-hook 在容器 ENTRYPOINT 之前登记 mount namespace（见 ``docs/container-registration.md``），
-借到它所在沙盒的设备授权，容器退出时由 Worker 的 pidfd 监听注销。
-容器归属登记不在这里 —— 本模块不提供容器登记端点。
+  POST /sandbox/acquire   → 固定 410 interactive_terminal_removed
+  POST /sandbox/join      → 固定 410 interactive_terminal_removed
+  GET  /sandbox/acquire/<id> → 只读查询历史 acquire 申请（不新建）
+  POST /sandbox/release   → 释放/收尾已有沙盒（含历史 acquire 会话）
+  GET  /sandbox/status    → 按 PID 或已登记容器查询沙盒
+  GET  /sandbox/list      → 列出沙盒
+
+新的持卡工作请使用 ``POST /tasks``（``neubox submit``）。命令任务沙盒由
+Worker 内部创建并把任务进程加入；容器留在 docker 自己的 cgroup 里，由节点级
+OCI runtime hook 在容器 ENTRYPOINT 之前登记 mount namespace（见
+``docs/container-registration.md``），借到它所在沙盒的设备授权，容器退出时
+由 Worker 的 pidfd 监听注销。容器归属登记不在这里 —— 本模块不提供容器登记
+端点。
 """
 
 import logging
 import pwd
-from concurrent.futures import TimeoutError as FutureTimeout
 
 from flask import Blueprint, request
 
 from neu_box.runtime import devices
 from neu_box.runtime.containers import DockerExecutorError
-from neu_box.runtime.sandbox import (
-    SandboxAllocationPaused,
-    SbxManager,
-)
+from neu_box.runtime.sandbox import SbxManager
 from neu_box.scheduling.queue import TaskQueue
-from neu_box.scheduling.sessions import AcquireFailure
 from neu_box.storage import Database
 
 logger = logging.getLogger(__name__)
 sandbox_bp = Blueprint('sandbox', __name__)
-
-
-
-def _normalize_device_ids(raw: list, all_devices: list[str]) -> list[str] | None:
-    """将用户指定的设备 ID 归一化为 ["major:minor", ...] 格式。
-
-    支持两种输入：
-      - 纯数字: ["1","3"] → 在所有设备中按 minor 匹配实际 major:minor
-      - major:minor: 与本机设备节点完全一致时原样返回
-    """
-    available = set(all_devices)
-    result = []
-    for d in raw:
-        d = str(d).strip()
-        if not d:
-            continue
-        if ':' in d:
-            if d not in available:
-                return None
-            device = d
-        else:
-            # 纯数字 → 在所有设备中匹配 minor 号
-            device = None
-            for dev in all_devices:
-                if dev.endswith(f':{d}'):
-                    device = dev
-                    break
-            if device is None:
-                return None
-        if device not in result:
-            result.append(device)
-    return result if result else None
 
 
 def _find_sandbox_for_pid(pid: int) -> str | None:
@@ -97,7 +66,12 @@ def _sandbox_owner(name: str) -> str:
 
 
 def _verify_pid_owner(pid: int, username: str) -> bool:
-    """校验 PID 是否属于 username。root 进程（如 Docker 容器）直接放行。"""
+    """校验 PID 是否属于 username。root 进程（如 Docker 容器）直接放行。
+
+    这是容器登记/start 借条共用的进程身份校验；命令任务通过它确认
+    ``pid`` 属于调用方。交互终端 acquire/join 已经移除，但这条校验仍然
+    是 task/Docker 路径的一部分。
+    """
     try:
         with open(f'/proc/{pid}/status') as f:
             for line in f:
@@ -139,159 +113,30 @@ def _docker_error_response(exc: DockerExecutorError):
     return {'error': str(exc), 'code': exc.code}, _docker_error_status(exc)
 
 
-def _worker_paused_response():
+RETIRED_TERMINAL_CODE = 'interactive_terminal_removed'
+RETIRED_TERMINAL_MESSAGE = (
+    '交互终端沙盒入口已移除，不再为任意 PID 新建或加入沙盒。'
+    '请在 Worker 节点提交命令任务：neubox submit --wait --device-num N -- <command>；'
+    '多步命令可用 neubox submit --script FILE|-。'
+)
+
+
+def _interactive_terminal_removed():
     return {
-        'error': 'Worker 处于暂停维护状态，暂不创建新沙盒',
-        'code': 'worker_paused',
-    }, 503
+        'error': RETIRED_TERMINAL_MESSAGE,
+        'code': RETIRED_TERMINAL_CODE,
+    }, 410
 
 
 @sandbox_bp.route('/acquire', methods=['POST'])
 def acquire():
-    """创建沙盒并加入指定 PID（宿主机进程）。
+    """已移除：不再创建绑定任意宿主机 PID 的终端沙盒。
 
-    请求体:
-        { "username": "pengyt", "pid": 12345, "device_num": 1,
-          "cpu": 0, "memory": 0, "mem_unit": "GB" }
-
-    容器不在这里创建沙盒: 容器由沙盒里的 shell 起（submit 或 neubox
-    docker run），启动时由 OCI runtime hook 自动登记归属，借它所在沙盒的
-    授权。
-
-    响应中的 devices 使用本机实际发现的 major:minor。
+    保留路由只为让旧客户端/旧 WebUI 得到明确、稳定的 410，而不是 404 或
+    一个还会分配资源的兼容入口。请求体完全不解析，因此任何负载（包括
+    畸形 JSON）都不会产生队列、沙盒、PID 或设备副作用。
     """
-    body = request.get_json(silent=True) or {}
-
-    username = (body.get('username') or '').strip()
-    requested_pid = body.get('pid', 0)
-    device_num = body.get('device_num', 0)
-    device_ids = body.get('device_ids')  # 可选: minor 号或本机实际 major:minor
-    cpu = body.get('cpu', 0)
-    mem_val = body.get('memory', 0)
-    mem_unit = body.get('mem_unit', 'GB')
-    priority = body.get('priority', 0)
-
-    if not username or not requested_pid:
-        return {'error': 'username 和 pid 为必填参数'}, 400
-    if not isinstance(requested_pid, int) or requested_pid <= 0:
-        return {'error': 'pid 必须为正整数'}, 400
-    if not isinstance(device_num, int) or device_num < 0:
-        return {'error': 'device_num 必须是非负整数'}, 400
-    if not isinstance(cpu, int) or cpu < 0:
-        return {'error': 'cpu 必须是非负整数'}, 400
-    # 和命令任务同一套语义：0=普通，1=赶论文。越界由数据层拒（task）或这里拒
-    # （acquire）—— acquire 不落库，所以校验落在这一层。
-    if not isinstance(priority, int) or isinstance(priority, bool) \
-            or not 0 <= priority <= 1:
-        return {'error': f'priority 只能是 0（普通）或 1（赶论文）: {priority!r}'}, 400
-    if not isinstance(mem_val, int) or mem_val < 0:
-        return {'error': 'memory 必须是非负整数'}, 400
-    mem_unit = str(mem_unit).upper()
-    if mem_unit not in {'GB', 'MB'}:
-        return {'error': 'mem_unit 必须是 GB 或 MB'}, 400
-
-    pid = requested_pid
-    if not _verify_pid_owner(pid, username):
-        return {
-            'error': f'PID {pid} 不属于用户 {username}，或进程不存在'
-        }, 403
-
-    # 同一 PID 不能隐式替换 sandbox；release 和 acquire 必须是两个操作。
-    sbx = SbxManager.get_instance()
-    if getattr(sbx, 'allocations_paused', lambda: False)():
-        return _worker_paused_response()
-
-    old_name = _find_sandbox_for_pid(pid)
-    if old_name:
-        return {
-            'error': f'PID {pid} 已在沙盒 {old_name} 中；请先 release',
-            'sandbox_name': old_name,
-        }, 409
-
-    def validate_request_pid():
-        if not _verify_pid_owner(pid, username):
-            raise AcquireFailure(
-                f'PID {pid} 已不属于用户 {username} 或已退出',
-                'pid_owner_changed',
-            )
-        if _find_sandbox_for_pid(pid):
-            raise AcquireFailure(
-                f'PID {pid} 已加入其他沙盒', 'pid_already_sandboxed',
-            )
-
-    # 转换内存格式
-    if mem_val == 0:
-        sandbox_mem = '0'
-    elif mem_unit == 'GB':
-        sandbox_mem = f'{mem_val}G'
-    else:
-        sandbox_mem = f'{mem_val}M'
-
-    # 归一化 device_ids → ["major:minor", ...]
-    all_devices = devices.discover_nodes()
-    if not device_ids and device_num > len(all_devices):
-        return {'error': f'设备不足: 需要 {device_num} 个, 系统共 {len(all_devices)} 个'}, 400
-    normalized_ids = None
-    if device_ids is not None and not isinstance(device_ids, list):
-        return {'error': 'device_ids 必须是数组'}, 400
-    if device_ids:
-        normalized_ids = _normalize_device_ids(device_ids, all_devices)
-        if normalized_ids is None:
-            return {'error': f'device_ids 包含不存在的设备: {device_ids}'}, 400
-
-    # acquire 与命令任务共用 TaskQueue；设备不足时保持排队，不直接绕过调度器。
-    try:
-        queue = TaskQueue.get_instance()
-        pending = queue.enqueue_acquire(
-            owner=username,
-            pid=pid,
-            cpu=cpu,
-            mem=sandbox_mem,
-            device_num=device_num if not normalized_ids else 0,
-            device_ids=normalized_ids,
-            device_root=None,
-            priority=priority,
-            validator=(
-                validate_request_pid
-            ),
-        )
-        try:
-            result = pending.result.result(timeout=0.2)
-            queue.acquire_result(pending.request_id, consume=True)
-        except FutureTimeout:
-            return {
-                'acquire_id': pending.request_id,
-                'status': 'queued',
-                'queue_position': queue.priority_rank(pending.request_id),
-                'message': '资源暂不可用，申请已进入调度队列',
-            }, 202
-        except Exception:
-            queue.acquire_result(pending.request_id, consume=True)
-            raise
-    except SandboxAllocationPaused:
-        return _worker_paused_response()
-    except DockerExecutorError as exc:
-        return _docker_error_response(exc)
-    except AcquireFailure as exc:
-        if exc.code.startswith('docker_'):
-            return _docker_error_response(
-                DockerExecutorError(str(exc), exc.code),
-            )
-        status = 409 if exc.code in {'pid_owner_changed', 'pid_already_sandboxed'} else 503
-        return {'error': str(exc), 'code': exc.code}, status
-
-    sandbox_name = result['sandbox_name']
-    allocated_devices = result['devices']
-    logger.warning(
-        "用户 %s PID %s 已加入沙盒 '%s'，独占设备 %s",
-        username, pid, sandbox_name, allocated_devices,
-    )
-
-    return {
-        'sandbox_name': sandbox_name,
-        'devices': allocated_devices,
-        'message': f'PID {pid} 已加入沙盒 {sandbox_name}，独占设备 {allocated_devices}',
-    }, 201
+    return _interactive_terminal_removed()
 
 
 @sandbox_bp.route('/acquire/<request_id>', methods=['GET'])
@@ -315,15 +160,16 @@ def acquire_status(request_id: str):
 
 @sandbox_bp.route('/release', methods=['POST'])
 def release():
-    """释放沙盒: 还一个，收其余。
+    """释放已有沙盒（历史/遗留清理入口）。
 
     请求体: { "sandbox_name": "sbx_pengyt_12345.slice" }
 
-    "还一个、收其余" 指：归还 acquire 借出去的那个终端（join 时记了
-    origin），收掉沙盒里长出来的进程，停掉挂靠的容器（撤登记 →
-    ``docker stop`` → 等它真的退出 → 放 pin；**只停不删**，可写层留给用户，
-    理由见 ``docs/isolation.md``）。是否涉及容器在内部判断，客户端只需要报
-    沙盒名。
+    新的交互终端申请已经移除，但已有 acquire 会话、历史沙盒和命令任务沙盒
+    仍需能安全收尾，否则旧数据会永久占卡或被搁置。release 只接收沙盒名：
+    归还历史 acquire 借出的终端（若有 origin 记录），收掉沙盒里长出来的
+    进程，停掉挂靠的容器（撤登记 → ``docker stop`` → 等它真的退出 → 放 pin；
+    **只停不删**，可写层留给用户，理由见 ``docs/isolation.md``）。是否涉及
+    容器由 Worker 在内部判断；本接口不创建新沙盒。
     """
     body = request.get_json(silent=True) or {}
     sandbox_name = (body.get('sandbox_name') or '').strip()
@@ -333,11 +179,10 @@ def release():
 
     sbx = SbxManager.get_instance()
 
-    # 调用方可以报自己的 host PID：销毁的最后一步是 cgroup.kill，而调用方可能
-    # 就住在沙盒 cgroup 里 —— `neubox release` 是被借的 shell fork 出来的子
-    # 进程，cgroup 成员身份随 fork 继承，不先搬出去就会被自己这次销毁带走
-    # （用户看到 `zsh: killed`、退出码 137）。搬不动不算错误：调用方不在沙盒
-    # 里时本来就无事可做。
+    # 调用方可以报自己的 host PID：销毁的最后一步是 cgroup.kill，而历史
+    # acquire 的调用方可能就住在沙盒 cgroup 里（cgroup 成员身份随 fork 继承），
+    # 不先搬出去就会被自己这次销毁带走（用户看到 `zsh: killed`、退出码 137）。
+    # 搬不动不算错误：调用方不在沙盒里时本来就无事可做。
     host_pid = body.get('host_pid')
     if host_pid is not None:
         try:
@@ -380,62 +225,14 @@ def release():
         }, 500
 
 
-def _check_sandbox_owner(sandbox_name: str, username: str):
-    """沙盒名的 owner 段必须与调用者一致；返回错误响应，或 None。"""
-    if not sandbox_name.startswith('sbx_'):
-        return {'error': '不支持的沙盒名称格式'}, 400
-    owner = _sandbox_owner(sandbox_name)
-    if owner != username:
-        return {
-            'error': f'沙盒 "{sandbox_name}" 不属于用户 {username}（属于 {owner}）'
-        }, 403
-    return None
-
-
 @sandbox_bp.route('/join', methods=['POST'])
 def join():
-    """将指定 PID 加入已有沙盒。
+    """已移除：不再把任意宿主机 PID 加入沙盒。
 
-    请求体:
-        { "username": "pengyt", "pid": 12345,
-          "sandbox_name": "sbx_pengyt_67890.slice" }
-
-    校验:
-      1. PID 必须属于 username（通过 /proc/<pid>/status 的 UID 校验）
-      2. 沙盒名的 owner 段必须与 username 一致
+    命令任务的进程加入沙盒由 Worker 内部执行；面向用户的 join 入口不保留
+    任何分配或 PID 变更路径。请求体不解析，固定返回 410。
     """
-    body = request.get_json(silent=True) or {}
-    username = (body.get('username') or '').strip()
-    pid = body.get('pid', 0)
-    sandbox_name = (body.get('sandbox_name') or '').strip()
-
-    if not username or not pid:
-        return {'error': 'username 和 pid 为必填参数'}, 400
-    if not isinstance(pid, int) or isinstance(pid, bool) or pid <= 0:
-        return {'error': 'pid 必须为正整数'}, 400
-    if not sandbox_name:
-        return {'error': 'sandbox_name 为必填参数'}, 400
-    if not _verify_pid_owner(pid, username):
-        return {
-            'error': f'PID {pid} 不属于用户 {username}，或进程不存在'
-        }, 403
-
-    error = _check_sandbox_owner(sandbox_name, username)
-    if error is not None:
-        return error
-
-    # 直接把 PID 写入目标 cgroup。cgroup v2 会原子地从旧 cgroup 移动
-    # 进程；先写 root 再 join 会在目标校验/写入失败时意外丢失原有隔离。
-    sbx = SbxManager.get_instance()
-    if not sbx.join_sandbox(sandbox_name, pid):
-        return {'error': '加入沙盒失败'}, 500
-
-    logger.warning("用户 %s 将 PID %s 加入沙盒 '%s'", username, pid, sandbox_name)
-    return {
-        'sandbox_name': sandbox_name,
-        'pid': pid,
-        'message': f'PID {pid} 已加入沙盒 {sandbox_name}',
-    }, 200
+    return _interactive_terminal_removed()
 
 
 @sandbox_bp.route('/status', methods=['GET'])
@@ -443,7 +240,7 @@ def sandbox_status():
     """查这个进程在哪个沙盒里。
 
     Query:
-      ?pid=12345        宿主机 PID —— 沙盒里的 shell 报自己的 $$ 就行
+      ?pid=12345        宿主机 PID —— 命令任务里的进程报自己的 PID 即可
       ?container=name   已登记容器的 Docker name/ID（私有 PID namespace）
 
     响应: { "sandbox_name": "sbx_..." | null, "sandbox": {...} | null }

@@ -204,7 +204,12 @@ def main(argv: list[str] | None = None, *, prog: str = "neubox node") -> int:
         if args.command == "sandbox":
             return _exec_or_fail(sandbox_executable_path(), list(args.args))
         if args.command == "test":
-            return _exec_or_fail(ACCEPTANCE, list(args.args))
+            forwarded = list(args.args)
+            # argparse REMAINDER keeps a leading "--"; it is a separator for
+            # the node command, not a pytest argument.
+            if forwarded[:1] == ["--"]:
+                forwarded = forwarded[1:]
+            return _exec_or_fail(ACCEPTANCE, forwarded)
         parser_instance.error(f"未知命令: {args.command}")
     except KeyboardInterrupt:
         if args.command == "pause":

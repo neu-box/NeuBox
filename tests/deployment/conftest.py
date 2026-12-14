@@ -48,8 +48,8 @@ _FILE_ORDER = (
     "test_multi_device.py",   # 3. 多卡
     "test_scheduling.py",     # 4. 调度与优先级
     "test_containers.py",     # 5. 容器 / OCI runtime
-    "test_client.py",         # 6. client(neubox) 基本路径与 shell
-    "test_client_docker.py",  # 7. client 容器路径：run / start / restart / status
+    "test_client.py",         # 6. client(neubox) 命令任务基本路径
+    "test_client_docker.py",  # 7. client 任务容器路径：run / start / status
     "test_submit_script.py",  # 8. 真 CLI 的脚本快照、退出码与容器任务
     "test_reaper.py",         # 9. 收尸：每条都要跨收尸周期
     "test_maintenance.py",    # 10. 停机维护：停/起服，必须最后
@@ -58,10 +58,9 @@ _FILE_ORDER = (
 # client 组的前置按**真实能力**判断，不比对业务版本字符串：版本号只用于展示。
 # 每条要求都是一个可执行的具体子命令/开关；缺少它就明确跳过并说明原因。
 REQUIRED_NEUBOX_COMMANDS = (
-    ("acquire",),
-    ("shell",),
     ("submit",),
     ("cancel",),
+    ("docker", "run"),
     ("docker", "status"),
     ("docker", "restart"),
     ("docker", "start"),

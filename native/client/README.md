@@ -1,32 +1,30 @@
 # Neu Box CLI (neubox)
 
-Neu Box 的终端沙盒隔离 / 命令任务提交客户端。Go 单文件静态二进制，
+Neu Box 的命令任务与设备沙盒客户端。Go 单文件静态二进制，
 **直连 Worker**（不经过 WebUI）。与 Worker 和 OCI runtime 同仓，由同一个
 `neubox` 包交付（RPM 或 DEB）：装出的用户程序只有 `neuboxd` 和 `neubox` 两个。
 
-`neubox` 有两大类用途：面向 Worker 的日常操作（`submit`/`list`/`wait`/`status`/
+`neubox` 有两大类用途：面向 Worker 的日常操作（`submit`/`list`/`wait`/
 `check`/`docker` 等，走 `NEU_BOX_URL`），以及只作用于**本机**的 `neubox node ...`
 维护命令（见下文）。客户端也能独立安装，用于远程节点上不装 Worker 的操作。
+持卡工作统一使用 `submit`；面向终端的 `shell` / `acquire` / `join` / `status` /
+`release` 入口已经移除，不会再为终端或任意 PID 创建或加入沙盒。
 
 ## 命令
 
 ```
-neubox shell [资源选项...]         新开宿主机子 shell，退出自动释放沙盒
-neubox acquire [选项...]       为当前终端同步申请沙盒
 neubox submit [选项...] -- CMD 异步提交命令任务
 neubox submit [选项...] --script FILE|-
                                提交脚本快照（- 从标准输入读取）
-neubox release [sandbox_name]  不传名称时释放当前 shell 的沙盒
 neubox cancel <id> [--kind task|acquire]
-                               取消排队中/运行中的条目（acquire 已拿到卡则就地释放）
+                               取消任务；--kind acquire 只用于历史会话收尾
 neubox docker run DOCKER_ARGS 透传 docker run，自动补沙盒 annotation
-neubox docker start 容器 [参数] 启动停止容器并借当前沙盒；-a 等原程序结束
-neubox docker restart 容器    停止运行中容器并借当前 shell 沙盒重新启动
+neubox docker start 容器 [参数] 启动停止容器并借当前任务沙盒；-a 等原程序结束
+neubox docker restart 容器    停止运行中容器并借当前任务沙盒重新启动
 neubox docker status 容器     查询 Docker 状态与 Worker 当前授权
 neubox docker exec 容器       报错并提示使用原生 docker exec
-neubox status                  当前终端的沙盒与资源
-neubox join SANDBOX            加入已有沙盒
-neubox list                    所有用户的活跃任务、申请和沙盒
+neubox devices                 每张卡的显存/利用率/实际用户/NeuBox 预留
+neubox list                    所有用户的活跃任务、历史申请和沙盒
 neubox list --history          加入近 2h 的结束记录
 neubox list --since 4h         自定义结束记录时间窗
 neubox list --sandboxes        只查看沙盒
@@ -105,7 +103,7 @@ onedir 时旧进程可能延迟加载已被替换的模块。`setup` 若因 Dock
 首次安装时 `neubox` 还不存在，用 `dnf install` / `apt-get install` 装 `neubox`，再用
 `neubox node setup` 启动。
 
-资源选项可用于 `shell`、`acquire` 和 `submit`：
+资源选项用于 `submit`：
 
 | 选项 | 说明 |
 |---|---|
@@ -114,27 +112,15 @@ onedir 时旧进程可能延迟加载已被替换的模块。`setup` 若因 Dock
 | `--device-num 2` | 自动分配卡数量；不指定任何设备选项时默认 1，`--device-num 0` 表示不申请卡 |
 | `--cpu 4` / `--mem 8` | 宿主沙盒资源上限，0 = 不限 |
 
-未指定任何设备选项（`--device`/`--devices`/`--device-num` 及 acquire 位置参数）时，
-设备数默认为 1；显式传 `--device-num 0` 表示不申请设备。
-
-`acquire` 专属选项：
-
-| 选项 | 说明 |
-|---|---|
-| `--pid 12345` | 指定 PID（默认当前 shell 的父进程） |
-| （无容器选项） | acquire 只接受宿主机 PID；申请后可用 `neubox docker run` 启动容器 |
-
-`neubox shell --device-num 2` 把 `neubox` 进程和新开的交互子 shell 放进沙盒，
-原来的宿主机 shell 不变。退出子 shell 后自动释放沙盒；长期持有或需要把当前
-shell 加入沙盒时继续使用 `acquire` / `release`。`shell` 不接受 `--pid`，
-默认启动 `$SHELL -i`，未设置 `$SHELL` 时使用 `/bin/sh -i`。
+未指定任何设备选项（`--device`/`--devices`/`--device-num`）时，设备数默认为 1；
+显式传 `--device-num 0` 表示不申请设备。
 
 命令任务统一使用 `submit`，其专属选项为：
 
 | 选项 | 说明 |
 |---|---|
 | `--priority 1` | 高优先级：0=普通，1=赶论文；不抢占已运行任务 |
-| `--timeout 30m` | 可选任务级执行时限（Go duration，如 `30m`/`90s`）；到点硬杀任务；省略不设任务级时限但仍受节点 `NEU_BOX_COMMAND_TIMEOUT` 上限约束；排队时间不计入 |
+| `--timeout 30m` | 可选任务级执行时限（Go duration，如 `30m`/`90s`）。到点是硬截止：强制杀死整个任务进程树和本任务容器，**未保存结果/检查点可能丢失**；请预留时间并主动保存检查点。排队时间不计入；省略不设用户时限，但仍受节点 `NEU_BOX_COMMAND_TIMEOUT` 上限和独立的持卡任务空闲回收策略（默认 900 秒连续低利用率）约束。显式有限时限可在资源窗口允许时让后续任务回填，但不保证启动顺序、不抢占、也不等于 `--priority 1`。 |
 | `--image IMAGE` | 使用 Worker 创建并登记的一次性容器 |
 | `--wait` | 提交后直接跟踪日志和退出状态；中断跟踪不取消任务 |
 | `--workdir PATH` | 工作目录；Host 默认提交时所在目录 |
@@ -169,11 +155,10 @@ stderr。
 传输通道不是凭证，真正的校验在 Worker 侧。
 
 `neubox docker run` 只做一件事 —— 把这行 annotation 拼出来，剩下的参数原样
-透传给 docker：
+透传给 docker。它必须运行在命令任务里（任务入口的 cgroup 决定沙盒）：
 
 ```bash
-neubox acquire
-neubox docker run --rm -it ubuntu bash
+neubox submit --wait --device-num 2 -- neubox docker run --rm -it ubuntu bash
 ```
 
 展开后是：
@@ -193,11 +178,11 @@ docker run --annotation sandbox_cgroup=<沙盒名> --rm -it ubuntu bash
 脚本中调用 `neubox docker run/start`；Docker 业务参数照原样透传。
 
 `docker start` 面向**已经停着**的容器：annotation 在建容器时就写死了、改不了，
-所以 start 走"借条"模型 —— 启动前把当前 shell 所在沙盒借给这个容器
+所以 start 走"借条"模型 —— 启动前把当前命令任务所在沙盒借给这个容器
 （`POST /container/intent`，10 秒内有效、一次性），容器启动后 Worker 的
 create/启动 hook 登记成功后确认借条；客户端随后回查状态（`GET
 /container/intent`）。借卡或确认失败时，`neubox docker start` 返回非零，并在
-已经启动容器时尝试停止它。跨 shell 换沙盒继续使用同一个受管容器要走
+已经启动容器时尝试停止它。在另一个命令任务里换沙盒继续使用同一个受管容器要走
 `neubox docker start`。原生 `docker start` 不建立新的借条，不能用它换卡。
 
 `neubox docker start CONTAINER -a` 会附着并等待原来的 ENTRYPOINT/CMD 结束。
@@ -209,8 +194,9 @@ create/启动 hook 登记成功后确认借条；客户端随后回查状态（`
 已停止容器没有当前授权；运行中但未登记的容器也没有 NeuBox 授权。
 Worker 查询失败显示 `unknown`。设备列表是授权记录，不代表驱动健康状况。
 
-运行中的受管容器要换卡，先在持有目标沙盒的 shell 中执行
-`neubox docker restart CONTAINER`。它先检查容器创建时的 annotation 和 Worker
+运行中的受管容器要换卡，先在持有目标设备授权的命令任务中执行
+`neubox docker restart CONTAINER`，例如
+`neubox submit --wait --device-num 2 --script -` 脚本里调用它。它先检查容器创建时的 annotation 和 Worker
 可达性，然后 `docker stop`，等旧登记撤销，再存借条并 `docker start`，最后确认
 借条被认领。重启会中断容器里的工作；没有 annotation 的普通容器无法靠重启
 获得设备，需用 `neubox docker run` 新建。已停止容器使用 `neubox docker start`。
@@ -328,8 +314,10 @@ Worker 不同而拒绝编译：默认取 `git describe`，可用 `NEUBOX_VERSION
 - 有 `api_version` 但 < 2 → 退出码 1（不兼容）
 - 无 `api_version` 字段（旧版 worker）→ 退出码 1（不支持 `/tasks`）
 
-排队 acquire、单条取消、按 PID 查询沙盒、容器登记与 start 借条均在本仓库的
-Worker API v2 中实现；接口细节见 [Worker API](../../docs/worker-api.md)。
+单条取消、按 PID 查询任务沙盒、容器登记与 start 借条均在本仓库的 Worker
+API v2 中实现；面向用户的终端 acquire/join 已移除（`POST /sandbox/acquire`
+与 `/sandbox/join` 固定返回 `410 interactive_terminal_removed`）。接口细节见
+[Worker API](../../docs/worker-api.md)。
 
 ## 构建与安装
 
@@ -355,16 +343,11 @@ sudo install -m 0755 neubox /usr/local/bin/neubox
 ## 示例
 
 ```bash
-# 终端独占 2 张卡
-neubox acquire --device-num 2
-# 退出前释放
-neubox release
-
-# 临时宿主机终端，退出自动释放
-neubox shell --device-num 2
-
 # 提交高优先级任务（4 卡）
 neubox submit --device-num 4 --priority 1 -- python train.py
+
+# 提交带硬执行时限的任务；到点会杀任务树，先保存检查点
+neubox submit --device-num 2 --timeout 30m -- python train.py
 
 # 队列 / 结果
 neubox list                  # 所有用户的活跃任务、申请和沙盒
@@ -376,8 +359,10 @@ neubox result --json <task_id>
 # 容器任务
 neubox submit --device-num 2 -- neubox docker run --rm ubuntu echo done
 
-# 运行中的受管容器：查看授权，进入容器，或换卡后重启
+# 运行中的受管容器：查看授权，进入容器，或在命令任务里换卡后重启
 neubox docker status my-container
 docker exec -it my-container bash
+neubox submit --wait --device-num 2 --script - <<'SH'
 neubox docker restart my-container
+SH
 ```

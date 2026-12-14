@@ -84,7 +84,7 @@ func (a *app) runDocker(args []string) int {
 	return 0
 }
 
-// runDockerStart 是 `neubox docker start`：先把这个 shell 的沙盒借给容器，
+// runDockerStart 是 `neubox docker start`：先把当前命令任务的沙盒借给容器，
 // 再真去 start。
 //
 // 为什么需要这一层：容器上那行 annotation 是**建容器时**写死的，而
@@ -245,7 +245,7 @@ func dockerStartAttachOption(options []string) (bool, error) {
 	return attached, nil
 }
 
-// lendSandboxTo 存借条：把本进程（= 当前 shell）所在的沙盒借给这个容器。
+// lendSandboxTo 存借条：把本进程（= 当前命令任务）所在的沙盒借给这个容器。
 //
 // Worker 侧自己按 PID 反查沙盒并校验属主，客户端报的就是自己的 PID —— 它说
 // 不出一个不属于自己的沙盒名。查不到沙盒、沙盒不是自己的、沙盒正在销毁，都
@@ -416,10 +416,10 @@ func shorthandContainerID(containerID string) string {
 
 // resolveOwnSandbox 反查本进程所在的沙盒，失败时自己打印错误并返回非 0 退出码。
 //
-// neubox 是 shell / acquire 管理的那个 shell 的子进程，cgroup 成员身份是继承的，
-// 所以报**自己的** PID 就能让 Worker 反查到沙盒名。查不到就报错让用户先
-// acquire —— 不猜、也不退化成"不加 annotation 照样起"：没有 annotation 的
-// 容器拿不到设备，而且是在容器内第一次初始化时才炸，比在命令行上报错难查得多。
+// neubox 是命令任务入口进程的子进程，cgroup 成员身份随之继承，所以报
+// **自己的** PID 就能让 Worker 反查到任务沙盒名。查不到就 fail-closed —— 不猜、
+// 也不退化成"不加 annotation 照样起"：没有 annotation 的容器拿不到设备，而且
+// 是在容器内第一次初始化时才炸，比在命令行上报错难查得多。
 func (a *app) resolveOwnSandbox() (string, int) {
 	// 容器里 PID 是 namespace 内视角，报给宿主机 Worker 会撞上别的进程，
 	// 反查出一个别人的沙盒名。这条是错误分支，不在主路径上；先报错，
@@ -445,7 +445,7 @@ func (a *app) resolveOwnSandbox() (string, int) {
 		return "", a.internalError("invalid_worker_response", err)
 	}
 	if response.SandboxName == nil || strings.TrimSpace(*response.SandboxName) == "" {
-		a.printError("not_in_sandbox", "当前终端未获得设备授权。请先执行 neubox shell 或 neubox acquire")
+		a.printError("not_in_sandbox", "当前进程未获得设备授权。请在命令任务中使用：neubox submit --wait --device-num N -- neubox docker run ...")
 		return "", 1
 	}
 	return strings.TrimSpace(*response.SandboxName), 0
