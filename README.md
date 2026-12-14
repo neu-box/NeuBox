@@ -68,6 +68,8 @@ Neu Box 由本仓库和 WebUI 仓库组成：
 ### 环境要求
 
 - Linux `x86_64` 或 `aarch64`，内核 5.11+，使用 systemd 与 cgroup v2
+- glibc **2.31 或更新**（Debian 11 / Ubuntu 20.04 基线）；RPM 与 DEB 都按这个
+  基线校验全部打包 ELF，目标机不再需要发行版的 libbpf1/libelf/libstdc++ 新版本
 - 内核提供 `/sys/kernel/btf/vmlinux`（通常需要启用 `CONFIG_DEBUG_INFO_BTF=y`），供
   BPF CO-RE 读取当前任务和 mount namespace
 - root 或可用的 `sudo`（安装、设备隔离与服务管理需要）
@@ -271,23 +273,38 @@ Worker、客户端与 RPM 的展示版本可以不同。部署前用 `neubox che
 
 ## 开发与测试
 
+发布包必须在 glibc 2.31 基线上构建。推荐用仓库自带的容器入口；它使用
+`deploy/container/versions.lock.json` 里固定的基础镜像、Go 与 libbpf
+版本/SHA256，材料缓存默认在 `build/portable-cache`（Git 忽略）：
+
 ```bash
 git clone --recurse-submodules https://github.com/neu-box/NeuBox.git
 cd NeuBox
 
-uv sync --frozen --all-groups
+# 仅首次需要联网：拉取固定版本输入与基础镜像，并构建 builder 镜像
+deploy/container/build_portable.sh --prepare --format rpm --profile nvidia
 
-# 构建当前架构 RPM（输出到 dist/rpm）
-uv run --frozen --group build deploy/build_release.py
-
-# 构建当前架构 DEB（输出到 dist/deb；Ubuntu 20.04 用私有 prefix + 静态 libbpf）
-uv run --frozen --group build deploy/build_release.py --format deb
+# 日常离线构建：材料不齐会直接失败，不会偷偷下载；产物写入 dist/
+deploy/container/build_portable.sh --offline --format rpm --profile nvidia
+deploy/container/build_portable.sh --offline --format deb --profile ascend
 ```
 
+容器内的打包运行默认 `--network none`，不安装宿主机依赖。离线机器用
+`python3 deploy/container/portable_inputs.py import --bundle <bundle.tar>`
+导入材料与 builder 镜像；导出见同一命令的 `export`。完整说明（静态
+libbpf、私有运行库、离线材料、开发用降级开关）见
+[构建与可移植发布](docs/build.md)。
+
+不经过容器、直接在开发机构建只适合结构验证：默认 `--target-glibc 2.31`
+会扫描**每一个**打包 ELF（含 PyInstaller 的 libpython、内部扩展和间接依赖），
+高于基线的 GLIBC/GLIBCXX 要求会拒绝构建。确需本机开发包时显式使用
+`--allow-incompatible-glibc`，产物会带 `.unportable` 标记且不更新 `latest`
+别名，不能作为发布包。
+
 构建原生沙盒还需要 GNU Make、C++17 编译器、支持 BPF target 的
-Clang、`pkg-config`、libbpf 1.0+ 开发包，以及提供 `readelf` 的
-binutils，详见
-[部署与升级手册](docs/deployment.md#构建-rpm)。
+Clang、`pkg-config`、libbpf 1.0+ 开发包（仅构建期），以及提供 `readelf`
+的 binutils，详见
+[部署与升级手册](docs/deployment.md#构建打包)。
 
 实机验收套件在 `tests/deployment/`：pytest 写的，覆盖
 基本盘、单卡、多卡、调度、容器、client、脚本提交、收尸和停机
@@ -322,6 +339,7 @@ thirds/webui/         WebUI submodule
 | 文档 | 内容 |
 |---|---|
 | [部署与升级手册](docs/deployment.md) | RPM 安装、升级、权限与日志 |
+| [构建与可移植发布](docs/build.md) | glibc 2.31 基线、静态 libbpf、私有运行库、固定输入与离线构建 |
 | [Debian/Ubuntu 手册](docs/debian.md) | DEB 安装、升级、静态 libbpf 构建与旧 /opt 迁移 |
 | [提交接口设计](docs/submit-interface-design.md) | 命令任务、容器与 submit 的交互约定；交互终端入口已移除 |
 | [Worker 配置](docs/configuration.md) | `worker.env` 变量、旧键迁移与生效方式 |

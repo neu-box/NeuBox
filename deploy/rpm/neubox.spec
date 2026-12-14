@@ -3,6 +3,19 @@
 # 默认配置 profile：只影响哪两份默认配置文件装进包里，以及源档文件名。
 # 两个 profile 装的是同一份程序，Name 相同（不能并装）。
 %{!?neu_box_profile:%global neu_box_profile nvidia}
+# 声明式运行时基线。真正的门禁在打包前扫描每一个 ELF；这个字段让目标机的
+# 包管理器也能看到最低 glibc 要求。
+%{!?neu_box_glibc_baseline:%global neu_box_glibc_baseline 2.31}
+# 打进私有目录的非 glibc 共享库 soname（由打包器生成）。这些库随包发布，
+# 不能被自动依赖生成器当成目标机必须具备的系统能力。
+%{!?neu_box_private_sonames:%global neu_box_private_sonames __neu_box_no_private_sonames__}
+
+# Debian 基线镜像上的 rpmbuild 缺省值不同（_libexecdir=/usr/lib、_unitdir 可能
+# 未定义）。安装位置是包契约的一部分，必须在 spec 里固定，不能继承构建宿主。
+%global _libexecdir /usr/libexec
+%global _unitdir /usr/lib/systemd/system
+# 不把构建机主机名写进 RPM 头。命令行还会再传一次 --define，二者取其一即可。
+%global _buildhost neu-box-build
 
 # 包名是 neubox（对外唯一的软件包）；里面的守护进程仍然叫 neuboxd，单元
 # neuboxd.service，私有目录 /usr/libexec/neu-box/neuboxd 都不改名。
@@ -20,6 +33,10 @@ Source0:        %{name}-%{neu_box_profile}-%{version}-%{release}.tar.gz
 ExclusiveArch:  x86_64 aarch64
 Requires:       /bin/bash
 Requires:       systemd
+# 目标机只需要 glibc 基线与 systemd。libelf/libzstd/zlib/libstdc++/libgcc_s
+# 等非 glibc 依赖随包放在 /usr/libexec/neu-box/lib 下，不要求目标发行版提供
+# 更新的系统副本。
+Requires:       glibc >= %{neu_box_glibc_baseline}
 
 # 旧包名是 neuboxd。Provides 让"要求 neuboxd"的依赖仍然满足；Obsoletes 让 dnf
 # 知道这是一次改名而不是另一个软件包。
@@ -37,8 +54,12 @@ Obsoletes:      neuboxd < %{version}-%{release}
 # private copies as system capabilities or turn their internal edges into host
 # dependencies. Keep automatic discovery enabled for the top-level bootloaders,
 # native sandbox, and the rest of the package.
-%global __provides_exclude_from ^%{_libexecdir}/neu-box/(neuboxd|tests)/_internal/.*\\.so.*$
+%global __provides_exclude_from ^%{_libexecdir}/neu-box/(lib/|(neuboxd|tests)/_internal/).*\\.so.*$
 %global __requires_exclude_from ^%{_libexecdir}/neu-box/(neuboxd|tests)/_internal/.*$
+# 私有目录里的库已经随包发布。自动依赖生成会为它们写 Requires，自动 Provides
+# 也会把 soname 声明成系统级能力；两者都必须压掉，否则老目标机仍然会被包管理
+# 器判定为缺依赖，或者被错误地当成 libelf/libstdc++ 的提供者。
+%global __requires_exclude %{neu_box_private_sonames}
 
 # The worker and sandbox are already-built release artifacts.  Keep this RPM
 # as their owner instead of rebuilding them in a package scriptlet.
@@ -83,6 +104,11 @@ test -x %{buildroot}%{_libexecdir}/neu-box/neu-box-nvidia-guard
 test -x %{buildroot}%{_libexecdir}/neu-box/neu-box-sandbox
 test -f %{buildroot}%{_libexecdir}/neu-box/device_block.o
 test -x %{buildroot}%{_libexecdir}/neu-box/tests/neu-box-deployment-tests
+# 私有运行时库目录、基线与许可证记录必须存在；不允许出现系统目录下的私有 .so。
+test -d %{buildroot}%{_libexecdir}/neu-box/lib
+test -f %{buildroot}%{_datadir}/neu-box/portable-runtime.json
+test -z "$(find %{buildroot}%{_libexecdir}/neu-box/lib -maxdepth 1 -name 'libc.so*' -o -name 'ld-linux*')"
+test -z "$(find %{buildroot}/usr/lib %{buildroot}/usr/lib64 -maxdepth 1 -name 'lib*.so*' 2>/dev/null)"
 # 新包绝不能再带独立的管理 CLI 程序、入口或 bundle。
 test ! -e %{buildroot}%{_sbindir}/neuboxctl
 test ! -e %{buildroot}%{_bindir}/neuboxctl
@@ -167,6 +193,8 @@ fi
 %{_libexecdir}/neu-box/neuboxd
 %attr(0755,root,root) %{_libexecdir}/neu-box/neu-box-sandbox
 %attr(0644,root,root) %{_libexecdir}/neu-box/device_block.o
+%dir %attr(0755,root,root) %{_libexecdir}/neu-box/lib
+%attr(0644,root,root) %{_libexecdir}/neu-box/lib/*
 %dir %{_libexecdir}/neu-box/tests
 %{_libexecdir}/neu-box/tests/*
 %dir %{_datadir}/neu-box
@@ -176,6 +204,9 @@ fi
 # 缺失的键找默认值（不写入 os.environ，也不覆盖旧配置）。
 %attr(0644,root,root) %{_datadir}/neu-box/worker.env.example
 %attr(0644,root,root) %{_datadir}/neu-box/manifest.json
+%attr(0644,root,root) %{_datadir}/neu-box/portable-runtime.json
+%dir %{_datadir}/neu-box/licenses
+%{_datadir}/neu-box/licenses/*
 %attr(0644,root,root) %{_unitdir}/neuboxd.service
 %config(noreplace) %attr(0640,root,root) %{_sysconfdir}/neu-box/worker.env
 %dir %attr(0750,root,root) %{_localstatedir}/lib/neu-box/worker

@@ -74,81 +74,57 @@ sudo neubox node resume
 
 ## 构建（Ubuntu 20.04 / glibc 2.31 基线）
 
-目标机是 Ubuntu 20.04（glibc 2.31），**不要**用新发行版上编译的 PyInstaller
-产物冒充兼容包。构建可以使用私有 prefix，不升级系统 Python/Go，也不安装
-Docker builder：
+DEB 与 RPM 使用同一个 glibc 2.31 基线，并**默认都静态链接 libbpf**。目标机
+不需要 libbpf1；libelf/libzstd/zlib/libstdc++/libgcc_s 等非 glibc 运行库随包
+放在 `/usr/libexec/neu-box/lib`。构建不要在 glibc 2.38 的开发机上“直接打一个
+DEB 试试”：打包器会扫描全部 ELF（含 PyInstaller 的 libpython 和内部扩展），
+高于 2.31 的 GLIBC/GLIBCXX 要求会直接拒绝。
 
-| 依赖 | 用途 |
-|---|---|
-| Python 3.11/3.12（带 `os.pidfd_open`） | PyInstaller Worker/验收套件；构建脚本会显式检查 |
-| Go 1.21.4+ | `neubox` 客户端与 OCI runtime |
-| GCC/G++ 9+、Make | native sandbox |
-| Clang（支持 BPF target） | 仅编译现有 `device_block.bpf.c`，不修改 BPF 源码 |
-| `pkg-config`、libelf/zlib/zstd 开发头 | 构建 libbpf 1.x 静态库与 native helper |
-| libbpf 1.x 的 `lib/libbpf.a` + `lib/pkgconfig/libbpf.pc` | 静态链接 native sandbox |
-| libbpf 源码的 `include/uapi`（必要时） | Ubuntu 20.04 的 `linux/bpf.h` 可能比 libbpf 1.8 的 `bpf/libbpf.h` 旧；用匹配的 UAPI 头只补 C++ 编译 include |
-| `dpkg-deb` | 生成 DEB |
-
-远程私有 prefix 示例（路径按站点替换）：
+推荐使用仓库内、可复现的容器入口（固定输入与 SHA256 在
+`deploy/container/versions.lock.json`）：
 
 ```bash
-export PATH=/home/hdd2/pengyt/tools/go/bin:$PATH
-export PYTHON=/home/hdd2/pengyt/tools/python/bin/python3.11
-export LIBBPF_PREFIX=/home/hdd2/pengyt/tools/libbpf-prefix
-# 仅当宿主 linux/bpf.h 太旧（libbpf 1.8 报 enum bpf_link_type 未声明）时：
-export LIBBPF_UAPI_DIR=$LIBBPF_PREFIX/src/libbpf/include/uapi
-export PKG_CONFIG_PATH="$LIBBPF_PREFIX/lib/pkgconfig${PKG_CONFIG_PATH:+:$PKG_CONFIG_PATH}"
-# 系统盘紧张时把 PyInstaller/Go/native 中间产物放到数据盘：
-export NEU_BOX_BUILD_ROOT=/home/hdd2/pengyt/neubox-build
+# 首次（联网）：校验/下载 Go 与 libbpf 官方档案，拉固定基础镜像并构建 builder
+deploy/container/build_portable.sh --prepare --format deb --profile nvidia
 
-$PYTHON -c 'import os, sqlite3; assert hasattr(os, "pidfd_open")'
-$PYTHON deploy/build_release.py \
-    --format deb \
-    --profile nvidia \
-    --libbpf static \
-    --static-libbpf "$LIBBPF_PREFIX/lib/libbpf.a" \
-    --libbpf-uapi-dir "$LIBBPF_UAPI_DIR" \
-    --output-dir /home/hdd2/pengyt/neubox-deb
+# 日常离线构建：默认 --network none；材料或 builder 镜像缺失直接失败
+deploy/container/build_portable.sh --offline --format deb --profile nvidia
+deploy/container/build_portable.sh --offline --format deb --profile ascend
 ```
 
-也可以直接用包装脚本：
+容器 entry 用上游未修改的 libbpf 1.8.0 源码档案，以官方
+`make -C src BUILD_STATIC_ONLY=1 PREFIX=... install` 生成 `libbpf.a`；UAPI
+头只作为旧 bullseye 内核头文件的编译 include。依赖实现源码不需要、也不会被
+阅读或修改。材料缓存默认 `build/portable-cache`（Git 忽略）；离线机器用
+`portable_inputs.py import/export` 搬运档案和 builder 镜像。完整说明见
+[构建与可移植发布](build.md)。
+
+如果只在开发机上做结构验证，可直接调用构建入口，但必须显式面对基线：
 
 ```bash
-PATH=/home/hdd2/pengyt/tools/go/bin:$PATH \
-PYTHON=/home/hdd2/pengyt/tools/python/bin/python3.11 \
-LIBBPF_PREFIX=/home/hdd2/pengyt/tools/libbpf-prefix \
-LIBBPF_UAPI_DIR=/home/hdd2/pengyt/tools/libbpf-prefix/src/libbpf/include/uapi \
-NEU_BOX_BUILD_ROOT=/home/hdd2/pengyt/neubox-build \
-./deploy/deb/build_on_ubuntu2004.sh --profile nvidia \
-    --output-dir /home/hdd2/pengyt/neubox-deb
+uv run --frozen --group build deploy/build_release.py \
+    --format deb --libbpf static --libbpf-static-lib /path/to/libbpf.a
 ```
 
-说明：
-
-- `--format rpm`（缺省）保持原有 RPM 行为和**动态 libbpf** 链接；`--format deb`
-  的 `--libbpf auto` 默认选择静态链接。显式 `--libbpf static` 需要
-  `lib/libbpf.a`；`--libbpf dynamic` 生成的 DEB 会声明 `libbpf1`，只适合已有
-  libbpf1 的目标发行版。
-- `LIBBPF_UAPI_DIR` 只把 libbpf 源码的 `include/uapi` 放到 C++ 用户态编译的
-  `CPPFLAGS` 前面，解决旧宿主 UAPI 头与 libbpf 1.8 头文件不匹配；BPF target
-  的编译规则不使用这个 include，因此不会改变 BPF object。
-- `LIBBPF_STATIC_LIB=/path/libbpf.a` 只是 Makefile 的链接开关：把 libbpf.a
-  链进 native helper，不改 BPF C 源码、程序/map/`.rodata` 布局或授权策略。
-  Ubuntu 20.04 的系统 libbpf0 不会被替换。
-- 构建架构由宿主机决定：`x86_64` → `amd64`，`aarch64` → `arm64`。在 amd64
-  Ubuntu 20.04 上构建得到目标 DEB；不要在本机用 QEMU 假装实机验收。**DEB 的
-  glibc 兼容性由构建基线决定**：在 glibc 2.38 的 ARM 开发机上构建的包只能做
-  包结构/payload contract 验证，不能称为 Ubuntu 20.04 兼容；实际 amd64 包必须
-  在 glibc 2.31 基线上构建，并在安装前用 `readelf`/`ldd` 检查。
+- 默认 `--target-glibc 2.31` 是发布门禁；`--allow-incompatible-glibc` 仅供
+  开发，产物会带 `.unportable` 版本标记、元数据标记不可移植，且不更新
+  `latest` 别名。
+- `--libbpf dynamic` 只适合已确认目标发行版提供 libbpf1 的场景；DEB 会声明
+  `libbpf1 (>= 1:1.0.0)`。发布默认是 static，DEB 的 `Depends` 只有
+  `libc6 (>= 2.31)` 与 `systemd`。
+- 构建架构由宿主机决定：`x86_64` → `amd64`，`aarch64` → `arm64`。两种架构都
+  应在各自的原生 glibc 2.31 容器中构建；不要用 QEMU 代替实机验收。
 - `--release` 可显式指定以复现构建；不指定时自动生成 UTC 构建标识。同一
   `--release` 重跑时 payload 时间戳和 `dpkg-deb` 的 `SOURCE_DATE_EPOCH` 归一，
   便于比较哈希。
 - 产物是 `dist/deb/neubox-<profile>_<version>-<release>_<arch>.deb` 和稳定别名
   `dist/deb/neubox-<profile>-latest_<arch>.deb`。
 
-构建自检会拒绝：没有 `os.pidfd_open` 的 Python、架构不匹配的 PyInstaller/Go/
-native 产物、错误的 Worker 角色/API/schema、错误 profile 配置、动态链接的
-libbpf 冒充静态包，以及静态包仍 NEEDED `libbpf.so` 的情况。
+构建自检会拒绝：没有 `os.pidfd_open` 的 Python、架构/ELF 类型不匹配、
+高于基线的 GLIBC/GLIBCXX、缺失 `DT_NEEDED` 闭包、非 `$ORIGIN` RUNPATH、
+私有目录里的 glibc/loader、动态 libbpf 冒充静态包，以及私有库出现在系统级
+RPM Provides/Requires 或错误的 DEB Depends 中。`portable-runtime.json`
+记录实际库清单、来源包、SHA256、许可证通知与基线。
 
 ## 停旧 Worker 前的 BPF verifier 预检
 
@@ -160,15 +136,18 @@ libbpf 冒充静态包，以及静态包仍 NEEDED `libbpf.so` 的情况。
 全局 pin、不修改 BPF C 源码或策略。
 
 ```bash
-export LIBBPF_PREFIX=/home/hdd2/pengyt/tools/libbpf-prefix
-export LIBBPF_UAPI_DIR=$LIBBPF_PREFIX/src/libbpf/include/uapi
-./deploy/deb/build_bpf_verifier_probe.sh
-sudo /tmp/neubox-bpf-verify-load ./device_block.o
+# 用构建缓存里的固定 libbpf prefix（或任何已验证的 prefix）
+export LIBBPF_PREFIX="$PWD/build/portable-cache/libbpf-prefix"
+export LIBBPF_UAPI_DIR="$PWD/build/portable-cache/libbpf-source/include/uapi"
+mkdir -p build/bpf-verifier-probe
+OUT="$PWD/build/bpf-verifier-probe/neubox-bpf-verify-load" \
+    ./deploy/deb/build_bpf_verifier_probe.sh
+sudo ./build/bpf-verifier-probe/neubox-bpf-verify-load ./device_block.o
 ```
 
-（远程审阅也可以用 `/tmp/neubox-bpf-verify-load.cpp` 与
-`/tmp/build-neubox-bpf-probe.sh` 两份拷贝。）非 root 运行会在 libbpf 的
-probe_loading 阶段得到 EPERM；那是权限不足，不是 verifier 结论。
+探针输出目录由 `build_bpf_verifier_probe.sh` 决定，不依赖手工拷贝到 `/tmp`。
+非 root 运行会在 libbpf 的 probe_loading 阶段得到 EPERM；那是权限不足，不是
+verifier 结论。
 
 ## 旧 `/opt` 部署的一次性迁移
 

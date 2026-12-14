@@ -37,6 +37,8 @@ def _args(**overrides):
         "release": "20261202T010203Z.abcd1234",
         "profile": "nvidia",
         "libbpf_link": "static",
+        "target_glibc": "2.31",
+        "portable": True,
     }
     values.update(overrides)
     return argparse.Namespace(**values)
@@ -69,8 +71,14 @@ def test_static_control_does_not_depend_on_libbpf1(tmp_path):
     assert "Version: 0.5.0-20261202T010203Z.abcd1234\n" in control
     assert "libbpf1" not in control.split("Description:", 1)[0]
     assert "libc6 (>= 2.31)" in control
-    assert "libelf1" in control
     assert "systemd" in control
+    # The non-glibc closure travels privately; those system packages are no
+    # longer install/runtime requirements.
+    for bundled in ("libelf1", "libzstd1", "zlib1g", "libstdc++6", "libgcc-s1"):
+        assert bundled not in control.split("Description:", 1)[0], bundled
+    assert "X-Neu-Box-Glibc-Baseline: 2.31" in control
+    assert "X-Neu-Box-Portable: yes" in control
+    assert "X-Neu-Box-Private-Libraries: /usr/libexec/neu-box/lib" in control
 
 
 def test_dynamic_control_declares_libbpf1(tmp_path):
@@ -81,6 +89,17 @@ def test_dynamic_control_declares_libbpf1(tmp_path):
     control = (stage / "DEBIAN" / "control").read_text(encoding="utf-8")
     assert "Architecture: arm64\n" in control
     assert "libbpf1 (>= 1:1.0.0)" in control
+
+
+def test_unportable_development_package_is_marked(tmp_path):
+    stage = tmp_path / "stage"
+    (stage / "usr" / "bin").mkdir(parents=True)
+    (stage / "usr" / "bin" / "neuboxd").write_bytes(b"x")
+    build_deb._write_control(
+        _args(portable=False), stage, architecture="amd64",
+    )
+    control = (stage / "DEBIAN" / "control").read_text(encoding="utf-8")
+    assert "X-Neu-Box-Portable: no" in control
 
 
 def test_conffiles_and_maintainer_scripts_are_installed(tmp_path):
@@ -159,10 +178,15 @@ def test_build_release_has_explicit_format_and_link_modes():
     assert 'choices=("rpm", "deb")' in build_release_source
     assert 'default="rpm"' in build_release_source
     assert 'choices=("auto", "dynamic", "static")' in build_release_source
+    assert 'default="static"' in build_release_source
+    assert '--target-glibc' in build_release_source
+    assert 'default="2.31"' in build_release_source
+    assert '--allow-incompatible-glibc' in build_release_source
     assert "deploy\" / args.format / (" in build_release_source
     assert '"build_rpm.py" if args.format == "rpm" else "build_deb.py"' in build_release_source
-    assert "--libbpf-static-lib" in build_release_source
-    assert "--libbpf-uapi-dir" in build_release_source
+    assert '"--libbpf-static-lib"' in build_release_source
+    assert '"--libbpf-uapi-dir"' in build_release_source
+    assert '"--libbpf-link", libbpf_mode' in build_release_source
     assert "LIBBPF_STATIC_LIB=" in build_release_source
     assert "NEU_BOX_LIBBPF_UAPI_DIR" in build_release_source
 
@@ -175,6 +199,11 @@ def test_makefile_static_libbpf_is_opt_in_and_keeps_dynamic_default():
     assert "sed 's/-lbpf//g'" in makefile
     # 默认分支仍是原来的动态链接。
     assert "$(shell $(PKG_CONFIG) --libs libbpf 2>/dev/null)" in makefile
+    # The packaged helper resolves private libraries beside itself; this is a
+    # link flag only and never sets LD_LIBRARY_PATH.
+    assert "SANDBOX_RUNPATH ?= $$ORIGIN/lib" in makefile
+    assert "-Wl,-rpath,'$(SANDBOX_RUNPATH)'" in makefile
+    assert "export LD_LIBRARY_PATH" not in makefile
 
 
 def test_deb_payload_is_composed_from_the_shared_rpm_rootfs():

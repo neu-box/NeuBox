@@ -35,7 +35,14 @@ NATIVE_FORMAT_SOURCES := $(NATIVE_CPP_SOURCES) \
 REQUIRED_CPPFLAGS := -D_GNU_SOURCE -D_FORTIFY_SOURCE=2 -I$(PROJECT_DIR)/src
 REQUIRED_CXXFLAGS := -std=c++17 -O3 -DNDEBUG -fPIE \
 	-fstack-protector-strong -Wall -Wextra -Wformat=2 -Wshadow -Wconversion
-REQUIRED_LDFLAGS := -pie -Wl,-z,relro -Wl,-z,now -Wl,-z,noexecstack
+# The packaged helper resolves its non-glibc shared libraries from the
+# package-private directory beside it (/usr/libexec/neu-box/lib).  A
+# $ORIGIN-relative RUNPATH is relocatable, does not need LD_LIBRARY_PATH and is
+# therefore never inherited by user tasks or vendor tools.  This is a link flag
+# only; the BPF object and its program/map policy are unchanged.
+SANDBOX_RUNPATH ?= $$ORIGIN/lib
+REQUIRED_LDFLAGS := -pie -Wl,-z,relro -Wl,-z,now -Wl,-z,noexecstack \
+	-Wl,-rpath,'$(SANDBOX_RUNPATH)'
 LIBBPF_CFLAGS := $(shell $(PKG_CONFIG) --cflags libbpf 2>/dev/null)
 # Default keeps the RPM's dynamic link against the system libbpf.so (ABI
 # compatible with the RPM dependency).  Pass

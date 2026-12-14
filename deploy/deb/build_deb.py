@@ -46,21 +46,17 @@ _DEB_VERSION = re.compile(r"[0-9][A-Za-z0-9.+~]*")
 _DEB_RELEASE = re.compile(r"[A-Za-z0-9.+~]+")
 _EPOCH_FROM_RELEASE = re.compile(r"^(\d{8}T\d{6})Z\.")
 
-# Runtime dependencies for the static-libbpf build used on Ubuntu 20.04.
-# libbpf.a itself is linked into the native sandbox; libelf/zlib/zstd and the
-# C++ runtime remain dynamically linked from the base system.
+# The package-private /usr/libexec/neu-box/lib closes the non-glibc closure
+# (libelf, libzstd, zlib, libstdc++, libgcc_s, ...).  The only system baseline
+# the package still needs is glibc plus systemd; a dynamic libbpf build adds
+# the distribution libbpf1 explicitly.
 STATIC_DEPENDS = (
-    "libc6 (>= 2.31)",
-    "libelf1 (>= 0.176)",
-    "libzstd1 (>= 1.4.4)",
-    "zlib1g (>= 1:1.2.11)",
-    "libstdc++6 (>= 9)",
-    "libgcc-s1",
+    "libc6 (>= {glibc})",
     "systemd",
 )
-DYNAMIC_DEPENDS = (
+DYNAMIC_EXTRA_DEPENDS = (
     "libbpf1 (>= 1:1.0.0)",
-) + STATIC_DEPENDS
+)
 
 
 def _deb_architecture() -> str:
@@ -152,12 +148,19 @@ def _copy_tree(source: Path, destination: Path) -> None:
     shutil.copytree(source, destination, symlinks=True)
 
 
+def _depends(args: argparse.Namespace) -> tuple[str, ...]:
+    baseline = getattr(args, "target_glibc", "2.31")
+    depends = [entry.format(glibc=baseline) for entry in STATIC_DEPENDS]
+    if getattr(args, "libbpf_link", "static") == "dynamic":
+        depends = list(DYNAMIC_EXTRA_DEPENDS) + depends
+    return tuple(depends)
+
+
 def _write_control(
     args: argparse.Namespace, stage: Path, *, architecture: str,
 ) -> None:
-    depends = (
-        STATIC_DEPENDS if args.libbpf_link == "static" else DYNAMIC_DEPENDS
-    )
+    depends = _depends(args)
+    portable = "yes" if getattr(args, "portable", True) else "no"
     control = (
         f"Package: {PACKAGE_NAME}\n"
         f"Version: {args.version}-{args.release}\n"
@@ -167,6 +170,9 @@ def _write_control(
         "Maintainer: Neu Box contributors <noreply@neu-box.local>\n"
         f"Installed-Size: {_installed_size(stage)}\n"
         f"Depends: {', '.join(depends)}\n"
+        f"X-Neu-Box-Glibc-Baseline: {getattr(args, 'target_glibc', '2.31')}\n"
+        f"X-Neu-Box-Portable: {portable}\n"
+        "X-Neu-Box-Private-Libraries: /usr/libexec/neu-box/lib\n"
         "Homepage: https://github.com/neu-box/NeuBox\n"
         "Description: Neu Box Worker, client, and OCI runtime\n"
         " Neu Box runs accelerator jobs and enforces their device isolation on\n"
@@ -177,6 +183,11 @@ def _write_control(
         " .\n"
         " The package ships the same programs for both profiles; only the\n"
         " default /etc/neu-box/worker.env and runtime.env.example differ.\n"
+        " .\n"
+        " Non-glibc shared libraries (libelf, libzstd, zlib, libstdc++,\n"
+        " libgcc_s, ...) are shipped in /usr/libexec/neu-box/lib and resolved\n"
+        " with \\$ORIGIN RUNPATHs; glibc and the dynamic loader stay system\n"
+        " dependencies.\n"
     )
     control_path = stage / "DEBIAN" / "control"
     control_path.parent.mkdir(parents=True, exist_ok=True)
@@ -299,23 +310,60 @@ def _publish(source: Path, destination: Path) -> None:
     build_rpm._publish_file(source, destination)
 
 
-def main() -> int:
+def _verify_deb_metadata(package: Path, args: argparse.Namespace) -> None:
+    """Reject a DEB whose Depends do not describe the real system baseline."""
+    if not shutil.which("dpkg-deb"):
+        raise SystemExit("dpkg-deb is required to verify the built package")
+    fields = build_rpm._capture(
+        ["dpkg-deb", "-f", str(package), "Depends", "X-Neu-Box-Portable"],
+        f"querying built DEB metadata: {package}",
+    ).splitlines()
+    # dpkg-deb -f prints bare values (one per requested field), not "Field: ".
+    depends_line = fields[0] if fields else ""
+    declared = {
+        entry.strip()
+        for entry in depends_line.split(",")
+        if entry.strip()
+    }
+    expected = set(_depends(args))
+    if declared != expected:
+        raise SystemExit(
+            "DEB Depends do not describe the portable runtime baseline: "
+            f"got {sorted(declared)}, expected {sorted(expected)}"
+        )
+    portable_value = fields[1].strip() if len(fields) > 1 else ""
+    expected_portable = "yes" if getattr(args, "portable", True) else "no"
+    if portable_value != expected_portable:
+        raise SystemExit(
+            f"DEB portability marker is missing or wrong: {portable_value!r}"
+        )
+    listing = build_rpm._capture(
+        ["dpkg-deb", "-c", str(package)], f"listing built DEB files: {package}",
+    ).splitlines()
+    private = [line for line in listing if "/usr/libexec/neu-box/lib/" in line]
+    if not private:
+        raise SystemExit(
+            "DEB does not contain the private runtime library directory"
+        )
+    if not any("portable-runtime.json" in line for line in listing):
+        raise SystemExit("DEB does not contain portable-runtime.json")
+    for line in listing:
+        if re.search(r"/usr/lib(?:64)?/[^\s]*\.so", line):
+            raise SystemExit(
+                "DEB installs a shared library outside the private directory: "
+                f"{line.strip()}"
+            )
+
+
+def _parser() -> argparse.ArgumentParser:
     parser = build_rpm._parser(
         description=__doc__,
         default_output_dir=ROOT / "dist" / "deb",
         include_source_only=False,
     )
-    parser.add_argument(
-        "--libbpf-link",
-        choices=("static", "dynamic"),
-        default="static",
-        help=(
-            "how the native sandbox links libbpf. static (default) is the "
-            "Ubuntu 20.04-compatible mode: libbpf.a is linked into the helper, "
-            "so the package does not require libbpf1. dynamic keeps the RPM's "
-            "libbpf.so link and declares a libbpf1 dependency"
-        ),
-    )
+    # The DEB release default is static libbpf, like the RPM.  ``auto`` (the
+    # shared parser default) is resolved to static in build_rpm._validate_args.
+    parser.set_defaults(libbpf_link="static")
     parser.add_argument(
         "--stage-dir",
         type=build_rpm._path,
@@ -336,6 +384,11 @@ def main() -> int:
             "(default: SOURCE_DATE_EPOCH, the release timestamp, or 0)"
         ),
     )
+    return parser
+
+
+def main() -> int:
+    parser = _parser()
     args = parser.parse_args()
     if args.stage_only and args.stage_dir is None:
         parser.error("--stage-only requires --stage-dir")
@@ -347,7 +400,6 @@ def main() -> int:
 
     # build_rpm's validation is the shared payload contract: worker probe,
     # architecture, migrations, handlers, profiles, external input gate, ...
-    args.libbpf_link = getattr(args, "libbpf_link", "static")
     build_rpm._validate_args(args)
     _validate_debian_version(args)
     _validate_libbpf_link(args)
@@ -356,7 +408,6 @@ def main() -> int:
     epoch = _source_date_epoch(args.release, args.source_date_epoch)
     output_dir = args.output_dir
     output_dir.mkdir(parents=True, exist_ok=True)
-    versioned_name, latest_name = _package_names(args, architecture)
 
     temporary_root: Path | None = None
     if args.stage_dir is not None:
@@ -371,7 +422,11 @@ def main() -> int:
         stage = temporary_root / "stage"
         stage.mkdir()
     try:
+        # _compose_stage performs the shared portable-runtime gating and may
+        # append the .unportable marker to args.release, so artifact names must
+        # be computed afterwards.
         _compose_stage(args, stage, epoch)
+        versioned_name, latest_name = _package_names(args, architecture)
         if args.stage_only:
             print(stage)
             return 0
@@ -379,9 +434,10 @@ def main() -> int:
             (temporary_root or stage.parent) / versioned_name
         )
         _build(stage, package, epoch)
+        _verify_deb_metadata(package, args)
         destination = output_dir / versioned_name
         _publish(package, destination)
-        if args.latest_alias:
+        if args.latest_alias and getattr(args, "portable", True):
             _publish(destination, output_dir / latest_name)
     finally:
         if temporary_root is not None:

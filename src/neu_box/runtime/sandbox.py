@@ -19,6 +19,7 @@ from typing import List, Optional
 from neu_box.config import sandbox_executable_path
 from neu_box.execution.kill import DEFAULT_KILL_TIMEOUT, hard_kill_cgroup
 from neu_box.runtime import bpf_policy, cgroup, devices, protection
+from neu_box.runtime.libraries import sanitize_execution_environment
 from neu_box.runtime.containers import (
     ContainerIdentity,
     DockerExecutorError,
@@ -189,7 +190,13 @@ class SbxManager:
         if os.path.isfile(object_path):
             cmd.extend(['--bpf-object', object_path])
         cmd.extend(args)
-        return subprocess.run(cmd, capture_output=True, text=True, timeout=30)
+        return subprocess.run(
+            cmd, capture_output=True, text=True, timeout=30,
+            # Do not hand the Worker's private PyInstaller library directory to
+            # the native helper: its own $ORIGIN RUNPATH is authoritative, and
+            # LD_LIBRARY_PATH would otherwise take precedence over it.
+            env=sanitize_execution_environment(os.environ),
+        )
 
     def _reserved_devices_for_owner(self, name: str,
                                     cgroup_id: int) -> set[str]:

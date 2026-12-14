@@ -1,18 +1,15 @@
 #!/bin/sh
-# Ubuntu 20.04 / glibc 2.31 build entry point for the DEB.
+# Legacy manual glibc 2.31 build entry for the DEB.
 #
-# It deliberately does not install anything and does not use a Docker builder:
-# point PYTHON at a private Python 3.11+ (with os.pidfd_open), put the private
-# Go toolchain first on PATH, and point LIBBPF_PREFIX at a libbpf 1.x prefix
-# that contains lib/pkgconfig/libbpf.pc and lib/libbpf.a.  If Ubuntu 20.04's
-# system linux/bpf.h is older than libbpf's bpf/libbpf.h, also set
-# LIBBPF_UAPI_DIR to the libbpf source include/uapi directory.
+# Prefer the committed, reproducible container workflow:
+#   deploy/container/build_portable.sh --offline --format deb
 #
-# Example (paths are site-owned):
-#   PATH=/data/pengyt/tools/go/bin:$PATH \
-#   PYTHON=/data/pengyt/tools/python/bin/python3.11 \
-#   LIBBPF_PREFIX=/data/pengyt/tools/libbpf-prefix \
-#   ./deploy/deb/build_on_ubuntu2004.sh --profile nvidia --output-dir dist/deb
+# This script remains for site-owned manual builds.  It does not install
+# anything or use a Docker builder: point PYTHON at a Python 3.11+ (with
+# os.pidfd_open), put the Go toolchain first on PATH, and point LIBBPF_PREFIX at
+# a libbpf 1.x prefix that contains lib/pkgconfig/libbpf.pc, lib/libbpf.a and
+# licenses/ (LICENSE/COPYING).  If the host linux/bpf.h is older than libbpf's
+# bpf/libbpf.h, set LIBBPF_UAPI_DIR to the matching include/uapi directory.
 #
 # The native sandbox is linked with libbpf.a.  The BPF object and its
 # program/map/rodata layout are unchanged; libbpf1 is not needed on the target
@@ -23,6 +20,10 @@ ROOT=$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd)
 PYTHON=${PYTHON:-python3.11}
 LIBBPF_PREFIX=${LIBBPF_PREFIX:-}
 LIBBPF_A=${LIBBPF_A:-}
+LIBBPF_LICENSE_DIR=${LIBBPF_LICENSE_DIR:-}
+if [ -z "$LIBBPF_LICENSE_DIR" ] && [ -d "${LIBBPF_PREFIX:-/nonexistent}/licenses" ]; then
+    LIBBPF_LICENSE_DIR="$LIBBPF_PREFIX/licenses"
+fi
 
 if [ -z "$LIBBPF_PREFIX" ] && [ -z "$LIBBPF_A" ]; then
     echo "set LIBBPF_PREFIX (recommended) or LIBBPF_A to the private libbpf 1.x prefix" >&2
@@ -47,4 +48,5 @@ exec "$PYTHON" "$ROOT/deploy/build_release.py" \
     --format deb \
     --libbpf static \
     --libbpf-static-lib "$LIBBPF_A" \
+    ${LIBBPF_LICENSE_DIR:+--libbpf-license-dir "$LIBBPF_LICENSE_DIR"} \
     "$@"

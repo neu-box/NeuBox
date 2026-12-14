@@ -21,6 +21,9 @@ ROOT = Path(__file__).resolve().parents[2]
 RPM_DIR = Path(__file__).resolve().parent
 DEFAULT_BUILD = ROOT / "build" / "release"
 
+sys.path.insert(0, str(ROOT / "deploy"))
+import portable_runtime  # noqa: E402
+
 # 打包的 OCI runtime 组件。前两个是 wrapper 与登记 hook，后两个是独立的驱动
 # 处理程序（driver handler）——加厂商只要往这里和 build_release.py 的同一份清单
 # 里加名字，不用动 runtime 主路径。
@@ -663,6 +666,78 @@ def _parser(
         help="prebuilt PyInstaller onedir bundle of the deployment suite",
     )
     parser.add_argument(
+        "--libbpf-link",
+        choices=("auto", "static", "dynamic"),
+        default="auto",
+        help=(
+            "how the native sandbox links libbpf. auto selects static for both "
+            "RPM and DEB (the release default): libbpf.a is linked into the "
+            "helper, so the target does not need libbpf1. dynamic keeps the "
+            "libbpf.so link and declares the matching system dependency; it is "
+            "a development option for distributions that already have libbpf1"
+        ),
+    )
+    parser.add_argument(
+        "--target-glibc",
+        default=portable_runtime.DEFAULT_GLIBC_BASELINE,
+        metavar="X.Y",
+        help=(
+            "declared glibc baseline for every packaged ELF (default: "
+            f"{portable_runtime.DEFAULT_GLIBC_BASELINE}, Debian 11/Ubuntu 20.04). "
+            "Newer GLIBC symbol requirements reject the build unless "
+            "--allow-incompatible-glibc is given"
+        ),
+    )
+    parser.add_argument(
+        "--target-glibcxx",
+        default=None,
+        metavar="X.Y.Z",
+        help=(
+            "GLIBCXX baseline for ELFs that use the system libstdc++ (default: "
+            "not applied when the C++ runtime is shipped privately, which is "
+            "the release case)"
+        ),
+    )
+    parser.add_argument(
+        "--allow-incompatible-glibc",
+        action="store_true",
+        help=(
+            "development override: build even when a packaged ELF requires a "
+            "newer glibc than --target-glibc. The artifact is marked "
+            "non-portable in its version/filename and metadata; never use it "
+            "for a release"
+        ),
+    )
+    parser.add_argument(
+        "--libbpf-license-dir",
+        type=_path,
+        default=None,
+        metavar="DIR",
+        help=(
+            "directory with LICENSE/COPYING notices from the verified libbpf "
+            "archive/prefix. Required for static libbpf releases so the "
+            "privately linked runtime carries its attribution"
+        ),
+    )
+    parser.add_argument(
+        "--libbpf-version",
+        default=None,
+        metavar="VERSION",
+        help="libbpf version recorded in portable-runtime.json (static linkage)",
+    )
+    parser.add_argument(
+        "--library-search-dir",
+        action="append",
+        default=[],
+        type=_path,
+        metavar="DIR",
+        help=(
+            "extra build-environment directory used to resolve non-glibc "
+            "DT_NEEDED entries for the package-private library closure. The "
+            "helper only reads files already present; it never downloads"
+        ),
+    )
+    parser.add_argument(
         "--output-dir",
         type=_path,
         default=default_output_dir or ROOT / "dist" / "rpm",
@@ -695,6 +770,14 @@ def _parser(
     return parser
 
 
+def _normalise_libbpf_mode(args: argparse.Namespace) -> None:
+    """Resolve ``auto`` to the release default without touching payload files."""
+    if getattr(args, "libbpf_link", "auto") == "auto":
+        args.libbpf_link = "static"
+    if args.libbpf_link not in {"static", "dynamic"}:
+        raise SystemExit(f"unknown libbpf link mode: {args.libbpf_link}")
+
+
 def _validate_args(args: argparse.Namespace) -> None:
     if not _RELEASE_PATTERN.fullmatch(args.version):
         raise SystemExit("RPM version must be path-safe and must not contain '-'")
@@ -702,6 +785,22 @@ def _validate_args(args: argparse.Namespace) -> None:
         raise SystemExit("RPM release must be path-safe and must not contain '-'")
     if platform.machine() not in {"x86_64", "aarch64"}:
         raise SystemExit(f"unsupported build architecture: {platform.machine()}")
+
+    # Both formats default to a statically linked libbpf: the target then never
+    # needs a distribution libbpf1 package, which older glibc 2.31 images do not
+    # provide.  ``dynamic`` stays available for explicit development builds.
+    _normalise_libbpf_mode(args)
+    try:
+        baseline = portable_runtime.parse_version(args.target_glibc)
+        if args.target_glibcxx is not None:
+            portable_runtime.parse_glibcxx_version(args.target_glibcxx)
+    except portable_runtime.PortabilityError as exc:
+        raise SystemExit(str(exc)) from exc
+    if baseline is None:
+        raise SystemExit("--target-glibc must be a major.minor version")
+    args.target_glibc = portable_runtime.format_version(baseline)
+    if getattr(args, "library_search_dir", None) is None:
+        args.library_search_dir = []
 
     worker_config, runtime_config = resolve_profile(args)
     args.resolved_config = worker_config
@@ -873,6 +972,49 @@ def _compose_rootfs(args: argparse.Namespace, rootfs: Path) -> dict:
     )
     if tests_entry.is_file():
         tests_entry.chmod(0o755)
+
+    # Collect the non-glibc closure privately and gate every packaged ELF on the
+    # declared glibc baseline.  This runs on the composed rootfs, after the
+    # PyInstaller bundles and the native helper have been copied, so it sees
+    # exactly what the package ships (including libpython and extensions).
+    search_dirs = [args.sandbox_executable.parent, *(args.library_search_dir or [])]
+    try:
+        portable = portable_runtime.assemble_portable_runtime(
+            rootfs,
+            machine=platform.machine(),
+            target_glibc=args.target_glibc,
+            target_glibcxx=args.target_glibcxx,
+            libbpf_link=args.libbpf_link,
+            search_dirs=search_dirs,
+            allow_incompatible_glibc=getattr(
+                args, "allow_incompatible_glibc", False,
+            ),
+            static_libbpf_license_dir=getattr(
+                args, "libbpf_license_dir", None,
+            ),
+            static_libbpf_version=getattr(args, "libbpf_version", None),
+            require_static_libbpf_licenses=args.libbpf_link == "static",
+        )
+    except portable_runtime.PortabilityError as exc:
+        raise SystemExit(str(exc)) from exc
+    args.portable = portable["portable"]
+    args.private_sonames = portable["private_sonames"]
+    if not args.portable:
+        # A development build above the declared baseline must be visibly
+        # different from a release artifact and must never refresh the stable
+        # "latest" alias.
+        print(
+            "warning: package exceeds the declared glibc baseline; marking it "
+            "as non-portable (.unportable release suffix)",
+            flush=True,
+        )
+        args.release = portable_runtime.mark_unportable_release(args.release)
+    print(
+        "info: portable runtime "
+        + portable_runtime.summarize_target(portable["target"])
+        + f" private_libraries={len(portable['libraries'])}",
+        flush=True,
+    )
     _copy_file(
         args.unit,
         rootfs / "usr" / "lib" / "systemd" / "system" / "neuboxd.service",
@@ -939,6 +1081,7 @@ def _compose_rootfs(args: argparse.Namespace, rootfs: Path) -> dict:
             "daemon": "/usr/libexec/neu-box/neuboxd/neuboxd",
             "node_maintenance": "__node_maintenance__",
         },
+        "runtime_baseline": portable_runtime.metadata_for_manifest(portable),
         "upgrade": "node-update",
     }
     manifest_path = rootfs / "usr" / "share" / "neu-box" / "manifest.json"
@@ -991,29 +1134,57 @@ def _compose_source(args: argparse.Namespace, topdir: Path) -> tuple[Path, Path]
 
                 tar.add(source_root, arcname=name, filter=normalize)
     spec = specs / f"{PACKAGE_NAME}-{args.profile}.spec"
-    spec_template = (RPM_DIR / "neubox.spec").read_text(
-        encoding="utf-8"
-    )
     # 三个宏都在生成的 spec 里固化：`--source-only` 导出的 spec 必须能脱离
     # 命令行 --define 独立 rpmbuild，否则 Ascend 的 spec 会退回缺省 nvidia 去找
     # 一份不存在的源档。
-    spec.write_text(
-        spec_template.replace(
+    spec.write_text(_render_spec(args), encoding="utf-8")
+    return archive, spec
+
+
+def _render_spec(args: argparse.Namespace) -> str:
+    """Render the repository spec with the release-specific macro values.
+
+    Everything that must also work when the generated spec is used directly
+    (``--source-only``) is written into the file: version, release, profile, the
+    declared glibc baseline and the list of privately shipped sonames whose
+    automatic RPM dependencies/provides must be suppressed.
+    """
+    spec_template = (RPM_DIR / "neubox.spec").read_text(encoding="utf-8")
+    baseline = getattr(args, "target_glibc", portable_runtime.DEFAULT_GLIBC_BASELINE)
+    sonames = list(getattr(args, "private_sonames", []) or [])
+    replacements = (
+        (
             "%{!?neu_box_version:%global neu_box_version 0.0.0}",
             f"%global neu_box_version {args.version}",
-            1,
-        ).replace(
+        ),
+        (
             "%{!?neu_box_release:%global neu_box_release 1}",
             f"%global neu_box_release {args.release}",
-            1,
-        ).replace(
+        ),
+        (
             "%{!?neu_box_profile:%global neu_box_profile nvidia}",
             f"%global neu_box_profile {args.profile}",
-            1,
         ),
-        encoding="utf-8",
+        (
+            "%{!?neu_box_glibc_baseline:%global neu_box_glibc_baseline "
+            f"{portable_runtime.DEFAULT_GLIBC_BASELINE}}}",
+            f"%global neu_box_glibc_baseline {baseline}",
+        ),
+        (
+            "%{!?neu_box_private_sonames:%global neu_box_private_sonames "
+            "__neu_box_no_private_sonames__}",
+            "%global neu_box_private_sonames "
+            + portable_runtime.spec_escape(
+                portable_runtime.private_requires_exclude(sonames),
+            ),
+        ),
     )
-    return archive, spec
+    text = spec_template
+    for placeholder, value in replacements:
+        if placeholder not in text:
+            raise SystemExit(f"spec template is missing macro placeholder: {placeholder}")
+        text = text.replace(placeholder, value, 1)
+    return text
 
 
 def _profile_source_name(name: str, profile: str, release: str) -> str:
@@ -1037,6 +1208,57 @@ def _profile_package_name(name: str, profile: str) -> str:
     if not name.startswith(prefix):
         raise SystemExit(f"unexpected RPM file name: {name}")
     return f"{prefix}{profile}-{name[len(prefix):]}"
+
+
+def _query_rpm_package(package: Path, *arguments: str) -> str:
+    return _capture(
+        ["rpm", "-qp", *arguments, str(package)],
+        f"querying the built RPM metadata: {package}",
+    )
+
+
+def _verify_rpm_metadata(package: Path, args: argparse.Namespace) -> None:
+    """Reject an RPM that would advertise bundled libraries as system deps."""
+    buildhost = _query_rpm_package(package, "--qf", "%{BUILDHOST}").strip()
+    if buildhost != "neu-box-build":
+        raise SystemExit(
+            "RPM BuildHost leaks the builder hostname: "
+            f"{buildhost!r} (expected 'neu-box-build')"
+        )
+    files = _capture(
+        ["rpm", "-qpl", str(package)], "listing built RPM files",
+    ).splitlines()
+    private_prefix = "/usr/libexec/neu-box/lib/"
+    if not any(path.startswith(private_prefix) for path in files):
+        raise SystemExit("RPM does not contain the private runtime library directory")
+    for path in files:
+        if re.match(r"^/usr/lib(?:64)?/.*\.so", path):
+            raise SystemExit(
+                f"RPM installs a shared library outside the private directory: {path}"
+            )
+    provides = _query_rpm_package(package, "--provides").splitlines()
+    requires = _query_rpm_package(package, "--requires").splitlines()
+    bundled = set(getattr(args, "private_sonames", []) or [])
+    for soname in bundled:
+        pattern = re.compile(rf"^{re.escape(soname)}(?:\(|$)")
+        for line in provides:
+            if pattern.match(line.strip()):
+                raise SystemExit(
+                    f"RPM advertises privately bundled {soname!r} as a system "
+                    f"capability: {line.strip()}"
+                )
+        for line in requires:
+            if pattern.match(line.strip()):
+                raise SystemExit(
+                    f"RPM still requires system {soname!r}; it is shipped "
+                    f"privately: {line.strip()}"
+                )
+    declared = {line.strip() for line in requires}
+    expected = f"glibc >= {getattr(args, 'target_glibc', '2.31')}"
+    if expected not in declared:
+        raise SystemExit(
+            f"RPM metadata does not declare the runtime baseline {expected!r}"
+        )
 
 
 def main() -> int:
@@ -1073,12 +1295,23 @@ def main() -> int:
             f"_topdir {topdir}",
             "--define",
             f"_tmppath {topdir / 'TMP'}",
+            # A Debian-based baseline image has different rpmbuild defaults.
+            # These are canonical installed locations, not host-derived ones.
+            "--define",
+            "_libexecdir /usr/libexec",
+            "--define",
+            "_unitdir /usr/lib/systemd/system",
+            # Never leak the builder hostname into the RPM header.
+            "--define",
+            "_buildhost neu-box-build",
             "--define",
             f"neu_box_version {args.version}",
             "--define",
             f"neu_box_release {args.release}",
             "--define",
             f"neu_box_profile {args.profile}",
+            "--define",
+            f"neu_box_glibc_baseline {args.target_glibc}",
         ]
         command.append(str(spec))
         _run(command)
@@ -1087,13 +1320,14 @@ def main() -> int:
         if not packages:
             raise SystemExit("rpmbuild completed without producing an RPM")
         for package in packages:
+            _verify_rpm_metadata(package, args)
             # 两个 profile 的 RPM Name 都是 neubox（不可能并装），只有默认配置
             # 不同，所以产物文件名必须带上 profile，否则同版本的两个构建会互相
             # 覆盖。
             destination = args.output_dir / _profile_package_name(
                 package.name, args.profile)
             _publish_file(package, destination)
-            if args.latest_alias:
+            if args.latest_alias and args.portable:
                 # 稳定别名：`neubox node update` 有一条固定命令，不用手抄构建
                 # 号，也不会让 shell 通配符展开成多个参数。别名同样按 profile
                 # 区分。真实带构建号的产物仍然保留，用于排错和复现。

@@ -192,6 +192,16 @@ def _build_worker(dist_dir: Path, work_dir: Path) -> None:
     # 多个 PyInstaller 产物共用同一个 --distpath，所以只清自己的目录。
     shutil.rmtree(dist_dir / "neuboxd", ignore_errors=True)
     shutil.rmtree(work_dir, ignore_errors=True)
+    # A clean builder image does not install the project; make the current
+    # source tree importable for PyInstaller's pre-Analysis collection.  Keep
+    # any caller-provided entries after ours, without depending on them.
+    environment = os.environ.copy()
+    source = str((ROOT / "src").resolve())
+    existing = [
+        entry for entry in environment.get("PYTHONPATH", "").split(os.pathsep)
+        if entry and entry != source
+    ]
+    environment["PYTHONPATH"] = os.pathsep.join([source, *existing])
     _run([
         sys.executable,
         "-m", "PyInstaller",
@@ -201,7 +211,7 @@ def _build_worker(dist_dir: Path, work_dir: Path) -> None:
         "--distpath", str(dist_dir),
         "--workpath", str(work_dir),
         str(ROOT / "deploy" / "pyinstaller" / "neuboxd.spec"),
-    ])
+    ], env=environment)
 
 
 def _check_maintenance_mode(bundle: Path) -> None:
@@ -292,16 +302,15 @@ def _static_libbpf(args: argparse.Namespace) -> Path:
     )
 
 
-def main() -> int:
-    _require_pidfd_open()
+def _parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
         "--format",
         choices=("rpm", "deb"),
         default="rpm",
         help=(
-            "package format (default: rpm). deb is intended for "
-            "Debian/Ubuntu and defaults to a statically linked libbpf"
+            "package format (default: rpm). Both formats default to a "
+            "statically linked libbpf and the declared glibc baseline"
         ),
     )
     parser.add_argument(
@@ -312,11 +321,12 @@ def main() -> int:
     parser.add_argument(
         "--libbpf",
         choices=("auto", "dynamic", "static"),
-        default="auto",
+        default="static",
         help=(
-            "native sandbox libbpf link mode. auto selects dynamic for rpm "
-            "(existing RPM behavior) and static for deb (Ubuntu 20.04 safe). "
-            "static requires libbpf.a; dynamic requires libbpf1 on the target"
+            "native sandbox libbpf link mode. static (default) links "
+            "libbpf.a into the helper for both RPM and DEB, so an older target "
+            "does not need libbpf1. auto also selects static. dynamic is a "
+            "development option for distributions that already ship libbpf1"
         ),
     )
     parser.add_argument(
@@ -343,6 +353,64 @@ def main() -> int:
         ),
     )
     parser.add_argument(
+        "--libbpf-license-dir",
+        default=None,
+        metavar="DIR",
+        help=(
+            "LICENSE/COPYING notices from the verified libbpf archive or "
+            "prefix (default: NEU_BOX_LIBBPF_LICENSE_DIR or <prefix>/licenses "
+            "next to --libbpf-static-lib). Required for static releases"
+        ),
+    )
+    parser.add_argument(
+        "--libbpf-version",
+        default=None,
+        metavar="VERSION",
+        help=(
+            "libbpf version recorded in the package metadata (default: "
+            "NEU_BOX_LIBBPF_VERSION or pkg-config --modversion libbpf)"
+        ),
+    )
+    parser.add_argument(
+        "--target-glibc",
+        default="2.31",
+        metavar="X.Y",
+        help=(
+            "declared glibc baseline checked against every packaged ELF "
+            "(default: 2.31, the Debian 11 / Ubuntu 20.04 baseline). Release "
+            "builds must be made in that baseline container"
+        ),
+    )
+    parser.add_argument(
+        "--target-glibcxx",
+        default=None,
+        metavar="X.Y.Z",
+        help=(
+            "optional GLIBCXX baseline for ELFs that use the system libstdc++ "
+            "(the release payload ships the C++ runtime privately)"
+        ),
+    )
+    parser.add_argument(
+        "--allow-incompatible-glibc",
+        action="store_true",
+        help=(
+            "development-only override: build above the declared glibc "
+            "baseline and mark the artifact as non-portable (.unportable). "
+            "Never use for a release"
+        ),
+    )
+    parser.add_argument(
+        "--library-search-dir",
+        action="append",
+        default=[],
+        metavar="DIR",
+        help=(
+            "extra build-environment directory used to resolve non-glibc "
+            "shared libraries for the private runtime closure (repeatable, "
+            "offline read-only lookup)"
+        ),
+    )
+    parser.add_argument(
         "--release",
         default=None,
         help=(
@@ -365,6 +433,54 @@ def main() -> int:
         action="store_true",
         help="compose the binary payload source archive without rpmbuild",
     )
+    return parser
+
+
+def _looks_like_license(path: Path) -> bool:
+    return path.name.upper().startswith(
+        ("LICENSE", "LICENCE", "COPYING", "COPYRIGHT", "NOTICE"),
+    )
+
+
+def _libbpf_license_dir(args: argparse.Namespace, static_lib: Path | None) -> Path | None:
+    explicit = args.libbpf_license_dir or os.environ.get(
+        "NEU_BOX_LIBBPF_LICENSE_DIR",
+    )
+    if explicit:
+        path = Path(explicit).expanduser().resolve()
+        if not path.is_dir():
+            raise SystemExit(f"libbpf license directory does not exist: {path}")
+        return path
+    if static_lib is None:
+        return None
+    candidates = (
+        static_lib.parent / "licenses",
+        static_lib.parent.parent / "licenses",
+        static_lib.parent.parent / "share" / "licenses" / "libbpf",
+        static_lib.parent.parent / "licenses" / "libbpf",
+    )
+    for candidate in candidates:
+        if candidate.is_dir() and any(
+            _looks_like_license(path)
+            for path in candidate.rglob("*") if path.is_file()
+        ):
+            return candidate
+    return None
+
+
+def _libbpf_version(args: argparse.Namespace) -> str | None:
+    explicit = args.libbpf_version or os.environ.get("NEU_BOX_LIBBPF_VERSION")
+    if explicit:
+        return str(explicit)
+    try:
+        return _pkg_config("--modversion", "libbpf")
+    except SystemExit:
+        return None
+
+
+def main() -> int:
+    _require_pidfd_open()
+    parser = _parser()
     args = parser.parse_args()
     if args.format == "deb" and args.source_only:
         parser.error("--source-only only applies to --format rpm")
@@ -375,12 +491,12 @@ def main() -> int:
     ).expanduser().resolve()
     libbpf_mode = args.libbpf
     if libbpf_mode == "auto":
-        libbpf_mode = "static" if args.format == "deb" else "dynamic"
+        libbpf_mode = "static"
     static_libbpf = _static_libbpf(args) if libbpf_mode == "static" else None
     libbpf_uapi_dir = _libbpf_uapi(args)
     print(
         f"build: format={args.format} version={version} release={release} "
-        f"libbpf={libbpf_mode}",
+        f"libbpf={libbpf_mode} glibc<={args.target_glibc}",
         flush=True,
     )
 
@@ -412,9 +528,21 @@ def main() -> int:
         "--client-executable", str(client_binary),
         "--runtime-bin-dir", str(runtime_bin_dir),
         "--profile", args.profile,
+        "--libbpf-link", libbpf_mode,
+        "--target-glibc", args.target_glibc,
+        "--allow-incompatible-glibc" if args.allow_incompatible_glibc else None,
     ]
-    if args.format == "deb":
-        command.extend(["--libbpf-link", libbpf_mode])
+    libbpf_license_dir = _libbpf_license_dir(args, static_libbpf)
+    if libbpf_license_dir is not None:
+        command.extend(["--libbpf-license-dir", str(libbpf_license_dir)])
+    libbpf_version = _libbpf_version(args)
+    if libbpf_version:
+        command.extend(["--libbpf-version", libbpf_version])
+    command = [entry for entry in command if entry is not None]
+    if args.target_glibcxx:
+        command.extend(["--target-glibcxx", args.target_glibcxx])
+    for directory in args.library_search_dir:
+        command.extend(["--library-search-dir", directory])
     if args.source_only:
         command.append("--source-only")
     _run(command)

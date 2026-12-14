@@ -1,0 +1,85 @@
+# Portable release build base: Debian 11 (bullseye, glibc 2.31).
+#
+# Why this image: the release baseline is glibc <= 2.31.  Building on a newer
+# host (for example glibc 2.38) produces a Worker whose libpython and native
+# helper require newer GLIBC symbols even when the PyInstaller bootloader itself
+# only needs 2.17.
+#
+# The image is intentionally only the *build environment*.  Dependency source
+# (libbpf, Go) is supplied as pinned, externally verified build inputs; this
+# recipe does not vendor or inspect it.  Package-private libraries are collected
+# from the packages installed here, offline, at packaging time.
+#
+# bullseye has moved to the Debian archive.  Package URLs on deb.debian.org are
+# gone, so the sources below point at archive.debian.org with validity checking
+# disabled for the archived suite.  Signature verification remains enabled.
+ARG PYTHON_IMAGE=python:3.11-bullseye
+FROM ${PYTHON_IMAGE}
+
+# Provenance labels let the offline build reject an arbitrary preexisting
+# image tag.  The wrapper passes the exact lock digest and base image reference.
+ARG NEUBOX_LOCK_SHA256=unset
+ARG NEUBOX_BASE_IMAGE_REF=unset
+LABEL org.neubox.portable.schema="1" \
+      org.neubox.portable.glibc="2.31" \
+      org.neubox.portable.lock-sha256="${NEUBOX_LOCK_SHA256}" \
+      org.neubox.portable.base-image="${NEUBOX_BASE_IMAGE_REF}"
+
+SHELL ["/bin/bash", "-o", "pipefail", "-c"]
+
+# Keep the archived suite usable.  Apt signature checks stay on; only the
+# Release file expiry check is disabled (archived suites do not renew it).
+RUN set -eux; \
+    rm -f /etc/apt/sources.list /etc/apt/sources.list.d/*.list 2>/dev/null || true; \
+    printf '%s\n' \
+      'deb https://archive.debian.org/debian bullseye main' \
+      'deb https://archive.debian.org/debian-security bullseye-security main' \
+      > /etc/apt/sources.list; \
+    printf 'Acquire::Check-Valid-Until "false";\nAcquire::Retries "3";\n' \
+      > /etc/apt/apt.conf.d/99neubox-archive; \
+    apt-get update; \
+    DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+      binutils \
+      build-essential \
+      ca-certificates \
+      clang \
+      cpio \
+      dpkg-dev \
+      file \
+      libelf-dev \
+      libssl-dev \
+      libzstd-dev \
+      llvm \
+      patchelf \
+      pkg-config \
+      rpm \
+      xz-utils \
+      zlib1g-dev; \
+    rm -rf /var/lib/apt/lists/*
+
+# The frozen Worker/tests bundles are built from the repository source with
+# PyInstaller; the runtime dependencies must be importable in this interpreter.
+# Pins live in versions.lock.json and are metadata-verified after installation
+# (see install_python.py), so the image cannot silently drift from uv.lock.
+COPY versions.lock.json install_python.py /opt/neubox/
+RUN python3 /opt/neubox/install_python.py
+
+# Build-time self checks: baseline libc and the CPython pidfd_open() capability
+# that the packaged Worker requires (see deploy/build_release.py).
+RUN set -eux; \
+    ldd --version; \
+    python3 -c 'import os; assert hasattr(os, "pidfd_open"), "pidfd_open missing"'; \
+    patchelf --version; \
+    rpmbuild --version; \
+    go version 2>/dev/null || true
+
+# Go is a pinned, externally verified tarball mounted at run time under
+# /opt/neubox-inputs.  libbpf is either a prebuilt prefix mounted at
+# /opt/neubox-libbpf or a pinned source archive built by the entry script with
+# its standard upstream commands.
+ENV PATH=/tmp/neubox-go/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+ENV PYTHONDONTWRITEBYTECODE=1
+# Do not let a caller HOME contribute user site-packages to the build.
+ENV PYTHONNOUSERSITE=1
+WORKDIR /src
+ENTRYPOINT ["/src/deploy/container/container_entry.sh"]

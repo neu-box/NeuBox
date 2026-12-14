@@ -1,0 +1,102 @@
+{
+  "schema": 1,
+  "description": "Pinned, externally verified build inputs for the portable glibc 2.31 release. Large payloads live in the ignored build/portable-cache directory, never in Git.",
+  "baseline": {
+    "distribution": "Debian 11 (bullseye)",
+    "glibc": "2.31",
+    "architectures": [
+      "arm64",
+      "amd64"
+    ]
+  },
+  "python": {
+    "image": "python:3.11-bullseye",
+    "digest": "sha256:df0bd610af061603b29d63eb82027b64d5a3f15506e39270422b10b2a55079fc",
+    "glibc": "2.31",
+    "note": "Verified base image; the image manifest also carries os.pidfd_open support required by the frozen Worker."
+  },
+  "go": {
+    "version": "1.27.5",
+    "archives": {
+      "arm64": {
+        "url": "https://go.dev/dl/go1.27.5.linux-arm64.tar.gz",
+        "sha256": "6646f0fca41f88090aef3ebbfc2b93a80b33c329f16f8a140302809eea0ebbdb"
+      },
+      "amd64": {
+        "url": "https://go.dev/dl/go1.27.5.linux-amd64.tar.gz",
+        "sha256": "174b28eaedab04ef98bf14ee72d24122d14f66fcde618c76028b61d9f88fff91"
+      }
+    }
+  },
+  "libbpf": {
+    "version": "1.8.0",
+    "url": "https://api.github.com/repos/libbpf/libbpf/tarball/v1.8.0",
+    "sha256": "28705bf2c5d715740386a43dfa0400053c3a332fe3e40fcdd637c08cde97ae09",
+    "build": "make -C src BUILD_STATIC_ONLY=1 PREFIX=<prefix> install",
+    "note": "Unmodified upstream archive. Used as an opaque dependency; its implementation source is never inspected or edited."
+  },
+  "packages": {
+    "debian_suite": "bullseye",
+    "archive_sources": [
+      "deb http://archive.debian.org/debian bullseye main",
+      "deb http://archive.debian.org/debian-security bullseye-security main"
+    ],
+    "build_tools": [
+      "binutils",
+      "build-essential",
+      "ca-certificates",
+      "clang",
+      "cpio",
+      "dpkg-dev",
+      "file",
+      "libelf-dev",
+      "libssl-dev",
+      "libzstd-dev",
+      "llvm",
+      "patchelf",
+      "pkg-config",
+      "rpm",
+      "xz-utils",
+      "zlib1g-dev"
+    ],
+    "python": [
+      "Flask==3.1.3",
+      "Jinja2==3.1.6",
+      "MarkupSafe==3.0.4",
+      "Pygments==2.21.0",
+      "Werkzeug==3.1.9",
+      "altgraph==0.17.5",
+      "blinker==1.9.0",
+      "certifi==2026.11.20",
+      "charset-normalizer==3.5.3",
+      "click==8.5.1",
+      "docker==7.2.0",
+      "idna==3.22",
+      "iniconfig==2.3.1",
+      "itsdangerous==2.2.0",
+      "packaging==26.4",
+      "pip==24.0",
+      "pluggy==1.7.0",
+      "psutil==7.2.2",
+      "pyinstaller-hooks-contrib==2026.11",
+      "pyinstaller==6.22.3",
+      "pytest==9.2.0",
+      "python-dotenv==1.2.4",
+      "requests==2.34.2",
+      "setuptools==84.2.1",
+      "urllib3==2.8.0",
+      "waitress==3.0.2",
+      "wheel==0.45.1"
+    ],
+    "python_source": "Metadata-backed full freeze captured from the verified bullseye bootstrap image (build/portable-cache/bootstrap-inputs/requirements-arm64.lock). Exact pins for every installed distribution, including transitive deps.",
+    "python_top_level": [
+      "Flask==3.1.3",
+      "python-dotenv==1.2.4",
+      "waitress==3.0.2",
+      "docker==7.2.0",
+      "psutil==7.2.2",
+      "pytest==9.2.0",
+      "pyinstaller==6.22.3"
+    ]
+  }
+}

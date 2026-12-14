@@ -18,6 +18,7 @@ import subprocess
 from typing import List
 
 from neu_box.config import env_text
+from neu_box.runtime.libraries import sanitize_execution_environment
 
 logger = logging.getLogger(__name__)
 
@@ -211,7 +212,7 @@ def info_script_data(timeout: float = 10, details: bool = False) -> dict | None:
         logger.error('未配置 NEU_BOX_DEVICE_INFO_SCRIPT')
         return None
     try:
-        environment = dict(_process_environ)
+        environment = sanitize_execution_environment(dict(_process_environ))
         environment['NEU_BOX_DEVICE_INFO_DETAILS'] = '1' if details else '0'
         output = subprocess.check_output(
             [path], timeout=timeout, stderr=subprocess.DEVNULL,

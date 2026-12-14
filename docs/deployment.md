@@ -225,6 +225,7 @@ sudo neubox node test
 | 内核 | 5.11+，启用 cgroup device BPF | 必选 |
 | BTF | `/sys/kernel/btf/vmlinux` 存在（`CONFIG_DEBUG_INFO_BTF=y`） | 必选 |
 | 权限 | root 或可用的 sudo | 必选 |
+| C 运行库 | glibc **2.31+**（包内 ELF 按该基线校验） | 必选 |
 | 必需工具 | `/bin/bash` | 必选 |
 | 设备工具 | 对应厂商的驱动和状态工具，例如 `npu-smi` 或 `nvidia-smi` | 必选 |
 | 容器场景 | Docker、OCI wrapper、登记 hook 与选中的驱动处理程序；NVIDIA 还需官方 Toolkit legacy 模式 | 可选 |
@@ -236,7 +237,8 @@ uname -m
 systemctl --version
 test -f /sys/fs/cgroup/cgroup.controllers   # cgroup v2
 test -f /sys/kernel/btf/vmlinux             # BPF CO-RE 必需
-ldconfig -p | grep libbpf                   # native sandbox 动态链接依赖，由 dnf 安装
+# 不需要系统 libbpf1：native sandbox 静态链接 libbpf，其余非 glibc
+# 运行库随包放在 /usr/libexec/neu-box/lib（见 docs/build.md）。
 
 # 容器场景（可选）
 command -v docker
@@ -250,73 +252,42 @@ docker info --format '{{.DefaultRuntime}}'   # 期望 neu-box-runtime
 
 构建机需要 Linux，架构通常与目标机一致。依赖如下：
 
-| 依赖 | 要求 | 用途 |
-|---|---|---|
-| `uv` | - | 管理 Python 依赖和构建环境 |
-| Go | 1.21.4+ | 构建 client 与 OCI runtime/hook |
-| PyInstaller | - | 打包 Worker 与验收套件 |
-| GNU Make | - | 构建 native sandbox |
-| C++17 编译器 | - | 编译 native sandbox |
-| Clang | 支持 BPF target | 编译 `device_block.o` |
-| `pkg-config` | - | 发现并链接 libbpf |
-| libbpf | 1.0+ 开发包 | native sandbox 链接 |
-| `rpmbuild` | - | 生成 RPM |
-| binutils | 提供 `readelf` | 解析 ELF 依赖 |
-
-检查构建依赖：
+发布构建不依赖宿主机的 Python/Go/libbpf 版本：固定输入在
+`deploy/container/versions.lock.json`，构建在 glibc 2.31 的 bullseye 容器中
+执行。宿主机只需要 Docker（或可导入的 builder 镜像）和标准的 `python3`。
 
 ```bash
-uname -m
-uv --version
-uv run --frozen --group build pyinstaller --version
-command -v make
-command -v c++
-command -v clang
-command -v pkg-config
-pkg-config --modversion libbpf
-command -v rpmbuild
-command -v readelf
-go version
+# 首次（联网）：校验并下载固定输入，拉固定基础镜像，构建 builder
+deploy/container/build_portable.sh --prepare --format rpm --profile nvidia
+
+# 离线构建（默认 --network none；材料不齐直接失败）
+deploy/container/build_portable.sh --offline --format rpm --profile nvidia
+deploy/container/build_portable.sh --offline --format deb --profile nvidia
+deploy/container/build_portable.sh --offline --format rpm --profile ascend
 ```
 
-构建前如果 shell 里已经激活了别的虚拟环境，先清掉：
+材料缓存在 `build/portable-cache`（Git 忽略）。离线机器先执行
+`python3 deploy/container/portable_inputs.py import --bundle <bundle.tar>`；
+导出用同文件的 `export`。`--prepare` 是唯一可能访问网络/代理的步骤，打包
+运行不继承代理，也不会执行 `docker build`/`apt`/`pip`。完整基线、私有运行库
+与离线材料说明见[构建与可移植发布](build.md)。
 
-```bash
-unset VIRTUAL_ENV
-uv sync --frozen --all-groups
-```
+直接在开发机构建（`uv run --frozen --group build deploy/build_release.py`）
+只适合结构验证。默认 `--target-glibc 2.31` 会扫描全部打包 ELF，高于基线的
+GLIBC/GLIBCXX 会拒绝；开发降级需显式 `--allow-incompatible-glibc`，产物带
+`.unportable` 且不能发布。直接构建需要 GNU Make、C++17 编译器、支持 BPF
+target 的 Clang、`pkg-config`、libbpf 1.0+ 开发包和 `readelf`，但它们都只
+用于构建，不会成为目标机依赖。
 
-构建命令（`--format` 缺省 `rpm`；`--profile` 缺省 `nvidia`。两个 profile 装的是
-同一份程序，只有默认配置不同）：
-
-```bash
-# NVIDIA 默认（缺省），输出 dist/rpm
-uv run --frozen --group build deploy/build_release.py
-
-# Debian/Ubuntu：同一入口，输出 dist/deb
-uv run --frozen --group build deploy/build_release.py \
-    --format deb --profile nvidia --output-dir dist/deb
-
-# 昇腾默认：只需重打一遍包，不必重跑 PyInstaller/Go 构建链
-uv run --frozen --group build deploy/rpm/build_rpm.py \
-    --profile ascend --output-dir dist/rpm \
-    --worker-bundle build/release/pyinstaller-dist/neuboxd \
-    --tests-bundle build/release/pyinstaller-dist/neu-box-deployment-tests \
-    --sandbox-executable build/release/native-sandbox/neu-box-sandbox \
-    --bpf-object build/release/native-sandbox/device_block.o \
-    --client-executable build/release/client/neubox \
-    --runtime-bin-dir build/release/runtime
-```
+RPM 和 DEB 的发布默认都把 libbpf.a 静态链接进 native sandbox；非 glibc 的
+libelf/libzstd/zlib/libstdc++/libgcc_s 等随包放在
+`/usr/libexec/neu-box/lib`，通过 `$ORIGIN` RUNPATH 解析，不写入
+`LD_LIBRARY_PATH`。目标机只需要 glibc 2.31+ 与 systemd，不再需要系统
+libbpf1。`--libbpf dynamic` 仅用于目标发行版已具备 libbpf1 的显式开发场景。
 
 两个 profile 用同一个 `--release` 构建时，源档、spec、RPM 文件名与 `latest`
-别名都带 profile，不会互相覆盖。`--source-only` 导出的 spec 已经把 profile
-固化进宏，可以脱离 `--define` 直接 `rpmbuild`。
-
-`--format deb` 默认把 native sandbox 静态链接到 libbpf 1.x（
-`--libbpf static --static-libbpf /path/libbpf.a`），因此 Ubuntu 20.04 的
-libbpf0 不需要被替换；RPM 默认路径仍保持原来的动态 libbpf 链接。完整的
-Ubuntu 20.04 私有 prefix 构建命令和 DEB 维护脚本边界见
-[debian.md](debian.md)。
+别名都带 profile，不会互相覆盖。`--source-only` 导出的 spec 已经把 profile、
+glibc 基线和私有 soname 固化进宏，可以脱离 `--define` 直接 `rpmbuild`。
 
 开发后、构建发布前需确保测试通过，详见[测试文档](testing.md)。
 

@@ -1,5 +1,6 @@
 # -*- mode: python ; coding: utf-8 -*-
 
+import sys
 from pathlib import Path
 
 from PyInstaller.utils.hooks import collect_data_files, collect_submodules
@@ -7,12 +8,25 @@ from PyInstaller.utils.hooks import collect_data_files, collect_submodules
 
 ROOT = Path(SPECPATH).resolve().parents[1]
 SRC = ROOT / "src"
-MIGRATIONS_PACKAGE = "neu_box.migrations"
+SPEC_DIR = Path(SPECPATH).resolve()
+# A clean builder image does not pip-install this project and intentionally has
+# no host PYTHONPATH.  Collection happens before Analysis(pathex=...), so make
+# the current source tree importable here, before asking PyInstaller for the
+# migration package resources/modules.
+if str(SRC) not in sys.path:
+    sys.path.insert(0, str(SRC))
+if str(SPEC_DIR) not in sys.path:
+    sys.path.insert(0, str(SPEC_DIR))
+import source_resources  # noqa: E402  (first-party helper beside this spec)
+
+MIGRATIONS_PACKAGE = source_resources.MIGRATIONS_PACKAGE
 # Migration discovery hashes the packaged source bytes before applying them.
 # Keep Python migrations as resources and as importable hidden modules; SQL
 # migrations only need the resource copy.
 datas = collect_data_files(MIGRATIONS_PACKAGE, include_py_files=True)
+source_resources.verify_collected_resources(SRC, datas)
 migration_hiddenimports = collect_submodules(MIGRATIONS_PACKAGE)
+source_resources.verify_hidden_imports(SRC, migration_hiddenimports)
 
 # 本机维护模式（`neubox node ...` → `neuboxd __node_maintenance__ ...`）在
 # app.py 里是惰性导入，静态分析看不到；漏收集的表现是装完后

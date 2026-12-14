@@ -16,6 +16,7 @@ import time
 from typing import Callable
 
 from neu_box.runtime.sandbox import SbxManager
+from neu_box.runtime.libraries import sanitize_execution_environment
 from neu_box.execution import logs
 from neu_box.execution.process import CommandBackend, result
 
@@ -159,6 +160,10 @@ async def _execute_in_sandbox(
             raise ValueError(f'未知的任务执行模式: {command_mode}')
         target = target or {}
         environment = {**os.environ, **(target.get('env') or {}), 'PYTHONUNBUFFERED': '1'}
+        # The frozen Worker keeps its private PyInstaller libraries on
+        # LD_LIBRARY_PATH.  A user task must inherit the unit/caller-provided
+        # value, not our private _internal directory.
+        environment = sanitize_execution_environment(environment)
         if username:
             environment['HOME'] = target_dir
             # The Worker normally runs as root. A task may run as another
