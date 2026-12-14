@@ -264,7 +264,13 @@ def _deb_query(monkeypatch, *, depends="libc6 (>= 2.31), systemd",
                )):
     def fake_capture(command, description, *, timeout=15):
         if "-f" in command:
-            return f"{depends}\n{portable}\n"
+            # The verifier queries one control field at a time.
+            field = command[-1]
+            if field == "Depends":
+                return depends + "\n"
+            if field == "X-Neu-Box-Portable":
+                return portable + "\n"
+            raise AssertionError(field)
         if "-c" in command:
             return "\n".join(files) + "\n"
         raise AssertionError(" ".join(command))

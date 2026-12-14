@@ -8,6 +8,8 @@ from __future__ import annotations
 
 import argparse
 import importlib.util
+import shutil
+import subprocess
 from pathlib import Path
 
 import pytest
@@ -213,3 +215,85 @@ def test_deb_payload_is_composed_from_the_shared_rpm_rootfs():
     # 不复制整套 RPM 打包逻辑：DEB 只加 control/conffiles/维护脚本。
     assert "def _compose_rootfs" not in source
     assert "neubox.spec" not in source
+
+
+def _tiny_deb(tmp_path: Path, *, depends: str, portable: str = "yes") -> Path:
+    stage = tmp_path / "deb-stage"
+    (stage / "DEBIAN").mkdir(parents=True)
+    (stage / "DEBIAN" / "control").write_text(
+        "Package: neubox\n"
+        "Version: 0.5.0-20261202T010203Z.abcd1234\n"
+        "Architecture: amd64\n"
+        "Maintainer: Neu Box contributors <noreply@neu-box.local>\n"
+        f"Depends: {depends}\n"
+        f"X-Neu-Box-Portable: {portable}\n"
+        "Description: tiny metadata verifier fixture\n",
+        encoding="utf-8",
+    )
+    for relative in (
+        "usr/libexec/neu-box/lib/libz.so.1",
+        "usr/share/neu-box/portable-runtime.json",
+    ):
+        path = stage / relative
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(b"fixture\n")
+    package = tmp_path / "neubox.deb"
+    subprocess.run(
+        [
+            "dpkg-deb", "--build", "--root-owner-group",
+            str(stage), str(package),
+        ],
+        check=True, capture_output=True, text=True,
+    )
+    return package
+
+
+@pytest.mark.skipif(
+    shutil.which("dpkg-deb") is None, reason="dpkg-deb is not installed",
+)
+def test_verify_deb_metadata_accepts_real_dpkg_control_output(tmp_path):
+    package = _tiny_deb(
+        tmp_path, depends="libc6 (>= 2.31), systemd",
+    )
+    # This is the real multi-field/prefix behavior seen on the build image.
+    build_deb._verify_deb_metadata(package, _args())
+    # Field access itself must tolerate both bare and "Field:" shapes.
+    assert build_deb._deb_control_field(package, "Depends") == (
+        "libc6 (>= 2.31), systemd"
+    )
+    assert build_deb._deb_control_field(
+        package, "X-Neu-Box-Portable",
+    ) == "yes"
+
+
+@pytest.mark.skipif(
+    shutil.which("dpkg-deb") is None, reason="dpkg-deb is not installed",
+)
+def test_verify_deb_metadata_rejects_real_wrong_depends(tmp_path):
+    package = _tiny_deb(
+        tmp_path, depends="libc6 (>= 2.31), libelf1, systemd",
+    )
+    with pytest.raises(SystemExit, match="Depends"):
+        build_deb._verify_deb_metadata(package, _args())
+
+
+@pytest.mark.skipif(
+    shutil.which("dpkg-deb") is None, reason="dpkg-deb is not installed",
+)
+def test_verify_deb_metadata_reads_real_portable_marker(tmp_path):
+    package = _tiny_deb(
+        tmp_path, depends="libc6 (>= 2.31), systemd", portable="no",
+    )
+    with pytest.raises(SystemExit, match="portability marker"):
+        build_deb._verify_deb_metadata(package, _args(portable=True))
+    build_deb._verify_deb_metadata(package, _args(portable=False))
+
+
+@pytest.mark.skipif(
+    shutil.which("dpkg-deb") is None, reason="dpkg-deb is not installed",
+)
+def test_verify_deb_metadata_accepts_real_dependency_version_epochs(tmp_path):
+    depends = "libbpf1 (>= 1:1.0.0), libc6 (>= 2.31), systemd"
+    package = _tiny_deb(tmp_path, depends=depends)
+    assert build_deb._deb_control_field(package, "Depends") == depends
+    build_deb._verify_deb_metadata(package, _args(libbpf_link="dynamic"))

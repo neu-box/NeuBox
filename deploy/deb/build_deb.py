@@ -310,16 +310,44 @@ def _publish(source: Path, destination: Path) -> None:
     build_rpm._publish_file(source, destination)
 
 
+def _deb_control_field(
+    package: Path, field: str, *, required: bool = True,
+) -> str:
+    """Read one control field, tolerating both bare and ``Field:`` output.
+
+    ``dpkg-deb -f`` has varied between releases/output modes: a single field may
+    be printed bare, while a multi-field query prefixes the field name.  Query
+    one field at a time (no reliance on line ordering) and accept both shapes.
+    """
+    try:
+        raw = build_rpm._capture(
+            ["dpkg-deb", "-f", str(package), field],
+            f"querying DEB control field {field}: {package}",
+        ).strip()
+    except SystemExit:
+        if required:
+            raise
+        return ""
+    prefix = field.lower() + ":"
+    values: list[str] = []
+    for line in raw.splitlines():
+        stripped = line.strip()
+        if stripped.lower().startswith(prefix):
+            values.append(stripped[len(field) + 1:].strip())
+        elif line[:1].isspace():
+            # RFC822 continuation line (e.g. a wrapped Depends list).
+            values.append(stripped)
+        elif not values:
+            # Bare values may contain Debian version epochs (e.g. 1:1.0.0).
+            values.append(stripped)
+    return " ".join(part for part in values if part).strip()
+
+
 def _verify_deb_metadata(package: Path, args: argparse.Namespace) -> None:
     """Reject a DEB whose Depends do not describe the real system baseline."""
     if not shutil.which("dpkg-deb"):
         raise SystemExit("dpkg-deb is required to verify the built package")
-    fields = build_rpm._capture(
-        ["dpkg-deb", "-f", str(package), "Depends", "X-Neu-Box-Portable"],
-        f"querying built DEB metadata: {package}",
-    ).splitlines()
-    # dpkg-deb -f prints bare values (one per requested field), not "Field: ".
-    depends_line = fields[0] if fields else ""
+    depends_line = _deb_control_field(package, "Depends")
     declared = {
         entry.strip()
         for entry in depends_line.split(",")
@@ -331,7 +359,9 @@ def _verify_deb_metadata(package: Path, args: argparse.Namespace) -> None:
             "DEB Depends do not describe the portable runtime baseline: "
             f"got {sorted(declared)}, expected {sorted(expected)}"
         )
-    portable_value = fields[1].strip() if len(fields) > 1 else ""
+    portable_value = _deb_control_field(
+        package, "X-Neu-Box-Portable", required=False,
+    )
     expected_portable = "yes" if getattr(args, "portable", True) else "no"
     if portable_value != expected_portable:
         raise SystemExit(
