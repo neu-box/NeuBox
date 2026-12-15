@@ -248,13 +248,18 @@ sudo neubox node test
 | 架构 | `x86_64` / `aarch64` | 必选 |
 | init | systemd | 必选 |
 | cgroup | cgroup v2 | 必选 |
-| 内核 | 5.11+，启用 cgroup device BPF | 必选 |
+| 内核 | 5.10+，启用 cgroup device BPF | 必选 |
 | BTF | `/sys/kernel/btf/vmlinux` 存在（`CONFIG_DEBUG_INFO_BTF=y`） | 必选 |
 | 权限 | root 或可用的 sudo | 必选 |
 | C 运行库 | glibc **2.31+**（包内 ELF 按该基线校验） | 必选 |
 | 必需工具 | `/bin/bash` | 必选 |
 | 设备驱动与库 | 对应厂商驱动及只读查询库（NVIDIA `libnvidia-ml.so.1`；昇腾 `libdcmi.so`）由采集器 `dlopen`；`nvidia-smi`/`npu-smi` 仅用于人工排查，遥测不调用 | 必选 |
 | 容器场景 | Docker、OCI wrapper、登记 hook 与选中的驱动处理程序；NVIDIA 还需官方 Toolkit legacy 模式 | 可选 |
+
+5.10 兼容性已用完整 `device_block.o` 在 HCE
+`5.10.0-182.0.0.95.r2220_156.hce2.aarch64` 上验证。其他 5.10 发行版的
+CGROUP_DEVICE helper 权限与 BTF 支持可能不同，必须先按
+[docs/debian.md](debian.md) 运行只 load、不 attach/pin 的 verifier 预检。
 
 检查系统依赖：
 

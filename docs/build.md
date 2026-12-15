@@ -202,7 +202,7 @@ Go 客户端 smoke（在临时非特权 mount+user namespace 中把临时 worker
 
 ## 仍然存在的边界
 
-- 内核/驱动前置条件不变：内核 5.11+、cgroup v2、BTF、对应厂商驱动与状态工具。
+- 内核/驱动前置条件：内核 5.10+、cgroup v2、BTF、对应厂商驱动与状态工具；完整 `device_block.o` 仅在 HCE `5.10.0-182.0.0.95.r2220_156.hce2.aarch64` 验证通过，其他 5.10 发行版需先按 docs/debian.md 运行只 load、不 attach/pin 的 verifier 预检。
 - 包不携带 glibc/loader，也不承诺 glibc 2.31 以下的系统。
 - SELinux 主机如阻止 bind mount 写入（即使当前 namespace 报 Disabled），
   可显式加 `--disable-selinux-label`（默认关闭）让 `docker run` 使用

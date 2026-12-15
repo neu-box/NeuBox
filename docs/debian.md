@@ -133,7 +133,7 @@ RPM Provides/Requires 或错误的 DEB Depends 中。`portable-runtime.json`
 
 ## 停旧 Worker 前的 BPF verifier 预检
 
-目标内核 5.15 与构建机内核可能不同。停旧 Worker/切换前，先用静态 libbpf 1.x
+目标内核（5.10+，例如 5.10/5.15 厂商内核）与构建机内核可能不同。停旧 Worker/切换前，先用静态 libbpf 1.x
 对**已构建的同一个 `device_block.o`** 做只 load、不 attach、不 pin 的 verifier
 预检。探针源码在 `deploy/deb/bpf_verifier_probe.cpp`，按当前 loader 设置
 `.rodata`：managed major `195`、shared `195:255`、`host_mnt_ns`/`host_user_ns`

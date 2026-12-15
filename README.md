@@ -67,7 +67,11 @@ Neu Box 由本仓库和 WebUI 仓库组成：
 
 ### 环境要求
 
-- Linux `x86_64` 或 `aarch64`，内核 5.11+，使用 systemd 与 cgroup v2
+- Linux `x86_64` 或 `aarch64`，内核 5.10+，使用 systemd 与 cgroup v2
+- 5.10 兼容性已在 HCE `5.10.0-182.0.0.95.r2220_156.hce2.aarch64` 上用完整
+  `device_block.o` 验证；其他 5.10 发行版的 CGROUP_DEVICE helper 权限与 BTF
+  支持可能不同，必须先按 [docs/debian.md](docs/debian.md) 运行只 load、
+  不 attach/pin 的 verifier 预检
 - glibc **2.31 或更新**（Debian 11 / Ubuntu 20.04 基线）；RPM 与 DEB 都按这个
   基线校验全部打包 ELF，目标机不再需要发行版的 libbpf1/libelf/libstdc++ 新版本
 - 内核提供 `/sys/kernel/btf/vmlinux`（通常需要启用 `CONFIG_DEBUG_INFO_BTF=y`），供

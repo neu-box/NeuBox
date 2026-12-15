@@ -61,7 +61,7 @@ make -C native/sandbox lint
 
 生产 RPM 的目标节点需要：
 
-- Linux 5.11+ 且启用 cgroup v2 和 cgroup device BPF；
+- Linux 5.10+ 且启用 cgroup v2 和 cgroup device BPF；
 - 可写的 cgroup v2 root `/sys/fs/cgroup` 以及已挂载的 bpffs
   `/sys/fs/bpf`；
 - root 或等价的 cgroup/BPF 权限；
@@ -76,8 +76,13 @@ systemd D-Bus
 容器进程由 mount namespace 识别 —— 与宿主机不同即视为容器，再查
 `container_owner` map 找委托方沙盒；宿主机进程用
 `bpf_get_current_cgroup_id()` 精确匹配自己的沙盒 cgroup，不向上找祖先。
-目标节点的内核最低版本为 5.11：BPF 侧用 `bpf_get_current_task_btf()`/
-CO-RE 读当前任务的 mount namespace、`cred.euid.val` 和 `cred.user_ns.ns.inum`。
+目标节点的内核最低版本为 5.10，但 5.10 发行版的 CGROUP_DEVICE helper
+权限与 BTF 支持可能不同。完整 `device_block.o` 已在 HCE
+`5.10.0-182.0.0.95.r2220_156.hce2.aarch64` 上验证通过；其他 5.10 发行版必须
+先运行 [debian.md](debian.md) 中的只 load、不 attach/pin verifier 预检。
+BPF 侧用 `bpf_get_current_task()`（helper #35，不使用 5.11 才有的
+`bpf_get_current_task_btf()`）和 CO-RE 读当前任务的 mount namespace、
+`cred.euid.val` 和 `cred.user_ns.ns.inum`。
 不把 `bpf_get_current_uid_gid()` 当成 EUID：它返回的是 real UID。
 
 ## CLI

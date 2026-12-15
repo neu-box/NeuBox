@@ -72,6 +72,8 @@ prerm/postinst/postrm 的升/卸载边界、静态/动态 libbpf 依赖和 profi
 `tests/unit/test_deb_dpkg_contract.py` 在装有 `dpkg-deb` 的机器上创建真实最小 DEB，
 验证 `--showformat` 读取的是裸 Package/Version/Architecture 值（没有 dpkg 时跳过）。
 `tests/unit/test_bpf_probe_contract.py` 锁定只 load 不 attach/pin 的 verifier 探针。
+`tests/unit/test_bpf_host_root_contract.py` 锁定有效 UID 读取、5.10 兼容的
+`bpf_get_current_task()`（helper #35）选择与失败关闭分支。
 `tests/unit/test_migration_script.py` 覆盖旧 /opt 迁移脚本的配置恢复、Docker
 快照比较与 Python 3.8 约束。
 

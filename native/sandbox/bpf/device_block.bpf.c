@@ -157,7 +157,7 @@ struct {
 // zero on failure.  A failed read leaves the caller outside the trusted host
 // mount namespace and therefore follows the container/fail-closed path.
 static __always_inline int read_current_mount_namespace(__u64* value) {
-    struct task_struct* task = (struct task_struct*)bpf_get_current_task_btf();
+    struct task_struct* task = (struct task_struct*)bpf_get_current_task();
     if (!task) {
         return 0;
     }
@@ -181,7 +181,7 @@ static __always_inline int read_current_mount_namespace(__u64* value) {
 // reads cred.euid.val and cred.user_ns.ns.inum rather than
 // the legacy UID helper, which reports the real UID on current kernels.
 static __always_inline int read_current_credentials(__u64* user_ns_id, __u32* euid) {
-    struct task_struct* task = (struct task_struct*)bpf_get_current_task_btf();
+    struct task_struct* task = (struct task_struct*)bpf_get_current_task();
     if (!task) {
         return 0;
     }

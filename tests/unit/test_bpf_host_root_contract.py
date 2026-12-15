@@ -14,6 +14,28 @@ BPF = ROOT / "native" / "sandbox" / "bpf" / "device_block.bpf.c"
 RULES = ROOT / "native" / "sandbox" / "bpf" / "device_policy_rules.h"
 
 
+def test_bpf_uses_kernel_5_10_current_task_helper_and_fails_closed():
+    source = BPF.read_text(encoding="utf-8")
+    # The verified HCE 5.10 vendor kernel only permits the legacy task pointer
+    # helper (#35) for this CGROUP_DEVICE program, not the BTF-typed helper
+    # #158 introduced upstream in 5.11; other 5.10 builds require the
+    # load-only verifier to confirm their own helper/BTF capabilities.
+    assert source.count(
+        "(struct task_struct*)bpf_get_current_task()"
+    ) == 2
+    assert "bpf_get_current_task_btf" not in source
+    for function in (
+        "read_current_mount_namespace",
+        "read_current_credentials",
+    ):
+        start = source.index(f"int {function}(")
+        end = source.index("\n}\n", start)
+        body = source[start:end]
+        assert "(struct task_struct*)bpf_get_current_task();" in body
+        assert "if (!task)" in body
+        assert "return 0;" in body
+
+
 def test_bpf_reads_effective_uid_from_cred_not_real_uid_helper():
     source = BPF.read_text(encoding="utf-8")
     assert "#include \"device_policy_rules.h\"" in source
