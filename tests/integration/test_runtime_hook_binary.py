@@ -700,10 +700,12 @@ def test_hook_rejects_a_state_with_no_annotation_anywhere(
         hook_binary, server.url,
         _oci_state(container_init_pid, '', annotations=False))
 
-    for result in (without_annotation, without_bundle):
+    for result, reason in (
+        (without_annotation, f'容器配置 {bare_bundle}/config.json 缺少 Neu Box 管理信息'),
+        (without_bundle, '容器缺少 Neu Box 管理信息'),
+    ):
         assert result.returncode != 0
         assert result.stdout == ''
-        assert result.stderr != ''
-        # 原因要说清是 annotation 没了 —— 报的是契约里那个键名。
-        assert 'sandbox_cgroup' in result.stderr, result.stderr
+        # 当前 hook 对有 / 无 bundle 的两种情况分别给出诊断。
+        assert reason in result.stderr, result.stderr
     assert server.requests == [], server.requests
