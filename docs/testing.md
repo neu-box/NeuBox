@@ -35,8 +35,12 @@ NEU_BOX_HOOK_BIN=/path/to/neu-box-hook uv run --frozen pytest -q tests/integrati
 
 `tests/unit/test_build_contract.py` 校验版本解耦与打包契约：默认构建标识、Worker
 探针（错误角色/API/缺维护模式仍失败）、包内不再有 `neuboxctl`、spec 的安装与提示。
-`tests/unit/test_node_maintenance.py` 校验隐藏维护模式不会 serve、自检只读，以及
-`setup` 健康校验只看 role/API/schema。
+`tests/unit/test_node_maintenance.py` 校验隐藏维护模式不会 serve、自检只读（含
+当前加载的 `sqlite_version` 诊断），以及 `setup` 健康校验只看 role/API/schema。
+`tests/unit/test_frozen_sqlite_gate.py` 校验 SQLite 固定版本来自当前
+`versions.lock.json`、v2 fixture 精确边界，以及打包契约确实调用冻结运行时门禁。
+`tests/unit/test_pyinstaller_resources.py` 在 PyInstaller 可用时会真的冻结 Worker
+并执行 SQLite 版本/迁移场景（新库、v2 priority 0/1/5 升级、幂等、失败回滚重试）。
 
 `tests/unit/test_deb_contract.py` 校验 DEB 的共享 payload、conffiles、preinst/
 prerm/postinst/postrm 的升/卸载边界、静态/动态 libbpf 依赖和 profile 文件名。

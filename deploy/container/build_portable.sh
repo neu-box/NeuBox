@@ -37,6 +37,7 @@ NETWORK=none
 IMPORT_BUNDLE=
 EXPORT_BUNDLE=
 SELINUX_LABEL=1
+CLI_SMOKE=0
 
 usage() {
     cat <<'EOF'
@@ -65,6 +66,10 @@ usage: deploy/container/build_portable.sh [options] [-- build_release args]
   --disable-selinux-label  add docker run --security-opt label=disable for hosts
                            whose SELinux policy blocks bind-mount writes even
                            when the current namespace reports Disabled
+  --cli-smoke              opt-in host smoke of the frozen Go client's SQLite
+                           DB flow (requires unprivileged mount/user namespace;
+                           never required for a build; the frozen Worker gate
+                           always runs inside the package builder)
   -- ...                    arguments forwarded to deploy/build_release.py
 
 Typical reproducible flow:
@@ -96,6 +101,7 @@ while [ $# -gt 0 ]; do
         --libbpf-source) LIBBPF_SOURCE=$2; shift 2 ;;
         --with-network) NETWORK=host; shift ;;
         --disable-selinux-label) SELINUX_LABEL=0; shift ;;
+        --cli-smoke) CLI_SMOKE=1; shift ;;
         --help|-h) usage; exit 0 ;;
         --) shift; EXTRA=("$@"); break ;;
         *) echo "unknown argument: $1" >&2; usage >&2; exit 2 ;;
@@ -128,6 +134,9 @@ mkdir -p "$CACHE" "$SCRATCH"
 CACHE=$(CDPATH= cd -- "$CACHE" && pwd)
 SCRATCH=$(CDPATH= cd -- "$SCRATCH" && pwd)
 LOCK=$(CDPATH= cd -- "$(dirname -- "$LOCK")" && pwd)/$(basename -- "$LOCK")
+SQLITE_VERSION=$(python3 -c \
+    'import json, sys; print(json.load(open(sys.argv[1]))["sqlite"]["version"])' \
+    "$LOCK")
 
 INPUTS="$ROOT/deploy/container/portable_inputs.py"
 
@@ -196,6 +205,7 @@ RUN_ARGS=(
     -e "PYINSTALLER_CONFIG_DIR=/var/tmp/neubox/pyinstaller"
     -e "PYTHONNOUSERSITE=1"
     -e "NEUBOX_INPUTS=/opt/neubox-cache/links-$ARCH"
+    -e "NEU_BOX_SQLITE_VERSION=$SQLITE_VERSION"
     -v "$ROOT:/src"
     -v "$CACHE:/opt/neubox-cache:ro"
     -v "$SCRATCH:/var/tmp/neubox"
@@ -224,6 +234,18 @@ fi
 COMMAND+=("${EXTRA[@]}")
 
 docker run "${RUN_ARGS[@]}" "$IMAGE" "${COMMAND[@]}"
+
+# The mandatory frozen Worker SQLite/version+real-migration gate runs inside
+# every package build (_compose_rootfs).  The host Go-client namespace smoke is
+# explicitly opt-in so no build depends on new namespace capabilities.
+if [ "$CLI_SMOKE" = "1" ]; then
+    python3 "$ROOT/deploy/frozen_sqlite_gate.py" \
+        --worker-bundle "$ROOT/build/release/pyinstaller-dist/neuboxd" \
+        --client "$ROOT/build/release/client/neubox" \
+        --lock "$LOCK" \
+        --expected-sqlite-version "$SQLITE_VERSION" \
+        --cli-smoke
+fi
 
 if [ -n "$EXPORT_BUNDLE" ]; then
     python3 "$INPUTS" --lock "$LOCK" --cache "$CACHE" --arch "$ARCH" \

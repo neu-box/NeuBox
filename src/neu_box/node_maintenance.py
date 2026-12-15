@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import argparse
 import os
+import sqlite3
 import subprocess
 import sys
 from pathlib import Path
@@ -128,6 +129,7 @@ def _self_check(as_json: bool) -> int:
         "version": __version__,
         "api_version": API_VERSION,
         "schema_version": latest,
+        "sqlite_version": sqlite3.sqlite_version,
         "maintenance_mode": "embedded",
         "actions": list(ACTIONS),
         "capabilities": list(SELF_CHECK_CAPABILITIES),
@@ -139,6 +141,7 @@ def _self_check(as_json: bool) -> int:
         print(f"version: {payload['version']}")
         print(f"api_version: {payload['api_version']}")
         print(f"schema_version: {payload['schema_version']}")
+        print(f"sqlite_version: {payload['sqlite_version']}")
         print(f"maintenance: {payload['maintenance_mode']}")
         print("capabilities: " + ", ".join(payload["capabilities"]))
     return 0

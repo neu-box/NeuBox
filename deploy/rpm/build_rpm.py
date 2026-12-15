@@ -22,6 +22,7 @@ RPM_DIR = Path(__file__).resolve().parent
 DEFAULT_BUILD = ROOT / "build" / "release"
 
 sys.path.insert(0, str(ROOT / "deploy"))
+import frozen_sqlite_gate  # noqa: E402
 import portable_runtime  # noqa: E402
 
 # 打包的 OCI runtime 组件。前两个是 wrapper 与登记 hook，后两个是独立的驱动
@@ -678,6 +679,15 @@ def _parser(
         ),
     )
     parser.add_argument(
+        "--sqlite-version",
+        default=None,
+        metavar="VERSION",
+        help=(
+            "bundled SQLite version recorded in package metadata and enforced "
+            "by the frozen-runtime gate (must match versions.lock.json)"
+        ),
+    )
+    parser.add_argument(
         "--target-glibc",
         default=portable_runtime.DEFAULT_GLIBC_BASELINE,
         metavar="X.Y",
@@ -801,6 +811,16 @@ def _validate_args(args: argparse.Namespace) -> None:
     args.target_glibc = portable_runtime.format_version(baseline)
     if getattr(args, "library_search_dir", None) is None:
         args.library_search_dir = []
+    pinned_sqlite = frozen_sqlite_gate.expected_sqlite_version()
+    requested_sqlite = getattr(args, "sqlite_version", None)
+    if requested_sqlite is not None and requested_sqlite != pinned_sqlite:
+        raise SystemExit(
+            f"bundled SQLite version {requested_sqlite!r} does not match "
+            f"the version pinned in versions.lock.json ({pinned_sqlite!r}); "
+            "rebuild the SQLite prefix from the pinned archive instead of "
+            "letting a cached prefix redefine the release"
+        )
+    args.sqlite_version = pinned_sqlite
 
     worker_config, runtime_config = resolve_profile(args)
     args.resolved_config = worker_config
@@ -1012,9 +1032,17 @@ def _compose_rootfs(args: argparse.Namespace, rootfs: Path) -> dict:
     print(
         "info: portable runtime "
         + portable_runtime.summarize_target(portable["target"])
+        + f" bundled_sqlite={args.sqlite_version}"
         + f" private_libraries={len(portable['libraries'])}",
         flush=True,
     )
+    try:
+        frozen_sqlite_gate.verify_worker_runtime(
+            rootfs / "usr" / "libexec" / "neu-box" / "neuboxd",
+            expected_version=args.sqlite_version,
+        )
+    except frozen_sqlite_gate.GateError as exc:
+        raise SystemExit(f"frozen SQLite runtime gate failed: {exc}") from exc
     _copy_file(
         args.unit,
         rootfs / "usr" / "lib" / "systemd" / "system" / "neuboxd.service",
@@ -1081,7 +1109,13 @@ def _compose_rootfs(args: argparse.Namespace, rootfs: Path) -> dict:
             "daemon": "/usr/libexec/neu-box/neuboxd/neuboxd",
             "node_maintenance": "__node_maintenance__",
         },
-        "runtime_baseline": portable_runtime.metadata_for_manifest(portable),
+        "runtime_baseline": {
+            **portable_runtime.metadata_for_manifest(portable),
+            "sqlite": {
+                "version": args.sqlite_version,
+                "abi": "libsqlite3.so.0",
+            },
+        },
         "upgrade": "node-update",
     }
     manifest_path = rootfs / "usr" / "share" / "neu-box" / "manifest.json"

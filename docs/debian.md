@@ -75,8 +75,10 @@ sudo neubox node resume
 ## 构建（Ubuntu 20.04 / glibc 2.31 基线）
 
 DEB 与 RPM 使用同一个 glibc 2.31 基线，并**默认都静态链接 libbpf**。目标机
-不需要 libbpf1；libelf/libzstd/zlib/libstdc++/libgcc_s 等非 glibc 运行库随包
-放在 `/usr/libexec/neu-box/lib`。构建不要在 glibc 2.38 的开发机上“直接打一个
+不需要 libbpf1；libelf/libzstd/zlib/libstdc++/libgcc_s 以及固定为 3.55.0 的
+SQLite 等非 glibc 运行库随包放在 `_internal/` 或 `/usr/libexec/neu-box/lib`。
+新 SQLite 是迁移 0003 的硬要求（`ALTER TABLE DROP COLUMN` 需要 >= 3.35），
+不再继承发行版自带的旧 SQLite（例如 Debian 11 的 3.34.1）。构建不要在 glibc 2.38 的开发机上“直接打一个
 DEB 试试”：打包器会扫描全部 ELF（含 PyInstaller 的 libpython 和内部扩展），
 高于 2.31 的 GLIBC/GLIBCXX 要求会直接拒绝。
 
@@ -94,8 +96,10 @@ deploy/container/build_portable.sh --offline --format deb --profile ascend
 
 容器 entry 用上游未修改的 libbpf 1.8.0 源码档案，以官方
 `make -C src BUILD_STATIC_ONLY=1 PREFIX=... install` 生成 `libbpf.a`；UAPI
-头只作为旧 bullseye 内核头文件的编译 include。依赖实现源码不需要、也不会被
-阅读或修改。材料缓存默认 `build/portable-cache`（Git 忽略）；离线机器用
+头只作为旧 bullseye 内核头文件的编译 include。SQLite 3.55.0 官方
+`sqlite-autoconf-3550000.tar.gz` 也以未修改的 `configure/make/install` 构建为
+私有 `libsqlite3.so.0`，并只对产物做 SONAME/`$ORIGIN` RUNPATH 归一化。依赖实现
+源码不需要、也不会被阅读或修改。材料缓存默认 `build/portable-cache`（Git 忽略）；离线机器用
 `portable_inputs.py import/export` 搬运档案和 builder 镜像。完整说明见
 [构建与可移植发布](build.md)。
 
@@ -122,7 +126,8 @@ uv run --frozen --group build deploy/build_release.py \
 
 构建自检会拒绝：没有 `os.pidfd_open` 的 Python、架构/ELF 类型不匹配、
 高于基线的 GLIBC/GLIBCXX、缺失 `DT_NEEDED` 闭包、非 `$ORIGIN` RUNPATH、
-私有目录里的 glibc/loader、动态 libbpf 冒充静态包，以及私有库出现在系统级
+私有目录里的 glibc/loader、动态 libbpf 冒充静态包、实际冻结 Worker 加载的
+SQLite 版本不是 lock 固定的 3.55.0 或真实迁移场景失败，以及私有库出现在系统级
 RPM Provides/Requires 或错误的 DEB Depends 中。`portable-runtime.json`
 记录实际库清单、来源包、SHA256、许可证通知与基线。
 

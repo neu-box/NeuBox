@@ -12,6 +12,7 @@ from __future__ import annotations
 import importlib.util
 import json
 import os
+import sqlite3
 import subprocess
 import sys
 from pathlib import Path
@@ -37,6 +38,9 @@ resources = _load(
     "neu_box_source_resources", DEPLOY / "pyinstaller" / "source_resources.py",
 )
 build_release = _load("neu_box_build_release", DEPLOY / "build_release.py")
+frozen_sqlite_gate = _load(
+    "neu_box_frozen_sqlite_gate", DEPLOY / "frozen_sqlite_gate.py",
+)
 
 
 def test_expected_inventory_contains_every_sql_migration_and_package_init():
@@ -132,3 +136,20 @@ def test_frozen_worker_contains_migrations_and_self_check_schema9(tmp_path):
     payload = json.loads(probe.stdout)
     assert payload["role"] == "worker"
     assert payload["schema_version"] == 9
+    assert payload["sqlite_version"] == sqlite3.sqlite_version
+
+    # Exercise the real frozen migration runtime, not just migration file counts:
+    # fresh DB, seeded v2 priority clamp/data preservation, idempotent rerun,
+    # failed-migration rollback and recovery.
+    report = frozen_sqlite_gate.verify_worker_runtime(
+        bundle, expected_version=sqlite3.sqlite_version,
+    )
+    assert report["fresh"]["schema"] == 9
+    assert report["v2_upgrade"]["priorities"] == {
+        "v2-priority-zero": 0,
+        "v2-priority-one": 1,
+        "v2-priority-five": 1,
+    }
+    assert report["v2_upgrade"]["idempotent"] is True
+    assert report["failed_retry"]["rolled_back_v2"] is True
+    assert report["failed_retry"]["retry_recovered"] is True

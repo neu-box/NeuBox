@@ -73,10 +73,10 @@ RUN set -eux; \
     rpmbuild --version; \
     go version 2>/dev/null || true
 
-# Go is a pinned, externally verified tarball mounted at run time under
-# /opt/neubox-inputs.  libbpf is either a prebuilt prefix mounted at
-# /opt/neubox-libbpf or a pinned source archive built by the entry script with
-# its standard upstream commands.
+# Go, libbpf and SQLite are pinned, externally verified archives mounted at run
+# time under /opt/neubox-inputs.  libbpf is either a prebuilt prefix mounted at
+# /opt/neubox-libbpf or a pinned source archive; libbpf and SQLite are built by
+# the entry script with their standard upstream configure/make commands.
 ENV PATH=/tmp/neubox-go/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 ENV PYTHONDONTWRITEBYTECODE=1
 # Do not let a caller HOME contribute user site-packages to the build.

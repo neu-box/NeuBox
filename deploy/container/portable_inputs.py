@@ -15,6 +15,9 @@ ignored).  Three workflows are supported:
 
 The container entry script reads the cache through a ``links-<arch>`` directory
 with relative symlinks, so the same paths work inside the mounted container.
+SQLite is a pinned source archive like Go/libbpf: the entry builds it with its
+unmodified upstream configure/make/install flow, and the archive is part of the
+offline bundle.
 """
 
 from __future__ import annotations
@@ -65,7 +68,7 @@ def load_lock(path: Path) -> dict:
     except ValueError as exc:
         raise InputError(f"invalid input lock {path}: {exc}") from exc
     for section, key in (("go", "archives"), ("libbpf", "sha256"),
-                         ("python", "digest")):
+                         ("sqlite", "sha256"), ("python", "digest")):
         if section not in data or key not in data[section]:
             raise InputError(f"input lock is missing {section}.{key}")
     return data
@@ -139,8 +142,22 @@ def _libbpf_entry(lock: dict) -> dict:
     }
 
 
+def _sqlite_entry(lock: dict) -> dict:
+    entry = lock["sqlite"]
+    name = entry.get("archive") or Path(entry["url"]).name
+    if not name or Path(name).name != name:
+        raise InputError("SQLite lock must name the exact archive basename")
+    return {
+        "name": name,
+        "url": entry["url"],
+        "sha256": entry["sha256"],
+        "kind": "sqlite",
+        "arch": None,
+    }
+
+
 def required_materials(lock: dict, arch: str) -> list[dict]:
-    return [_go_entry(lock, arch), _libbpf_entry(lock)]
+    return [_go_entry(lock, arch), _libbpf_entry(lock), _sqlite_entry(lock)]
 
 
 def image_ref(lock: dict) -> str:

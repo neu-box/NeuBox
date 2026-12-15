@@ -8,6 +8,7 @@
 from __future__ import annotations
 
 import json
+import sqlite3
 import subprocess
 
 import pytest
@@ -78,6 +79,7 @@ def test_self_check_never_touches_the_host_database(monkeypatch, capsys):
     assert payload["component"] == "neuboxd"
     assert payload["role"] == "worker"
     assert payload["api_version"] == API_VERSION
+    assert payload["sqlite_version"] == sqlite3.sqlite_version
     assert payload["maintenance_mode"] == "embedded"
     assert "node-local-maintenance" in payload["capabilities"]
     # schema 是包自带的迁移目标版本，不是 0 占位，也不来自宿主库。
@@ -89,6 +91,7 @@ def test_self_check_human_output_mentions_role_and_maintenance(capsys):
     assert node_maintenance.main(["self-check"]) == 0
     output = capsys.readouterr().out
     assert "role: worker" in output
+    assert f"sqlite_version: {sqlite3.sqlite_version}" in output
     assert "maintenance: embedded" in output
     assert "capabilities:" in output
 

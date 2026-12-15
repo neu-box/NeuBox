@@ -35,6 +35,17 @@
     "build": "make -C src BUILD_STATIC_ONLY=1 PREFIX=<prefix> install",
     "note": "Unmodified upstream archive. Used as an opaque dependency; its implementation source is never inspected or edited."
   },
+  "sqlite": {
+    "version": "3.55.0",
+    "archive": "sqlite-autoconf-3550000.tar.gz",
+    "url": "https://www.sqlite.org/2026/sqlite-autoconf-3550000.tar.gz",
+    "sha256": "1d9c4569215c99f8e8e1c4a8aa405a89105de45bb1ce010a6bfba9dfa74049e8",
+    "size": 3418982,
+    "official_sha3_256": "21ba795069fe2197759d1622c281c299e1953c6640c327bc5604e2b0a8367a27",
+    "build": "./configure --prefix=<prefix> --libdir=<prefix>/lib --enable-shared --disable-static --disable-readline && make && make install",
+    "normalize": "patchelf --set-soname libsqlite3.so.0 --set-rpath '$ORIGIN' <prefix>/lib/libsqlite3.so.3.55.0",
+    "note": "Pinned, officially verified upstream SQLite amalgamation source archive. It is built opaque with the unmodified configure/make/install commands; the implementation source is never inspected or edited. The built shared library is normalized to the libsqlite3.so.0 ABI and $ORIGIN RUNPATH before packaging."
+  },
   "packages": {
     "debian_suite": "bullseye",
     "archive_sources": [

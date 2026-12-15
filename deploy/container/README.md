@@ -8,12 +8,12 @@ touches a service.
 
 | File | Purpose |
 |---|---|
-| `versions.lock.json` | Pinned base image, Go and libbpf URLs/SHA256, distro/tool packages |
+| `versions.lock.json` | Pinned base image, Go/libbpf/SQLite URLs/SHA256 (and SQLite official SHA3-256), distro/tool packages |
 | `python-requirements.lock` | Full metadata-backed Python freeze (including transitive wheels) |
 | `Dockerfile.bullseye` | Bullseye builder image; uses `archive.debian.org`, metadata-verifies Python pins |
 | `install_python.py` | Installs and verifies the exact frozen Python versions |
 | `portable_inputs.py` | Prepare/verify/export/import materials, minimal Docker context, safe bundle import |
-| `container_entry.sh` | Extracts Go, builds opaque upstream libbpf into `<prefix>/lib` (explicit LIBDIR), copies license texts, runs `build_release.py` |
+| `container_entry.sh` | Extracts Go, builds opaque upstream libbpf into `<prefix>/lib` (explicit LIBDIR), builds opaque upstream SQLite 3.55.0 private `libsqlite3.so.0`, normalizes its SONAME/RUNPATH, verifies it against the lock version, runs `build_release.py` |
 | `build_portable.sh` | Host entry point; offline by default |
 
 ## Workflow
@@ -69,7 +69,18 @@ private materials are not sent to the Docker daemon.
 
 ## Dependency source
 
-Go and libbpf are opaque, externally verified archives.  libbpf is built with
-the documented upstream `make -C src BUILD_STATIC_ONLY=1 PREFIX=... install`
-command; its implementation source is never inspected or edited.  Nothing is
-vendored into this repository.
+Go, libbpf and SQLite are opaque, externally verified archives.  libbpf is built
+with the documented upstream `make -C src BUILD_STATIC_ONLY=1 PREFIX=... install`
+command.  SQLite is built with its documented upstream `configure
+--enable-shared --disable-static --disable-readline`, `make`, `make install`
+flow; only the produced ELF SONAME (`libsqlite3.so.0`) and `$ORIGIN` RUNPATH are
+normalized.  The expected SQLite version always comes from the current lock;
+a stale cached prefix with another version fails the build.  No dependency
+implementation source is inspected, edited or vendored into this repository.
+
+The mandatory frozen Worker SQLite version/migration gate runs inside every
+package build (`_compose_rootfs`).  `build_portable.sh --cli-smoke` is an opt-in
+host-side Go client smoke which exercises the actual frozen client against
+temporary databases in a private unprivileged mount/user namespace when
+available; it is never required for a build and preserves HOME.  It never
+installs to the host or touches a live database.

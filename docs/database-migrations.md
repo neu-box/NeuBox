@@ -44,7 +44,11 @@ CREATE INDEX idx_tasks_priority ON tasks(priority);
 
 `0003_tighten_task_priority.sql` 收紧 priority 到 0..1。SQLite 无法给已有列追加
 CHECK 约束，所以采用 暂存数据 → 删索引 → 删列 → 以新 CHECK 重新加列 → 回填
-（历史值 >1 钳制为 1）→ 重建索引 的方式完成。
+（历史值 >1 钳制为 1）→ 重建索引 的方式完成。`DROP COLUMN` 需要 SQLite >=
+3.35；发布包必须携带并实际加载私有 SQLite 3.55.0，不能继承 Debian 11 的
+3.34.1 或其他发行版较旧的副本。打包期的冻结 Worker/CLI 门禁会真实执行新库、v2 升级
+（保留任务身份/历史字段并把 priority 5 钳制为 1）、幂等重跑、失败回滚后重试，
+而不是只数迁移文件。
 
 `0004_add_sandbox_state.sql` 为 sandbox 增加 `CREATING`、`ACTIVE`、
 `DESTROYING` 生命周期。存量记录迁移为 `ACTIVE`，新建 sandbox 则从

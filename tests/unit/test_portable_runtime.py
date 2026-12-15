@@ -671,8 +671,10 @@ def _test_lock(tmp_path: Path) -> Path:
     go_dir = tmp_path / "downloads"
     go = go_dir / "go1.2.3.linux-arm64.tar.gz"
     libbpf = go_dir / "libbpf-9.9.9.tar.gz"
+    sqlite = go_dir / "sqlite-autoconf-3990000.tar.gz"
     go_sha = _tiny_archive(go, "go.txt")
     libbpf_sha = _tiny_archive(libbpf, "libbpf.txt")
+    sqlite_sha = _tiny_archive(sqlite, "sqlite.txt")
     lock = {
         "schema": 1,
         "baseline": {"glibc": "2.31"},
@@ -689,6 +691,12 @@ def _test_lock(tmp_path: Path) -> Path:
         },
         "libbpf": {"version": "9.9.9", "url": libbpf.as_uri(),
                    "sha256": libbpf_sha},
+        "sqlite": {
+            "version": "3.99.0",
+            "archive": "sqlite-autoconf-3990000.tar.gz",
+            "url": sqlite.as_uri(),
+            "sha256": sqlite_sha,
+        },
     }
     path = tmp_path / "versions.lock.json"
     path.write_text(json.dumps(lock), encoding="utf-8")
@@ -704,6 +712,20 @@ def test_committed_lock_pins_verified_materials():
     assert lock["libbpf"]["sha256"] == (
         "28705bf2c5d715740386a43dfa0400053c3a332fe3e40fcdd637c08cde97ae09"
     )
+    assert lock["sqlite"] == {
+        "version": "3.55.0",
+        "archive": "sqlite-autoconf-3550000.tar.gz",
+        "url": "https://www.sqlite.org/2026/sqlite-autoconf-3550000.tar.gz",
+        "sha256": "1d9c4569215c99f8e8e1c4a8aa405a89105de45bb1ce010a6bfba9dfa74049e8",
+        "size": 3418982,
+        "official_sha3_256": "21ba795069fe2197759d1622c281c299e1953c6640c327bc5604e2b0a8367a27",
+        "build": "./configure --prefix=<prefix> --libdir=<prefix>/lib --enable-shared --disable-static --disable-readline && make && make install",
+        "normalize": "patchelf --set-soname libsqlite3.so.0 --set-rpath '$ORIGIN' <prefix>/lib/libsqlite3.so.3.55.0",
+        "note": "Pinned, officially verified upstream SQLite amalgamation source archive. It is built opaque with the unmodified configure/make/install commands; the implementation source is never inspected or edited. The built shared library is normalized to the libsqlite3.so.0 ABI and $ORIGIN RUNPATH before packaging.",
+    }
+    assert {
+        material["kind"] for material in inputs.required_materials(lock, "arm64")
+    } == {"go", "libbpf", "sqlite"}
     assert lock["go"]["archives"]["arm64"]["sha256"] == (
         "6646f0fca41f88090aef3ebbfc2b93a80b33c329f16f8a140302809eea0ebbdb"
     )
@@ -728,7 +750,9 @@ def test_online_prepare_verifies_hashes_and_creates_relative_links(tmp_path):
     links = cache / "links-arm64"
     go_link = links / "go1.2.3.linux-arm64.tar.gz"
     libbpf_link = links / "libbpf-9.9.9.tar.gz"
+    sqlite_link = links / "sqlite-autoconf-3990000.tar.gz"
     assert go_link.is_symlink() and libbpf_link.is_symlink()
+    assert sqlite_link.is_symlink()
     assert not go_link.resolve().is_relative_to(links)
     inputs.verify(cache, lock_path, "arm64")
 
@@ -752,6 +776,7 @@ def test_offline_bundle_round_trip(tmp_path):
     inputs.import_bundle(restored, bundle, load_image=False)
     inputs.verify(restored, lock_path, "arm64")
     assert (restored / "links-arm64" / "go1.2.3.linux-arm64.tar.gz").is_file()
+    assert (restored / "links-arm64" / "sqlite-autoconf-3990000.tar.gz").is_file()
 
 
 def test_prepare_refuses_a_hash_mismatch(tmp_path):
@@ -1294,16 +1319,48 @@ def test_container_entry_installs_libbpf_into_prefix_lib(tmp_path):
         encoding="utf-8",
     )
     fake_python.chmod(0o755)
+    patchelf_log = tmp_path / "patchelf.log"
+    fake_patchelf = fake_bin / "patchelf"
+    fake_patchelf.write_text(
+        "#!/bin/sh\n"
+        f'printf "%s\\n" "$*" >> "{patchelf_log}"\n'
+        "case \"$1\" in\n"
+        "  --print-soname) printf '%s\\n' libsqlite3.so.0 ;;\n"
+        "  --print-rpath) printf '%s\\n' '$ORIGIN' ;;\n"
+        "esac\n"
+        "exit 0\n",
+        encoding="utf-8",
+    )
+    fake_patchelf.chmod(0o755)
+    fake_readelf = fake_bin / "readelf"
+    fake_readelf.write_text(
+        "#!/bin/sh\n"
+        "printf '%s\\n' \\\n"
+        "  ' 0x000000000000000e (SONAME)             Library soname: [libsqlite3.so.0]' \\\n"
+        "  ' 0x000000000000001d (RUNPATH)            Library runpath: [$ORIGIN]'\n"
+        "exit 0\n",
+        encoding="utf-8",
+    )
+    fake_readelf.chmod(0o755)
 
     prefix = tmp_path / "prefix"
     scratch = tmp_path / "scratch"
     scratch.mkdir()
+    sqlite_prefix = tmp_path / "sqlite-prefix"
+    (sqlite_prefix / "lib" / "pkgconfig").mkdir(parents=True)
+    (sqlite_prefix / "lib" / "libsqlite3.so.0").write_bytes(b"sqlite library")
+    (sqlite_prefix / "lib" / "pkgconfig" / "sqlite3.pc").write_text(
+        "Name: SQLite\nDescription: SQLite\nVersion: 3.55.0\n"
+        "Libs: -lsqlite3\n", encoding="utf-8",
+    )
     environment = {
         **os.environ,
         "PATH": f"{fake_bin}:{os.environ['PATH']}",
         "TMPDIR": str(scratch),
         "NEUBOX_INPUTS": str(inputs_dir),
         "LIBBPF_PREFIX": str(prefix),
+        "NEUBOX_SQLITE_PREFIX": str(sqlite_prefix),
+        "NEU_BOX_SQLITE_VERSION": "3.55.0",
     }
     for variable in ("NEUBOX_GO_DIR", "LIBBPF_SOURCE", "NEUBOX_LIBBPF_VERSION"):
         environment.pop(variable, None)
@@ -1318,6 +1375,67 @@ def test_container_entry_installs_libbpf_into_prefix_lib(tmp_path):
     invoked = log.read_text(encoding="utf-8")
     assert f"--libbpf-static-lib {prefix}/lib/libbpf.a" in invoked
     assert f"--libbpf-uapi-dir {scratch}/neubox-libbpf-source/include/uapi" in invoked
+    assert "--sqlite-version 3.55.0" in invoked
+    assert f"--library-search-dir {sqlite_prefix}/lib" in invoked
+    patchelf_calls = patchelf_log.read_text(encoding="utf-8").splitlines()
+    assert any(
+        line.startswith("--set-soname libsqlite3.so.0 ")
+        and "--set-rpath" not in line
+        for line in patchelf_calls
+    ), patchelf_calls
+    assert any(
+        line.startswith("--set-rpath $ORIGIN ")
+        and "--set-soname" not in line
+        for line in patchelf_calls
+    ), patchelf_calls
+
+
+def test_container_entry_rejects_a_stale_sqlite_prefix(tmp_path):
+    if shutil.which("pkg-config") is None:
+        pytest.skip("pkg-config is required for the entry preflight")
+    machine = platform.machine().lower()
+    go_arch = "arm64" if machine in {"aarch64", "arm64"} else "amd64"
+    inputs_dir = tmp_path / "inputs"
+    inputs_dir.mkdir()
+    go_tree = tmp_path / "go-tree" / "go" / "bin"
+    go_tree.mkdir(parents=True)
+    fake_go = go_tree / "go"
+    fake_go.write_text(
+        "#!/bin/sh\n"
+        'case "$1" in version) echo "go version go1.2.3 linux/' + go_arch + '"; exit 0;; esac\n'
+        "exit 0\n",
+        encoding="utf-8",
+    )
+    fake_go.chmod(0o755)
+    with tarfile.open(inputs_dir / f"go1.2.3.linux-{go_arch}.tar.gz", "w:gz") as tar:
+        tar.add(tmp_path / "go-tree" / "go", arcname="go")
+    prefix = tmp_path / "prefix"
+    (prefix / "lib").mkdir(parents=True)
+    (prefix / "lib" / "libbpf.a").write_bytes(b"archive")
+    sqlite_prefix = tmp_path / "sqlite-prefix"
+    (sqlite_prefix / "lib" / "pkgconfig").mkdir(parents=True)
+    (sqlite_prefix / "lib" / "libsqlite3.so.0").write_bytes(b"stale")
+    (sqlite_prefix / "lib" / "pkgconfig" / "sqlite3.pc").write_text(
+        "Name: SQLite\nDescription: SQLite\nVersion: 3.34.1\n"
+        "Libs: -lsqlite3\n", encoding="utf-8",
+    )
+    scratch = tmp_path / "scratch"
+    scratch.mkdir()
+    environment = {
+        **os.environ,
+        "TMPDIR": str(scratch),
+        "NEUBOX_INPUTS": str(inputs_dir),
+        "LIBBPF_PREFIX": str(prefix),
+        "NEUBOX_SQLITE_PREFIX": str(sqlite_prefix),
+        "NEU_BOX_SQLITE_VERSION": "3.55.0",
+    }
+    result = subprocess.run(
+        ["sh", str(CONTAINER / "container_entry.sh")],
+        capture_output=True, text=True, env=environment,
+    )
+    assert result.returncode != 0
+    assert "3.34.1" in result.stderr and "3.55.0" in result.stderr
+    assert "stale/mismatched" in result.stderr
 
 
 def test_recipe_uses_https_archive_retries_and_explicit_libdir():

@@ -372,6 +372,16 @@ def _parser() -> argparse.ArgumentParser:
         ),
     )
     parser.add_argument(
+        "--sqlite-version",
+        default=None,
+        metavar="VERSION",
+        help=(
+            "bundled SQLite version recorded in the package metadata "
+            "(default: the version pinned in versions.lock.json; a different "
+            "value is rejected by the packaging gate)"
+        ),
+    )
+    parser.add_argument(
         "--target-glibc",
         default="2.31",
         metavar="X.Y",
@@ -484,6 +494,19 @@ def main() -> int:
     args = parser.parse_args()
     if args.format == "deb" and args.source_only:
         parser.error("--source-only only applies to --format rpm")
+    sys.path.insert(0, str(ROOT / "deploy"))
+    from frozen_sqlite_gate import expected_sqlite_version
+
+    pinned_sqlite = expected_sqlite_version()
+    if args.sqlite_version is None:
+        args.sqlite_version = pinned_sqlite
+    elif args.sqlite_version != pinned_sqlite:
+        raise SystemExit(
+            f"bundled SQLite version {args.sqlite_version!r} does not match "
+            f"the version pinned in versions.lock.json ({pinned_sqlite!r}); "
+            "rebuild the SQLite prefix from the pinned archive instead of "
+            "letting a cached prefix redefine the release"
+        )
     version = _version()
     release = resolve_release(args.release)
     output_dir = Path(
@@ -496,7 +519,8 @@ def main() -> int:
     libbpf_uapi_dir = _libbpf_uapi(args)
     print(
         f"build: format={args.format} version={version} release={release} "
-        f"libbpf={libbpf_mode} glibc<={args.target_glibc}",
+        f"libbpf={libbpf_mode} sqlite={args.sqlite_version} "
+        f"glibc<={args.target_glibc}",
         flush=True,
     )
 
@@ -539,6 +563,7 @@ def main() -> int:
     if libbpf_version:
         command.extend(["--libbpf-version", libbpf_version])
     command = [entry for entry in command if entry is not None]
+    command.extend(["--sqlite-version", args.sqlite_version])
     if args.target_glibcxx:
         command.extend(["--target-glibcxx", args.target_glibcxx])
     for directory in args.library_search_dir:

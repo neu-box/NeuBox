@@ -10,7 +10,8 @@
 | 架构 | `arm64`、`amd64`（原生构建，不做交叉/QEMU 验收） |
 | glibc | **≤ 2.31**（Debian 11 bullseye / Ubuntu 20.04） |
 | libbpf | **静态链接**进 native sandbox（RPM 与 DEB 相同） |
-| 非 glibc 运行库 | 随包放在私有目录 `/usr/libexec/neu-box/lib` |
+| SQLite | **3.55.0**，私有 `libsqlite3.so.0`；不依赖目标机自带的 3.34.1 |
+| 非 glibc 运行库 | 随包放在私有目录 `/usr/libexec/neu-box/lib` 或 PyInstaller `_internal/` |
 | PyInstaller 运行库 | 已由 `_internal/` 私有携带 |
 | 目标机系统依赖 | glibc + systemd；不再要求系统 libbpf1/libelf/libzstd/libstdc++ 的新版本 |
 
@@ -31,8 +32,8 @@
 需要更高的 GLIBC/GLIBCXX。只在 2.17 的 bootloader 上做检查会漏掉这些内部
 ELF，因此校验范围是**整个 rootfs**。
 
-非 glibc 的普通共享库（libelf、libzstd、zlib、libstdc++、libgcc_s 等）从构建
-环境收集后复制到：
+非 glibc 的普通共享库（libelf、libzstd、zlib、libstdc++、libgcc_s、SQLite 等）
+从构建环境收集后复制到：
 
 ```
 /usr/libexec/neu-box/lib/
@@ -55,6 +56,14 @@ ELF，因此校验范围是**整个 rootfs**。
 - 静态 libbpf 的声明会被实测：native sandbox 的 `DT_NEEDED` 里不允许出现
   `libbpf.so*`；`--libbpf-link dynamic` 是仅供已具备 libbpf1 的发行版使用的
   开发选项。
+- SQLite 3.55.0 以未修改的上游 `configure --enable-shared --disable-static
+  --disable-readline` / `make` / `make install` 构建，再仅对产物 ELF 元数据做
+  `patchelf --set-soname libsqlite3.so.0` 与 `patchelf --set-rpath '$ORIGIN'`
+（分两次调用，避开基线 patchelf 0.12 同时编辑丢失一项的问题）归一化，并用
+patchelf/readelf 断言 SONAME 与唯一 RUNPATH。私有
+  `libsqlite3.so.0` 会进入 PyInstaller `_internal/` 或私有运行库目录，冻结
+  Worker 的 `_sqlite3` 和 CLI 驱动的数据库命令都加载它，而不是构建镜像自带的
+  SQLite 3.34.1（后者不支持迁移 0003 的 `ALTER TABLE ... DROP COLUMN`）。
 
 ## 固定输入与离线材料
 
@@ -65,6 +74,7 @@ ELF，因此校验范围是**整个 rootfs**。
 | Python 基础镜像 | `python:3.11-bullseye@sha256:…`（glibc 2.31，含 `os.pidfd_open`） |
 | Go | `1.27.5` 官方二进制 tarball，arm64/amd64 各自 SHA256 |
 | libbpf | `1.8.0` 官方 API tarball，SHA256；未修改，按上游 `make` 构建 |
+| SQLite | `3.55.0` 官方 `sqlite-autoconf-3550000.tar.gz`，固定 URL/SHA256/官方 SHA3-256；未修改，按上游 `configure`/`make` 构建 |
 | Python 构建依赖 | `python-requirements.lock` 全量 freeze（含传递依赖），安装后按 metadata 校验版本 |
 
 材料缓存默认在 **`build/portable-cache/`**，已被 `.gitignore` 的 `build/`
@@ -101,7 +111,10 @@ deploy/container/build_portable.sh --offline --format rpm --profile nvidia
 ```
 
 导入会拒绝 `..`、绝对路径、符号链接、设备节点和 SHA256 不匹配的档案；
-`verify` 在每次构建前重新校验缓存档案。需要重新制作 builder 镜像时，必须
+`verify` 在每次构建前重新校验缓存档案。离线 bundle 包含 Go、libbpf 和 SQLite
+三个固定档案；SQLite 档案名保持 lock 中的 `sqlite-autoconf-3550000.tar.gz`。 离线材料、builder 镜像、checksum/报告与源码只保存在本地
+`build/`，不作为公开 release 附件；发布资产只包含 8 个 RPM/DEB 安装包
+（arm64/amd64 × nvidia/ascend × RPM/DEB）。需要重新制作 builder 镜像时，必须
 在联网环境重新执行 `--prepare`（或导入包含 builder 镜像的 bundle），这是
 唯一的“需要准备”的重建操作。
 
@@ -124,7 +137,13 @@ bullseye 已从 `deb.debian.org` 下线。Docker build context 由
 档案；libbpf 用官方
 `make -C src BUILD_STATIC_ONLY=1 PREFIX=... LIBDIR=<prefix>/lib install`
 构建（显式 LIBDIR，避免上游默认装到 `lib64`），UAPI 头只作为编译 include。
-构建脚本不读取也不修改依赖实现源码。
+SQLite 用官方 `./configure --prefix=... --libdir=... --enable-shared
+--disable-static --disable-readline`、`make`、`make install` 构建，构建解释器
+和 PyInstaller 子进程通过容器内的 `LD_LIBRARY_PATH` 选择新私有副本。构建脚本
+不读取也不修改依赖实现源码，只归一化产物的 SONAME/RUNPATH 元数据。
+期望 SQLite 版本始终来自当前 `versions.lock.json`（宿主通过环境变量传入并
+由 entry 再次核对）；如果缓存里的 prefix/pkg-config 版本与 lock 不一致，构建
+直接失败并提示清理/重建缓存，旧 prefix 不能悄悄改写发布版本。
 
 Builder 镜像带 provenance LABEL：schema、glibc 基线、`versions.lock.json`
 的 SHA256、固定 base image 引用。离线构建和导入 bundle 都会用
@@ -161,12 +180,25 @@ uv run --frozen --group build deploy/build_release.py \
 - 缺失 `DT_NEEDED` 闭包、非 `$ORIGIN` 的 RUNPATH、私有目录里的 glibc/loader；
 - 静态 libbpf 声明与 sandbox 实际 `DT_NEEDED` 不符；
 - RPM 私有库出现在 `Provides`/`Requires`，DEB `Depends` 与真实系统基线不符；
-- RPM BuildHost 泄漏构建机主机名，或出现 `/usr/lib*/` 下的私有 `.so`。
+- RPM BuildHost 泄漏构建机主机名，或出现 `/usr/lib*/` 下的私有 `.so`；
+- 实际冻结 Worker 的自检 SQLite 版本不是当前 lock 固定的 `3.55.0`；
+- 实际冻结 Worker 用临时库跑真实迁移失败：新库到 schema 9、带 priority
+  0/1/5 与历史字段的 v2 库升到 schema 9 并把 5 钳制为 1、任务身份/数据保留、
+  重跑幂等、迁移中途失败完整回滚后重试可恢复。
 
-对应测试在 `tests/unit/test_portable_runtime.py` 与
-`tests/unit/test_deb_contract.py`：使用真实的小型 ELF 样本验证闭包/RUNPATH/
+强制门禁由每个包的 `_compose_rootfs` 执行：对实际冻结 Worker 跑 SQLite 版本
+自检和全部临时库迁移场景。`build_portable.sh --cli-smoke` 是可选的主机侧
+Go 客户端 smoke（在临时非特权 mount+user namespace 中把临时 worker 目录绑定到
+`/usr/libexec`，不写宿主、不改 HOME，需宿主支持 user namespace）；它不是发布
+构建的前置条件，宿主没有该能力时只记录 skipped，不阻断有效构建。父发布流程在
+干净 Docker 用户空间里用安装后的实际 CLI 独立验收新库/升级路径。
+
+对应测试在 `tests/unit/test_portable_runtime.py`、
+`tests/unit/test_frozen_sqlite_gate.py`、`tests/unit/test_pyinstaller_resources.py`
+与 `tests/unit/test_deb_contract.py`：使用真实的小型 ELF 样本验证闭包/RUNPATH/
 实际执行、私有 libpython 的符号版本门禁、禁止打包 glibc、静态/动态 libbpf
-不匹配、RPM/DEB 元数据、固定输入锁与离线 bundle 的安全性。
+不匹配、固定输入锁（含 SQLite 精确档案/版本）与离线 bundle 的安全性，并用
+真实 PyInstaller 冻结 Worker 跑 SQLite 版本与真实迁移场景。
 
 ## 仍然存在的边界
 
