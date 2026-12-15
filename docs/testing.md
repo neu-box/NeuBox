@@ -20,6 +20,18 @@ uv run --frozen pytest -q tests/integration
 NEU_BOX_HOOK_BIN=/path/to/neu-box-hook uv run --frozen pytest -q tests/integration
 ```
 
+## 调度模拟实验（可选研究，不参与默认测试/发布门禁）
+
+生产调度器的回归由 `tests/unit/test_trial_window.py` 与
+`tests/unit/test_scheduler_order.py` 持续覆盖（以及队列、超时相关的单元测试），
+发布前单元测试不依赖任何调度模拟脚本。
+
+历史上的调度策略比较是独立的 stdlib 模拟器，用于研究工作负载与策略差异，
+不是生产调度器的回归测试，也不在默认 `pytest` 路径（`tests/unit`）或发布门禁内。
+这些脚本、冻结协议和生成结果只保留在本地，`/tests/experiments/` 与可选的还原目录
+`/experiments/` 均被 `.gitignore` 忽略，不要提交多 MB 的生成结果。
+如需查阅历史版本，可从发布标签 `build-20261215T022646Z.16f3b741` 恢复脚本与冻结协议文件。
+
 ## 客户端与 runtime
 
 ```bash

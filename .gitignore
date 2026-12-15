@@ -16,6 +16,6 @@ dist/
 nohup.out
 config.json
 tmp/
-# Scheduling experiment runs; keep scripts and the small frozen protocol files.
-experiments/results/*
-!experiments/results/*_protocol.json
+# Scheduling simulator research is optional and local-only (scripts, protocols, results).
+/tests/experiments/
+/experiments/
