@@ -1,478 +1,438 @@
-"""设备信息脚本的向后兼容 + 明细协议 fixture。
+"""Thin wrapper + direct-driver collector protocol and hot-replace tests.
 
-只跑 bash + 假厂商命令 + 假 /proc、/dev；不需要真卡、root 或 nvidia-smi。
+These tests do not need GPUs, root, or vendor tools. C ABI integration tests
+live in native/telemetry/telemetry_test.go and compile our own fake NVML/DCMI
+shared libraries from documented ABI types.
 """
 
+from __future__ import annotations
+
+import ast
+import importlib.util
 import json
 import os
 from pathlib import Path
+import platform
+import shutil
+import stat
+import struct
 import subprocess
+import sys
 
 import pytest
 
+
 ROOT = Path(__file__).resolve().parents[2]
-GPU_SCRIPT = ROOT / 'src/neu_box/resources/info/gpu_info.sh'
-NPU_SCRIPT = ROOT / 'src/neu_box/resources/info/npu_info.sh'
+GPU_SCRIPT = ROOT / "src" / "neu_box" / "resources" / "info" / "gpu_info.sh"
+NPU_SCRIPT = ROOT / "src" / "neu_box" / "resources" / "info" / "npu_info.sh"
+COLLECTOR_SOURCE = ROOT / "native" / "telemetry"
+HOT_REPLACE = ROOT / "deploy" / "hot_replace_telemetry.py"
 
 
-def _env(tmp_path, extra=None):
+def _make_executable(path: Path, text: str) -> None:
+    path.write_text(text, encoding="utf-8")
+    path.chmod(0o755)
+
+
+@pytest.fixture(scope="module")
+def collector_binary(tmp_path_factory):
+    if shutil.which("go") is None or (
+        shutil.which("gcc") is None and shutil.which("cc") is None
+    ):
+        pytest.skip("Go and a C compiler are required to build the collector")
+    output_dir = tmp_path_factory.mktemp("telemetry-collector")
+    binary = output_dir / "neu-box-telemetry"
     environment = os.environ.copy()
+    environment.update({
+        "CGO_ENABLED": "1",
+        "GOOS": "linux",
+        "GOTOOLCHAIN": "local",
+        "GOCACHE": str(output_dir / "go-cache"),
+    })
+    subprocess.run(
+        [shutil.which("go"), "build", "-trimpath", "-buildvcs=false",
+         "-o", str(binary), "."],
+        cwd=str(COLLECTOR_SOURCE), env=environment, check=True,
+        capture_output=True, text=True, timeout=120,
+    )
+    assert os.access(binary, os.X_OK)
+    return binary
+
+
+def _base_env(tmp_path: Path, extra=None):
+    environment = os.environ.copy()
+    proc = tmp_path / "proc"
+    dev = tmp_path / "dev"
+    sysfs = tmp_path / "sys"
+    for directory in (proc, dev, sysfs):
+        directory.mkdir(parents=True, exist_ok=True)
+    environment.update({
+        "NVIDIA_PROC_ROOT": str(proc),
+        "NVIDIA_DEVICE_ROOT": str(dev),
+        "NPU_DEVICE_ROOT": str(dev),
+        "NEU_BOX_SYSFS_ROOT": str(sysfs),
+    })
     environment.update(extra or {})
     return environment
 
 
-def _make_executable(path: Path, text: str):
-    path.write_text(text, encoding='utf-8')
-    path.chmod(0o755)
-
-
-def _run(script: Path, environment: dict, *args: str):
-    result = subprocess.run(
-        ['bash', str(script), *args],
-        check=True, capture_output=True, text=True, env=environment,
-        timeout=10,
+def _run(command, environment, check=True):
+    return subprocess.run(
+        command, env=environment, capture_output=True, text=True,
+        timeout=20, check=check,
     )
-    return json.loads(result.stdout)
 
 
-# ── NVIDIA ───────────────────────────────────────────────────
-
-
-def _nvidia_fixture(tmp_path, proc_cards, gpu_rows, compute_rows,
-                    compute_fails=False):
-    proc_root = tmp_path / 'proc'
-    for pci, minor in proc_cards.items():
-        info_dir = proc_root / pci
-        info_dir.mkdir(parents=True)
-        (info_dir / 'information').write_text(
-            f'Device Minor: {minor}\n', encoding='utf-8')
-    gpu_fixture = tmp_path / 'gpu.csv'
-    gpu_fixture.write_text('\n'.join(gpu_rows) + '\n', encoding='utf-8')
-    compute_fixture = tmp_path / 'compute.csv'
-    compute_fixture.write_text('\n'.join(compute_rows) + '\n', encoding='utf-8')
-    calls = tmp_path / 'calls.txt'
-    fake_bin = tmp_path / 'bin'
+def test_wrappers_are_thin_and_never_invoke_smi_commands(tmp_path):
+    calls = tmp_path / "smi-calls.txt"
+    fake_bin = tmp_path / "bin"
     fake_bin.mkdir()
-    _make_executable(fake_bin / 'nvidia-smi', '''#!/bin/bash
-printf '%s\\n' "$*" >> "$CALLS"
-case "$*" in
-  *query-compute-apps*)
-    if [ "${COMPUTE_FAIL:-0}" = "1" ]; then exit 1; fi
-    cat "$COMPUTE_FIXTURE"
-    ;;
-  *)
-    cat "$GPU_FIXTURE"
-    ;;
-esac
+    for name in ("nvidia-smi", "npu-smi"):
+        _make_executable(
+            fake_bin / name,
+            "#!/bin/sh\nprintf '%s\\n' \"$0 $*\" >> \"$SMI_CALLS\"\nexit 9\n",
+        )
+    invocation = tmp_path / "collector-args.txt"
+    fake_collector = tmp_path / "fake-collector"
+    _make_executable(fake_collector, '''#!/bin/sh
+printf '%s|%s\\n' "$1" "$*" >> "$COLLECTOR_ARGS"
+if [ "$1" = "ascend" ]; then
+  printf '%s\\n' '{"total":0,"idle":0,"busy_ids":[],"vendor":"ascend","devices":[]}'
+else
+  printf '%s\\n' '{"total":0,"idle":0,"busy_ids":[],"vendor":"nvidia","devices":[]}'
+fi
 ''')
-    environment = _env(tmp_path, {
-        'PATH': f'{fake_bin}:{os.environ.get("PATH", "")}',
-        'NVIDIA_PROC_ROOT': str(proc_root),
-        'GPU_FIXTURE': str(gpu_fixture),
-        'COMPUTE_FIXTURE': str(compute_fixture),
-        'COMPUTE_FAIL': '1' if compute_fails else '0',
-        'CALLS': str(calls),
+    environment = _base_env(tmp_path, {
+        "PATH": str(fake_bin) + os.pathsep + os.environ.get("PATH", ""),
+        "SMI_CALLS": str(calls),
+        "COLLECTOR_ARGS": str(invocation),
+        "NEU_BOX_TELEMETRY_COLLECTOR": str(fake_collector),
+        "NEU_BOX_DEVICE_INFO_DETAILS": "0",
     })
-    return environment, calls
+
+    gpu = _run([str(GPU_SCRIPT)], environment)
+    assert json.loads(gpu.stdout)["vendor"] == "nvidia"
+    npu = _run([str(NPU_SCRIPT), "--details"], environment)
+    assert json.loads(npu.stdout)["vendor"] == "ascend"
+    lines = invocation.read_text(encoding="utf-8").splitlines()
+    assert lines[0] == "nvidia|nvidia"
+    assert lines[1] == "ascend|ascend --details"
+    assert not calls.exists() or calls.read_text(encoding="utf-8") == ""
 
 
-def test_nvidia_minimal_output_preserves_old_shape_and_skips_process_query(tmp_path):
-    environment, calls = _nvidia_fixture(
-        tmp_path,
-        {'0000:3b:00.0': 0},
-        ['0000:3B:00.0, GPU-aaa, 24576, 1024, 37'],
-        ['GPU-aaa, 1234, 512'],
-    )
-
-    result = _run(GPU_SCRIPT, environment)
-
-    assert result == {'total': 1, 'idle': 0, 'busy_ids': [0]}
-    assert 'query-compute-apps' not in calls.read_text(encoding='utf-8')
-
-
-def test_nvidia_details_keep_hidden_cards_unknown_not_free(tmp_path):
-    environment, _calls = _nvidia_fixture(
-        tmp_path,
-        {'0000:3b:00.0': 0, '0000:3c:00.0': 1},
-        ['0000:3B:00.0, GPU-aaa, 24576, 1024, 37'],
-        ['GPU-aaa, 1234, 512', 'GPU-aaa, 1235, 256'],
-    )
-
-    result = _run(GPU_SCRIPT, environment, '--details')
-
-    assert result['busy_ids'] == [0, 1]
-    cards = {card['minor']: card for card in result['devices']}
-    visible = cards[0]
-    assert visible['pci_bus_id'] == '3b:00.0'
-    assert visible['uuid'] == 'GPU-aaa'
-    assert visible['visible'] is True
-    assert visible['mapping_certain'] is True
-    assert visible['memory_total_mb'] == 24576
-    assert visible['memory_used_mb'] == 1024
-    assert visible['utilization_percent'] == 37
-    assert visible['processes_known'] is True
-    assert visible['processes_coverage'] == 'compute'
-    assert [process['pid'] for process in visible['processes']] == [1234, 1235]
-
-    hidden = cards[1]
-    assert hidden['visible'] is False
-    assert hidden['busy'] is True
-    assert hidden['memory_total_mb'] is None
-    assert hidden['memory_used_mb'] is None
-    assert hidden['utilization_percent'] is None
-    # 不可见的卡不能因为进程表为空而被当成"没有用户"。
-    assert hidden['processes_known'] is False
-    assert hidden['processes'] == []
-
-
-def test_nvidia_na_values_are_unknown_not_zero_and_failed_process_query_is_unknown(tmp_path):
-    environment, _calls = _nvidia_fixture(
-        tmp_path,
-        {'0000:3b:00.0': 0},
-        ['0000:3B:00.0, GPU-aaa, N/A, N/A, [N/A]'],
-        [],
-        compute_fails=True,
-    )
-
-    result = _run(GPU_SCRIPT, environment, '--details')
-    card = result['devices'][0]
-
-    assert card['memory_total_mb'] is None
-    assert card['memory_used_mb'] is None
-    assert card['utilization_percent'] is None
-    assert card['processes_known'] is False
-    assert card['processes_coverage'] is None
-    # 指标未知时不能报空闲。
-    assert result['idle'] == 0
-    assert result['busy_ids'] == [0]
-
-
-# ── Ascend ───────────────────────────────────────────────────
-
-_NPU_OUTPUT = '''+------------------------------------------------------------------------------------------------+
-| npu-smi 23.0.3                   Version: 23.0.3                                               |
-+---------------------------+---------------+----------------------------------------------------+
-| NPU     Name              | Health        | Power(W)    Temp(C)           Hugepages-Usage(page)|
-| Chip                      | Bus-Id        | AICore(%)   Memory-Usage(MB)  HBM-Usage(MB)         |
-+===========================+===============+====================================================+
-| 0       910B1             | OK            | 93.6        35                0    / 0             |
-| 0                         | 0000:C1:00.0  | 25          0    / 0          4313 / 65536        |
-+===========================+===============+====================================================+
-| 1       910B1             | OK            | 88.1        36                0    / 0             |
-| 0                         | 0000:C2:00.0  | 0           0    / 0          512 / 65536         |
-+===========================+===============+====================================================+
-| NPU     Chip        Process id      Process name       Process memory(MB)                     |
-+===========================+===============+====================================================+
-| 0       0           4321            python             1024                                     |
-| 0       0           4322            python             256                                      |
-| No running processes found in NPU 1                                                           |
-+===========================+===============+====================================================+
-'''
-
-
-def _npu_fixture(tmp_path, devices, output):
-    device_root = tmp_path / 'dev'
-    device_root.mkdir()
-    for npu_id in devices:
-        (device_root / f'davinci{npu_id}').touch()
-    output_file = tmp_path / 'npu.txt'
-    output_file.write_text(output, encoding='utf-8')
-    fake_bin = tmp_path / 'bin'
+def test_real_wrappers_invoke_collector_and_preserve_exact_protocol(
+        tmp_path, collector_binary):
+    calls = tmp_path / "smi-calls.txt"
+    fake_bin = tmp_path / "bin"
     fake_bin.mkdir()
-    _make_executable(fake_bin / 'npu-smi', '#!/bin/bash\ncat "$NPU_SMI_FIXTURE"\n')
-    environment = _env(tmp_path, {
-        'PATH': f'{fake_bin}:{os.environ.get("PATH", "")}',
-        'NPU_DEVICE_ROOT': str(device_root),
-        'NPU_SMI_FIXTURE': str(output_file),
+    for name in ("nvidia-smi", "npu-smi"):
+        _make_executable(
+            fake_bin / name,
+            "#!/bin/sh\nprintf '%s\\n' \"$0 $*\" >> \"$SMI_CALLS\"\nexit 9\n",
+        )
+    missing = tmp_path / "missing-driver.so"
+    environment = _base_env(tmp_path, {
+        "PATH": str(fake_bin) + os.pathsep + os.environ.get("PATH", ""),
+        "SMI_CALLS": str(calls),
+        "NEU_BOX_TELEMETRY_COLLECTOR": str(collector_binary),
+        "NEU_BOX_TELEMETRY_NVML_LIB": str(missing),
+        "NEU_BOX_TELEMETRY_DCMI_LIB": str(missing),
+        "NEU_BOX_DEVICE_INFO_DETAILS": "0",
     })
-    return environment
+
+    for script, vendor in ((GPU_SCRIPT, "nvidia"), (NPU_SCRIPT, "ascend")):
+        minimal = json.loads(_run([str(script)], environment).stdout)
+        assert minimal == {"total": 0, "idle": 0, "busy_ids": []}
+
+        environment["NEU_BOX_DEVICE_INFO_DETAILS"] = "1"
+        details = json.loads(_run([str(script)], environment).stdout)
+        assert details["total"] == 0
+        assert details["idle"] == 0
+        assert details["busy_ids"] == []
+        assert details["vendor"] == vendor
+        assert details["devices"] == []
+        assert details["provenance"]["library"]["loaded"] is False
+        attempts = details["provenance"]["library"]["attempts"]
+        assert attempts and attempts[0]["error"]
+        assert len(attempts[0]["error"]) <= 511
+        assert details["diagnostics"]["messages"]
+        environment["NEU_BOX_DEVICE_INFO_DETAILS"] = "0"
+    assert not calls.exists() or calls.read_text(encoding="utf-8") == ""
+
+    # --details works as an explicit argument too, with the same minimal/env
+    # behavior (collector reads the env var as well).
+    details_arg = json.loads(
+        _run([str(GPU_SCRIPT), "--details"], environment).stdout)
+    assert details_arg["vendor"] == "nvidia"
 
 
-def test_npu_minimal_output_preserves_old_shape(tmp_path):
-    environment = _npu_fixture(tmp_path, [0, 1], _NPU_OUTPUT)
+def test_hot_replace_installs_versioned_collector_then_switches_and_rolls_back(
+        tmp_path, collector_binary):
+    root = tmp_path / "root"
+    info = root / "usr" / "share" / "neu-box" / "info"
+    libexec = root / "usr" / "libexec" / "neu-box"
+    info.mkdir(parents=True)
+    libexec.mkdir(parents=True)
+    old_gpu = b"#!/bin/sh\necho old-gpu\n"
+    old_npu = b"#!/bin/sh\necho old-npu\n"
+    old_binary = b"#!/bin/sh\necho old-collector\n"
+    (info / "gpu_info.sh").write_bytes(old_gpu)
+    (info / "npu_info.sh").write_bytes(old_npu)
+    (info / "gpu_info.sh").chmod(0o755)
+    (info / "npu_info.sh").chmod(0o751)
+    (libexec / "neu-box-telemetry").write_bytes(old_binary)
+    (libexec / "neu-box-telemetry").chmod(0o755)
 
-    result = _run(NPU_SCRIPT, environment)
+    service_calls = tmp_path / "service-calls.txt"
+    fake_bin = tmp_path / "bin"
+    fake_bin.mkdir()
+    for name in ("systemctl", "docker", "service"):
+        _make_executable(
+            fake_bin / name,
+            "#!/bin/sh\nprintf '%s\\n' \"$0 $*\" >> \"$SERVICE_CALLS\"\n",
+        )
+    environment = os.environ.copy()
+    environment.update({
+        "PATH": str(fake_bin) + os.pathsep + environment.get("PATH", ""),
+        "SERVICE_CALLS": str(service_calls),
+    })
 
-    assert result == {'total': 2, 'idle': 1, 'busy_ids': [0]}
+    applied = _run([
+        sys.executable, str(HOT_REPLACE), "apply",
+        "--root", str(root),
+        "--collector", str(collector_binary),
+        "--version", "test-v1",
+        "--backup-id", "backup-1",
+    ], environment)
+    result = json.loads(applied.stdout)
+    assert result["status"] == "applied"
+    assert result["restarted_service"] is False
+    versioned = libexec / "telemetry" / "neu-box-telemetry-test-v1"
+    assert versioned.is_file() and os.access(versioned, os.X_OK)
+    assert versioned.read_bytes() == collector_binary.read_bytes()
+    # Old unversioned binary was not overwritten.
+    assert (libexec / "neu-box-telemetry").read_bytes() == old_binary
 
+    for wrapper, vendor in ((info / "gpu_info.sh", "nvidia"),
+                            (info / "npu_info.sh", "ascend")):
+        text = wrapper.read_text(encoding="utf-8")
+        assert str(versioned) in text
+        assert "exec \"$COLLECTOR\" %s" % vendor in text
+        assert os.access(wrapper, os.X_OK)
 
-def test_npu_details_prefer_hbm_and_attach_processes_by_npu_id(tmp_path):
-    environment = _npu_fixture(tmp_path, [0, 1], _NPU_OUTPUT)
+    # The switched wrapper actually invokes the versioned collector.
+    wrapper_env = _base_env(tmp_path, {
+        "NEU_BOX_TELEMETRY_NVML_LIB": str(tmp_path / "missing.so"),
+        "NEU_BOX_TELEMETRY_DCMI_LIB": str(tmp_path / "missing.so"),
+        "NEU_BOX_DEVICE_INFO_DETAILS": "1",
+    })
+    wrapper_env.pop("NEU_BOX_TELEMETRY_COLLECTOR", None)
+    switched = json.loads(_run([str(info / "gpu_info.sh")], wrapper_env).stdout)
+    assert switched["vendor"] == "nvidia"
+    assert switched["total"] == 0
 
-    result = _run(NPU_SCRIPT, environment, '--details')
-
-    cards = {card['npu_id']: card for card in result['devices']}
-    busy = cards[0]
-    # 910/910B 的 Memory-Usage 是 0/0，真正占用在 HBM-Usage；不能读成 0。
-    assert busy['memory_used_mb'] == 4313
-    assert busy['memory_total_mb'] == 65536
-    assert busy['utilization_percent'] == 25
-    assert busy['chip_id'] == 0
-    assert busy['pci_bus_id'] == 'c1:00.0'
-    assert busy['processes_known'] is True
-    assert busy['processes_coverage'] == 'process-table'
-    assert [process['pid'] for process in busy['processes']] == [4321, 4322]
-
-    idle = cards[1]
-    assert idle['memory_used_mb'] == 512
-    assert idle['utilization_percent'] == 0
-    assert idle['processes_known'] is True
-    assert idle['processes'] == []
-
-
-def test_npu_hidden_allocated_cards_do_not_renumber_visible_cards(tmp_path):
-    output = '''+---------------------------+---------------+----------------------+
-| NPU     Name              | Health        | Hugepages-Usage(page)|
-| Chip                      | Bus-Id        | AICore(%)   Memory-Usage(MB) |
-+===========================+===============+======================+
-| 4       910B1             | OK            | 0    / 0             |
-| 0                         | 0000:C4:00.0  | 0           0 / 0    |
-+===========================+===============+======================+
-| 5       910B1             | OK            | 0    / 0             |
-| 0                         | 0000:C5:00.0  | 0           0 / 0    |
-+===========================+===============+======================+
-| 6       910B1             | OK            | 0    / 0             |
-| 0                         | 0000:C6:00.0  | 50          100 / 100 |
-+===========================+===============+======================+
-| 7       910B1             | OK            | 0    / 0             |
-| 0                         | 0000:C7:00.0  | 60          100 / 100 |
-+===========================+===============+======================+
-| NPU     Chip        Process id      Process name       Process memory(MB) |
-+===========================+===============+======================+
-| 6       0           6001            python             10       |
-| 7       0           7001            python             10       |
-| No running processes found in NPU 4                                                   |
-| No running processes found in NPU 5                                                   |
-+===========================+===============+======================+
-'''
-    environment = _npu_fixture(tmp_path, list(range(8)), output)
-
-    result = _run(NPU_SCRIPT, environment, '--details')
-
-    # 0-3 被隔离而不可见：必须保持 busy，不能把可见的 4-7 压成 0-3。
-    assert result['total'] == 8
-    assert result['idle'] == 2
-    assert result['busy_ids'] == [0, 1, 2, 3, 6, 7]
-    cards = {card['npu_id']: card for card in result['devices']}
-    assert cards[6]['processes'][0]['pid'] == 6001
-    assert cards[7]['processes'][0]['pid'] == 7001
-
-
-def test_npu_multi_chip_bus_marks_mapping_uncertain(tmp_path):
-    output = '''+---------------------------+---------------+----------------------+
-| NPU     Name              | Health        | Hugepages-Usage(page)|
-| Chip                      | Bus-Id        | AICore(%)   Memory-Usage(MB) |
-+===========================+===============+======================+
-| 0       300I Duo          | OK            | 0    / 0             |
-| 0                         | 0000:C1:00.0  | 10          1 / 2    |
-+===========================+===============+======================+
-| 1       300I Duo          | OK            | 0    / 0             |
-| 1                         | 0000:C1:00.0  | 20          1 / 2    |
-+===========================+===============+======================+
-| NPU     Chip        Process id      Process name       Process memory(MB) |
-+===========================+===============+======================+
-| 0       0           100             python             10       |
-| 1       1           200             python             10       |
-+===========================+===============+======================+
-'''
-    environment = _npu_fixture(tmp_path, [0, 1], output)
-
-    result = _run(NPU_SCRIPT, environment, '--details')
-
-    cards = {card['npu_id']: card for card in result['devices']}
-    assert cards[0]['mapping_certain'] is False
-    assert cards[1]['mapping_certain'] is False
-    # 进程仍按行内 NPU ID 归属，不按表格顺序交换。
-    assert [p['pid'] for p in cards[0]['processes']] == [100]
-    assert [p['pid'] for p in cards[1]['processes']] == [200]
+    rolled = _run([
+        sys.executable, str(HOT_REPLACE), "rollback",
+        "--root", str(root), "--backup-id", "backup-1",
+    ], environment)
+    rollback = json.loads(rolled.stdout)
+    assert rollback["status"] == "rolled_back"
+    assert rollback["restarted_service"] is False
+    assert (info / "gpu_info.sh").read_bytes() == old_gpu
+    assert (info / "npu_info.sh").read_bytes() == old_npu
+    assert stat.S_IMODE((info / "gpu_info.sh").stat().st_mode) == 0o755
+    assert stat.S_IMODE((info / "npu_info.sh").stat().st_mode) == 0o751
+    assert (libexec / "neu-box-telemetry").read_bytes() == old_binary
+    # Versioned collector remains intact for audit/forward reference.
+    assert versioned.read_bytes() == collector_binary.read_bytes()
+    assert not service_calls.exists() or service_calls.read_text() == ""
 
 
-def test_npu_missing_process_table_is_unknown_not_empty(tmp_path):
-    output = '''+---------------------------+---------------+----------------------+
-| NPU     Name              | Health        | Hugepages-Usage(page)|
-| Chip                      | Bus-Id        | AICore(%)   Memory-Usage(MB) |
-+===========================+===============+======================+
-| 0       910B1             | OK            | 0    / 0             |
-| 0                         | 0000:C1:00.0  | 0           0 / 0    |
-+===========================+===============+======================+
-'''
-    environment = _npu_fixture(tmp_path, [0], output)
+def test_hot_replace_rejects_bad_collector_without_touching_wrappers(tmp_path):
+    root = tmp_path / "root"
+    info = root / "usr" / "share" / "neu-box" / "info"
+    info.mkdir(parents=True)
+    old = b"#!/bin/sh\necho old\n"
+    (info / "gpu_info.sh").write_bytes(old)
+    (info / "npu_info.sh").write_bytes(old)
+    (info / "gpu_info.sh").chmod(0o755)
+    (info / "npu_info.sh").chmod(0o755)
+    def assert_target_untouched():
+        assert (info / "gpu_info.sh").read_bytes() == old
+        assert (info / "npu_info.sh").read_bytes() == old
+        assert not (root / "usr" / "libexec" / "neu-box" / "telemetry").exists()
+        assert not (root / "var" / "lib" / "neu-box" / "telemetry-hot-replace").exists()
 
-    result = _run(NPU_SCRIPT, environment, '--details')
-    card = result['devices'][0]
+    bad = tmp_path / "not-executable"
+    bad.write_bytes(b"x")
+    bad.chmod(0o644)
+    result = _run([
+        sys.executable, str(HOT_REPLACE), "apply",
+        "--root", str(root), "--collector", str(bad),
+    ], os.environ.copy(), check=False)
+    assert result.returncode != 0
+    assert_target_untouched()
 
-    assert card['processes'] == []
-    assert card['processes_known'] is False
-    assert card['processes_coverage'] is None
-    # 没有进程表、也没有逐卡 none 标记时不能报空闲。
-    assert card['busy'] is True
-    assert result['idle'] == 0
+    # Executable non-ELF script.
+    non_elf = tmp_path / "not-elf"
+    non_elf.write_text("#!/bin/sh\necho neu-box-telemetry self-check ok\n")
+    non_elf.chmod(0o755)
+    result = _run([
+        sys.executable, str(HOT_REPLACE), "apply",
+        "--root", str(root), "--collector", str(non_elf),
+    ], os.environ.copy(), check=False)
+    assert result.returncode != 0
+    assert_target_untouched()
 
+    # Native ELF with wrong e_machine (always different from host arch).
+    wrong_arch = tmp_path / "wrong-arch"
+    header = bytearray(64)
+    header[:4] = b"\x7fELF"
+    header[4] = 2  # ELF64
+    header[5] = 1  # little endian
+    struct.pack_into("<H", header, 16, 3)    # ET_DYN
+    struct.pack_into("<H", header, 18, 9999) # impossible machine
+    wrong_arch.write_bytes(bytes(header))
+    wrong_arch.chmod(0o755)
+    result = _run([
+        sys.executable, str(HOT_REPLACE), "apply",
+        "--root", str(root), "--collector", str(wrong_arch),
+    ], os.environ.copy(), check=False)
+    assert result.returncode != 0
+    assert "architecture" in result.stderr or "machine" in result.stderr
+    assert_target_untouched()
 
-# ── 真实 npu-smi 26.x 分列布局（本机 910B3 实测形状）──────────
-#
-# 与老 fixture 的差别：进程表每列由 '|' 分隔，空卡有显式的
-# "No running processes found in NPU N"。进程名只做展示，测试只依赖 PID。
-
-_NPU_26_1_1_OUTPUT = '''+------------------------------------------------------------------------------------------------------------------+
-| npu-smi 26.1.1                              Version: 26.1.1                                                      |
-+---------------------------+---------------+----------------------------------------------------------------------+
-| NPU   Name                | Health        | Power(W)             Temp(C)                 Hugepages-Usage(page)   |
-| Chip                      | Bus-Id        | AICore(%)            Memory-Usage(MB)        HBM-Usage(MB)           |
-+===========================+===============+======================================================================+
-| 0     910B3               | OK            | 97.9                 40                      0    / 0                |
-| 0                         | 0000:C1:00.0  | 0                    0    / 0                35579/ 65536            |
-+===========================+===============+======================================================================+
-| 1     910B3               | OK            | 94.3                 39                      0    / 0                |
-| 0                         | 0000:C2:00.0  | 0                    0    / 0                34552/ 65536            |
-+===========================+===============+======================================================================+
-| 2     910B3               | OK            | 109.8                40                      0    / 0                |
-| 0                         | 0000:81:00.0  | 7                    0    / 0                34906/ 65536            |
-+===========================+===============+======================================================================+
-| 3     910B3               | OK            | 101.0                45                      0    / 0                |
-| 0                         | 0000:82:00.0  | 0                    0    / 0                3412 / 65536            |
-+===========================+===============+======================================================================+
-| NPU     Chip              | Process id    | Process name       | Process memory(MB)    | Process id in container |
-+===========================+===============+======================================================================+
-| 0       0                 | 41001         | VLLMEngineCor      | 31494                 | NA                      |
-+===========================+===============+======================================================================+
-| 1       0                 | 41002         | VLLMEngineCor      | 31202                 | NA                      |
-+===========================+===============+======================================================================+
-| No running processes found in NPU 2                                                                              |
-+===========================+===============+======================================================================+
-| No running processes found in NPU 3                                                                              |
-+===========================+===============+======================================================================+
-'''
-
-
-def test_npu_26_layout_parses_pipe_separated_process_rows(tmp_path):
-    environment = _npu_fixture(tmp_path, [0, 1, 2, 3], _NPU_26_1_1_OUTPUT)
-
-    result = _run(NPU_SCRIPT, environment, '--details')
-
-    # 0/1 有进程，2 的 AICore=7>0（即使 none 标记也不能当空闲），3 真空闲。
-    assert result['total'] == 4
-    assert result['idle'] == 1
-    assert result['busy_ids'] == [0, 1, 2]
-    cards = {card['npu_id']: card for card in result['devices']}
-    assert [p['pid'] for p in cards[0]['processes']] == [41001]
-    assert [p['pid'] for p in cards[1]['processes']] == [41002]
-    assert cards[0]['processes_known'] is True
-    assert cards[0]['memory_used_mb'] == 35579
-    assert cards[1]['memory_used_mb'] == 34552
-    assert cards[2]['utilization_percent'] == 7
-    assert cards[2]['busy'] is True
-    assert cards[3]['busy'] is False
-    assert cards[3]['processes_known'] is True
-    assert cards[3]['processes'] == []
+    # Real native ELF but failed/unrecognizable --self-check (/bin/true).
+    native_elf = tmp_path / "native-true"
+    shutil.copy2("/bin/true", str(native_elf))
+    native_elf.chmod(0o755)
+    result = _run([
+        sys.executable, str(HOT_REPLACE), "apply",
+        "--root", str(root), "--collector", str(native_elf),
+    ], os.environ.copy(), check=False)
+    assert result.returncode != 0
+    assert_target_untouched()
 
 
-def test_npu_26_container_pid_column_never_replaces_host_pid(tmp_path):
-    output = _NPU_26_1_1_OUTPUT.replace(
-        '| 0       0                 | 41001         | VLLMEngineCor      | 31494                 | NA                      |',
-        '| 0       0                 | N/A           | VLLMEngineCor      | 31494                 | 99999                   |',
+def test_hot_replace_self_check_is_bounded_before_target_mutation(tmp_path):
+    if shutil.which("gcc") is None and shutil.which("cc") is None:
+        pytest.skip("gcc required for native sleeper fixture")
+    compiler = shutil.which("gcc") or shutil.which("cc")
+    sleeper_c = tmp_path / "sleeper.c"
+    sleeper_c.write_text(
+        "#include <unistd.h>\nint main(void){sleep(30);return 0;}\n")
+    sleeper = tmp_path / "sleeper"
+    subprocess.run([compiler, "-O0", "-o", str(sleeper), str(sleeper_c)],
+                   check=True, capture_output=True)
+    spec = importlib.util.spec_from_file_location(
+        "neu_box_hot_replace_test", HOT_REPLACE)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    module._SELF_CHECK_TIMEOUT_SECONDS = 0.25
+    with pytest.raises(module.HotReplaceError, match="timed out"):
+        module._check_collector(sleeper)
+
+
+def test_hot_replace_shell_quotes_collector_path_literally(
+        tmp_path, collector_binary):
+    # Shell metacharacters/expansions in the rooted install path must remain
+    # literal data when the generated wrapper assigns DEFAULT_COLLECTOR.
+    root = tmp_path / "root $(touch escaped_marker) `touch escaped_marker2` $HOME"
+    info = root / "usr" / "share" / "neu-box" / "info"
+    libexec = root / "usr" / "libexec" / "neu-box"
+    info.mkdir(parents=True)
+    libexec.mkdir(parents=True)
+    old = b"#!/bin/sh\necho old\n"
+    (info / "gpu_info.sh").write_bytes(old)
+    (info / "npu_info.sh").write_bytes(old)
+    (info / "gpu_info.sh").chmod(0o755)
+    (info / "npu_info.sh").chmod(0o755)
+    applied = _run([
+        sys.executable, str(HOT_REPLACE), "apply",
+        "--root", str(root),
+        "--collector", str(collector_binary),
+        "--version", "shell-v1",
+        "--backup-id", "shell-backup",
+    ], os.environ.copy())
+    assert json.loads(applied.stdout)["status"] == "applied"
+    versioned = libexec / "telemetry" / "neu-box-telemetry-shell-v1"
+    assert versioned.is_file()
+    wrapper_text = (info / "gpu_info.sh").read_text(encoding="utf-8")
+    assert "DEFAULT_COLLECTOR='" in wrapper_text
+    environment = _base_env(tmp_path, {
+        "NEU_BOX_TELEMETRY_NVML_LIB": str(tmp_path / "missing.so"),
+        "NEU_BOX_TELEMETRY_DCMI_LIB": str(tmp_path / "missing.so"),
+        "NEU_BOX_DEVICE_INFO_DETAILS": "0",
+        "HOME": str(tmp_path / "fake-home"),
+    })
+    environment.pop("NEU_BOX_TELEMETRY_COLLECTOR", None)
+    output = _run([str(info / "gpu_info.sh")], environment)
+    assert json.loads(output.stdout) == {"total": 0, "idle": 0, "busy_ids": []}
+    assert not (tmp_path / "escaped_marker").exists()
+    assert not (tmp_path / "escaped_marker2").exists()
+    assert not (Path.cwd() / "escaped_marker").exists()
+    assert not (Path.cwd() / "escaped_marker2").exists()
+
+
+def test_hot_replace_tool_is_python38_syntax_compatible():
+    source = HOT_REPLACE.read_text(encoding="utf-8")
+    ast.parse(source, filename=str(HOT_REPLACE), feature_version=(3, 8))
+
+
+def test_ascend_collector_shape_stays_compatible_with_old_worker_normalization():
+    """Old running Workers only load the collector JSON, not new Python code.
+
+    The explicit physical minor is authoritative; npu_id matches it, while a
+    differing vendor DCMI card id stays in the additive vendor_card_id field.
+    """
+    from neu_box.runtime import telemetry, vendor
+
+    row = {
+        "npu_id": 0,
+        "minor": 0,
+        "vendor_card_id": 7,
+        "vendor_device_id": 0,
+        "logic_id": 0,
+        "phy_id": 0,
+        "chip_id": 0,
+        "pci_bus_id": "c1:00.0",
+        "visible": True,
+        "busy": False,
+        "mapping_certain": True,
+        "memory_total_mb": 32768,
+        "memory_used_mb": 0,
+        "utilization_percent": 0,
+        "processes_known": True,
+        "processes_coverage": "svm",
+        "processes": [{"pid": 51000, "chip_id": 0}],
+        "memory_regions": [{"kind": "hbm", "status": "known"}],
+        "field_status": {"memory_total_mb": {"status": "known"}},
+    }
+    data = {
+        "total": 1, "idle": 0, "busy_ids": [0],
+        "vendor": "ascend", "devices": [row],
+    }
+    assert vendor._entry_minor(row) == 0
+    snapshot = telemetry.collect_snapshot(
+        script_data=data,
+        managed=[("/dev/davinci0", "234:0")],
+        reservations=[],
+        proc_identity=lambda pid: {
+            "pid": pid, "uid": 1000, "user": "alice",
+            "user_available": True, "name": "python",
+            "name_available": True, "alive": True,
+        },
     )
-    environment = _npu_fixture(tmp_path, [0, 1, 2, 3], output)
-
-    result = _run(NPU_SCRIPT, environment, '--details')
-    card = {c['npu_id']: c for c in result['devices']}[0]
-
-    # HOST PID 列是 N/A，容器内 PID 99999 不能被当成宿主进程。
-    assert card['processes'] == []
-    assert card['processes_known'] is False
-    assert card['busy'] is True
-
-
-def test_npu_na_utilization_keeps_hbm_slots(tmp_path):
-    output = _NPU_26_1_1_OUTPUT.replace(
-        '| 0                         | 0000:C1:00.0  | 0                    0    / 0                35579/ 65536            |',
-        '| 0                         | 0000:C1:00.0  | N/A                  0    / 0                4313 / 65536            |',
-    )
-    environment = _npu_fixture(tmp_path, [0, 1, 2, 3], output)
-
-    result = _run(NPU_SCRIPT, environment, '--details')
-    card = {c['npu_id']: c for c in result['devices']}[0]
-
-    # N/A 占住 AICore 槽，HBM 仍然读在 4313/65536，不能移位。
-    assert card['utilization_percent'] is None
-    assert card['memory_used_mb'] == 4313
-    assert card['memory_total_mb'] == 65536
-    assert [p['pid'] for p in card['processes']] == [41001]
-
-
-def test_npu_known_utilization_with_unknown_memory_is_busy(tmp_path):
-    output = _NPU_26_1_1_OUTPUT.replace(
-        '| 0                         | 0000:C1:00.0  | 0                    0    / 0                35579/ 65536            |',
-        '| 0                         | 0000:C1:00.0  | 37                   N/A / N/A            N/A / N/A               |',
-    )
-    environment = _npu_fixture(tmp_path, [0, 1, 2, 3], output)
-
-    result = _run(NPU_SCRIPT, environment, '--details')
-    card = {c['npu_id']: c for c in result['devices']}[0]
-
-    assert card['utilization_percent'] == 37
-    assert card['memory_used_mb'] is None
-    assert card['memory_total_mb'] is None
-    assert card['busy'] is True
-
-
-def test_npu_duplicate_npu_id_with_distinct_chips_is_ambiguous(tmp_path):
-    output = '''+---------------------------+---------------+----------------------+
-| NPU     Name              | Health        | Hugepages-Usage(page)|
-| Chip                      | Bus-Id        | AICore(%)   Memory-Usage(MB) |
-+===========================+===============+======================+
-| 0       300I Duo          | OK            | 0    / 0             |
-| 0                         | 0000:C1:00.0  | 10          0 / 0    |
-+===========================+===============+======================+
-| 0       300I Duo          | OK            | 0    / 0             |
-| 1                         | 0000:C1:00.0  | 20          0 / 0    |
-+===========================+===============+======================+
-| NPU     Chip              | Process id    | Process name       | Process memory(MB) |
-+===========================+===============+======================+
-| 0       1                 | 43001         | python             | 10                 | 99999 |
-+===========================+===============+======================+
-'''
-    environment = _npu_fixture(tmp_path, [0], output)
-
-    result = _run(NPU_SCRIPT, environment, '--details')
-    card = result['devices'][0]
-
-    # 同一个 NPU ID 出现两颗不同 Chip：即使最终 Bus-Id 相同也不能声称映射
-    # 确定，指标/进程归属不可信，且绝不能报空闲。
-    assert card['mapping_certain'] is False
-    assert card['chip_id'] is None
-    assert card['processes_known'] is False
-    assert card['memory_used_mb'] is None
-    assert card['memory_total_mb'] is None
-    assert card['utilization_percent'] is None
-    assert card['busy'] is True
-    assert result['idle'] == 0
-
-
-def test_npu_visible_card_missing_process_evidence_is_unknown_not_idle(tmp_path):
-    output = '''+---------------------------+---------------+----------------------+
-| NPU     Name              | Health        | Hugepages-Usage(page)|
-| Chip                      | Bus-Id        | AICore(%)   Memory-Usage(MB) |
-+===========================+===============+======================+
-| 0       910B1             | OK            | 0    / 0             |
-| 0                         | 0000:C1:00.0  | 0           0 / 0    |
-+===========================+===============+======================+
-| 1       910B1             | OK            | 0    / 0             |
-| 0                         | 0000:C2:00.0  | 0           0 / 0    |
-+===========================+===============+======================+
-| NPU     Chip              | Process id    | Process name       | Process memory(MB) |
-+===========================+===============+======================+
-| 0       0                 | 44001         | python             | 10                 | NA |
-+===========================+===============+======================+
-'''
-    environment = _npu_fixture(tmp_path, [0, 1], output)
-
-    result = _run(NPU_SCRIPT, environment, '--details')
-    cards = {c['npu_id']: c for c in result['devices']}
-
-    # NPU1 既没有 PID 行也没有 none 标记：表不完整，只能当未知/忙碌。
-    assert cards[0]['processes_known'] is True
-    assert cards[1]['processes_known'] is False
-    assert cards[1]['busy'] is True
-    assert result['busy_ids'] == [0, 1]
-    assert result['idle'] == 0
+    card = snapshot["devices"][0]
+    assert card["minor"] == 0
+    assert card["vendor"] == "ascend"
+    assert card["pci_bus_id"] == "c1:00.0"
+    assert card["mapping_certain"] is True
+    assert card["memory_total_mb"] == 32768
+    assert card["memory_used_mb"] == 0
+    assert card["utilization_percent"] == 0
+    assert card["busy"] is False
+    assert card["scheduler_free"] is True
+    assert card["processes_known"] is True
+    assert card["processes_coverage"] == "svm"
+    assert card["users"] == ["alice"]

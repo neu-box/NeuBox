@@ -43,6 +43,19 @@ NEU_BOX_HOOK_BIN=/path/to/neu-box-hook uv run --frozen pytest -q tests/integrati
 本机提权路径、缺失组件报错，以及 `node update` 的子进程序列与各条失败路径——
 全部使用替身，不执行真实 `dnf`/`systemctl`/`docker`。
 
+直连遥测采集器有独立的 Go+cgo ABI 集成测试：
+
+```bash
+(cd native/telemetry && CGO_ENABLED=1 go vet ./... && CGO_ENABLED=1 go test ./...)
+```
+
+这些测试用 GCC 临时编译本项目自写的 C 假 `libnvidia-ml`/`libdcmi` 共享库（只按
+官方文档的 ABI 类型声明），覆盖缺失库/符号、权限/不支持/部分指标、0 与未知、
+NVML N/A 哨兵与进程计数竞态重试上限、昇腾 32 条进程容量/SVM 语义、多芯片/冲突/
+物理映射缺口等。薄包装、零 SMI 调用、精确最小协议、热替换/回滚临时根测试见
+`tests/unit/test_device_info_scripts.py`；`deploy/hot_replace_telemetry.py` 保持
+Python 3.8 语法兼容且只由维护窗口显式执行。
+
 ## 打包与部署契约
 
 `tests/unit/test_build_contract.py` 校验版本解耦与打包契约：默认构建标识、Worker

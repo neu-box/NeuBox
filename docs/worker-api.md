@@ -764,11 +764,23 @@ GET /status
 - 进程账户/名称来自 `/proc/<pid>/status` 的真实 UID；PID 已退出或不可读时保留
   `pid`，`alive=false` 或 `user/name=null`。不采集完整命令行或环境变量。
 - `processes_known=false` 表示进程表未查询/查询失败/卡被隔离，**不表示没有用户**；
-  `processes_coverage` 说明覆盖范围：NVIDIA 目前是 `compute`
-  （`--query-compute-apps`，不含纯图形进程），昇腾是 `process-table`。
-- `mapping_certain=false`（例如昇腾多芯片共用 Bus-Id）或
-  `identity_ambiguous=true`（重复/矛盾 ID）时，该行的显存/进程/忙闲不参与可信
-  读数，页面会提示卡号映射待确认。
+  `processes_coverage` 说明覆盖范围：NVIDIA 是 `compute`（NVML 计算进程表，不含
+  纯图形进程），昇腾是 `svm`（DCMI `dcmi_get_device_resource_info` 的 SVM 业务
+  进程，最多 32 条、宿主机 PID；不是所有 open-fd 的通用证明）。昇腾进程只保留
+  旧 PID/`chip_id` 字段，不把 SVM 字节口径的 `proc_mem_usage` 当作 `memory_mb`。
+- `mapping_certain=false`（例如昇腾多芯片共用 Bus-Id、BDF 重复/冲突、缺物理
+  设备节点）或 `identity_ambiguous=true`（重复/矛盾 ID）时，该行的显存/进程/忙闲
+  不参与可信读数，页面会提示卡号映射待确认。
+- 昇腾明细以显式物理 `minor` 为准，`npu_id` 与之一致；厂商 card/device ID 是
+  附加元数据（如 `vendor_card_id`/`vendor_device_id`），不拿来冒充 `/dev`
+  minor。NVIDIA 同样使用 NVML/驱动返回的物理 minor，不假设枚举序号等于 minor。
+- `memory_total_mb`/`memory_used_mb` 对 NVIDIA 是 framebuffer，对昇腾只表示 HBM；
+  不累加其它显存域，也不以其它显存域作为 HBM 缺失时的回退。新增的
+  `memory_regions` 只列实际查询的厂商显存域（可选字段）。
+- 直连采集器的明细还附带可选 `collected_at`、`provenance`、`diagnostics` 和每卡
+  `field_status`（值、状态、原因、来源符号与时间戳）；未知/不支持/权限不足/部分
+  数据是显式 `null`/未知并保守报忙，不把未知写成 0。旧 Worker/客户端忽略这些
+  附加字段即可。
 
 ### 设备明细
 
@@ -783,13 +795,13 @@ profile 为 10 秒，Ascend 为 3 秒），不会每个 HTTP 请求都启动厂�
 同步刷新。`collected_at` 是 Unix 秒，`age_seconds`/`stale` 给出新鲜度。
 
 设备脚本默认只输出旧的 `total/idle/busy_ids`（分配路径每次仍干净重采，且不多跑
-进程查询）。遥测采集时通过环境变量 `NEU_BOX_DEVICE_INFO_DETAILS=1` 请求明细，
-argv 始终只有脚本路径；分配路径显式设 `0`，不会被父进程环境意外打开。随包脚本
-也支持手动 `--details`。只接受无参数调用的旧自定义脚本可以忽略该环境变量：此时
-`devices` 明细为空、每卡指标显示 Unknown，但旧 `total/idle/busy_ids` 仍可用于
-展示与状态计数，分配不受影响。NVIDIA 用 procfs
-`Device Minor` + PCI/UUID 做稳定身份，不拿 `nvidia-smi` 的显示序号当 `/dev`
-minor；昇腾使用厂商表中的 NPU ID/Chip ID/Bus-Id，多芯片映射不确定时显式标未知。
+NVIDIA 进程查询）。遥测采集时通过环境变量 `NEU_BOX_DEVICE_INFO_DETAILS=1` 请求
+明细，argv 始终只有脚本路径；分配路径显式设 `0`，不会被父进程环境意外打开。
+随包脚本是调用 `/usr/libexec/neu-box/neu-box-telemetry` 的薄包装，也支持手动
+`--details`；采集器通过 dlopen 只读查询宿主机 NVML/DCMI，不调用
+`nvidia-smi`/`npu-smi`，没有文本/CSV/XML 解析回退。只接受无参数调用的旧自定义
+脚本可以忽略该环境变量：此时 `devices` 明细为空、每卡指标显示 Unknown，但旧
+`total/idle/busy_ids` 仍可用于展示与状态计数，分配不受影响。
 
 `maintenance` 是队列的维护快照：`pending_*` / `running_*` 分别是排队中和运行中
 的任务与 acquire 数量，`dispatching` 是正在调度中的请求数，`sandbox_lifecycle`

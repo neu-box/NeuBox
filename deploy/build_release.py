@@ -80,6 +80,42 @@ DRIVER_HANDLERS = (
 )
 
 
+def _build_telemetry(build_dir: Path) -> Path:
+    """Build the small cgo/dlfcn direct-driver telemetry collector."""
+    source = ROOT / "native" / "telemetry"
+    if not (source / "go.mod").is_file():
+        raise SystemExit(f"missing telemetry source: {source}")
+    go = shutil.which("go")
+    if not go:
+        raise SystemExit("missing Go toolchain for the telemetry collector")
+    compiler = shutil.which("gcc") or shutil.which("cc")
+    if not compiler:
+        raise SystemExit("missing C compiler for the telemetry collector")
+    build_dir.mkdir(parents=True, exist_ok=True)
+    architecture = {"x86_64": "amd64", "aarch64": "arm64"}.get(
+        platform.machine(),
+    )
+    if not architecture:
+        raise SystemExit(f"unsupported build architecture: {platform.machine()}")
+    environment = os.environ.copy()
+    environment.update({
+        "CGO_ENABLED": "1",
+        "CC": compiler,
+        "GOOS": "linux",
+        "GOARCH": architecture,
+        "GOTOOLCHAIN": "local",
+        "GOCACHE": str(build_dir / "go-cache"),
+    })
+    binary = build_dir / "neu-box-telemetry"
+    _run([
+        go, "build", "-trimpath", "-buildvcs=false",
+        "-ldflags", "-s -w",
+        "-o", str(binary), ".",
+    ], cwd=source, env=environment)
+    _run([str(binary), "--self-check"])
+    return binary
+
+
 def _build_runtime(build_dir: Path) -> Path:
     source = ROOT / "native" / "runtime"
     if not (source / "go.mod").is_file():
@@ -536,6 +572,7 @@ def main() -> int:
     )
     client_binary = _build_client(BUILD_ROOT / "client", version)
     runtime_bin_dir = _build_runtime(BUILD_ROOT / "runtime")
+    telemetry_binary = _build_telemetry(BUILD_ROOT / "telemetry")
 
     builder = ROOT / "deploy" / args.format / (
         "build_rpm.py" if args.format == "rpm" else "build_deb.py"
@@ -551,6 +588,7 @@ def main() -> int:
         "--bpf-object", str(native_build / "device_block.o"),
         "--client-executable", str(client_binary),
         "--runtime-bin-dir", str(runtime_bin_dir),
+        "--telemetry-executable", str(telemetry_binary),
         "--profile", args.profile,
         "--libbpf-link", libbpf_mode,
         "--target-glibc", args.target_glibc,

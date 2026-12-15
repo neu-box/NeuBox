@@ -15,8 +15,8 @@ Worker 从 `/etc/neu-box/worker.env` 读取配置，读取 `NEU_BOX_*` 变量和
 | `NEU_BOX_LOG_DIR` | `/var/log/neu-box` | 服务日志目录 |
 | `NEU_BOX_BACKUP_DIR` | `/var/backups/neu-box` | 数据库及维护时的配置备份目录 |
 | `NEU_BOX_SANDBOX_EXECUTABLE` | `/usr/libexec/neu-box/neu-box-sandbox` | 沙盒管理 CLI |
-| `NEU_BOX_DEVICE_INFO_SCRIPT` | `/usr/share/neu-box/info/gpu_info.sh` | 设备状态脚本；昇腾 NPU 节点设为 `npu_info.sh` |
-| `NEU_BOX_TELEMETRY_SCRIPT_TIMEOUT` | `3` | 展示/空闲观测的遥测脚本单次上限（秒，1..30）。nvidia profile 模板为 `10`，ascend 为 `3` |
+| `NEU_BOX_DEVICE_INFO_SCRIPT` | `/usr/share/neu-box/info/gpu_info.sh` | 设备状态脚本；昇腾 NPU 节点设为 `npu_info.sh`。默认脚本是调用内置直连采集器的薄包装；自定义脚本保持原语义 |
+| `NEU_BOX_TELEMETRY_SCRIPT_TIMEOUT` | `3` | 展示/空闲观测的遥测单次上限（秒，1..30）。nvidia profile 模板为 `10`，ascend 为 `3` |
 | `NEU_BOX_AUXILIARY_DEVICES` | 空 | 容器要额外挂载、但**不算卡**的辅助设备节点名（逗号/空白分隔）。默认空（NVIDIA：官方 Container Toolkit 自己注入设备与驱动库）。昇腾节点显式写 `davinci_manager,devmm_svm,hisi_hdc`。它只影响挂载口径，分配口径永远只认 `NEU_BOX_DEVICE_FILTER` |
 | `NEU_BOX_BPF_EXTRA_MAJORS` | `195` | eBPF 额外管控的设备 major（逗号/空白分隔）。见下方「eBPF 受管范围」 |
 | `NEU_BOX_BPF_SHARED_DEVICES` | `195:255` | 精确共享（不隔离）的设备 `major:minor` 清单，无通配。见下方「eBPF 受管范围」 |
@@ -38,8 +38,8 @@ Worker 从 `/etc/neu-box/worker.env` 读取配置，读取 `NEU_BOX_*` 变量和
 
 ## 遥测采集超时
 
-`NEU_BOX_TELEMETRY_SCRIPT_TIMEOUT` 只控制**展示与持卡空闲观测**所用的遥测脚本
-单次采集上限，默认 `3` 秒；读取发生在 `worker.env` 加载之后，取值必须是
+`NEU_BOX_TELEMETRY_SCRIPT_TIMEOUT` 只控制**展示与持卡空闲观测**所用的遥测
+（包装脚本/直连采集器或自定义脚本）单次采集上限，默认 `3` 秒；读取发生在 `worker.env` 加载之后，取值必须是
 `1..30` 的有限秒数，非法值会让该次遥测按 `available=false` /
 `vendor_config_invalid` 失败，而不是把未知指标当成空闲或可分配。它不改变调度
 准入的 `info_script_data` 收集路径，也不改变 BPF/设备预留。
@@ -49,6 +49,45 @@ Worker 从 `/etc/neu-box/worker.env` 读取配置，读取 `NEU_BOX_*` 变量和
 **配置的采集上限 + 2 秒**；因此调大到 `10` 会让冷启动或显式 `force` 刷新的
 HTTP 等待可能延长到约 12 秒。调用方的 HTTP 超时必须大于“采集上限 + 余量”；
 缓存等待仍有界，失败/未知指标不会推进空闲计时，也不会被当成空闲。
+
+## 直连驱动遥测采集器
+
+随包的 `gpu_info.sh` / `npu_info.sh` 是薄包装，实际调用
+`/usr/libexec/neu-box/neu-box-telemetry`（Go + cgo/dlopen，仅标准库；不带第三方
+包）。它用 `dlopen` 动态加载宿主机已安装的 `libnvidia-ml.so.1` / `libdcmi.so`
+等驱动库，只调用只读查询函数；包里不携带 NVML/DCMI/驱动 `.so`，也不调用
+`nvidia-smi` / `npu-smi` 子进程，没有文本/CSV/XML 回退解析。
+
+- 无参数（或 `NEU_BOX_DEVICE_INFO_DETAILS=0`）时输出保持精确旧协议
+  `{"total":N,"idle":N,"busy_ids":[...]}`，不附加其他键。
+- `--details` 或 `NEU_BOX_DEVICE_INFO_DETAILS=1` 时保留原有明细核心字段，并附加
+  可选诊断：`collected_at`、`provenance`（采集器版本、实际加载的库/符号/初始化
+  结果）、`diagnostics`、每卡 `field_status`（每字段的 known/unknown/unsupported/
+  permission/error 状态、来源与时间戳）、`memory_regions` 与 `provenance`。
+- 未知/不支持/权限不足/部分数据一律为显式 `null`/未知并保守判定忙闲，不把未知
+  当 0；NVML 的 `N/A` 哨兵同样处理。明确的 0 读数保持为 0。
+- NVIDIA 用 NVML API 返回的物理 minor（以及驱动 procfs 的 `Device Minor` + PCI
+  BDF/UUID）做映射，不假设枚举序号等于 `/dev/nvidiaN` minor。昇腾用
+  `dcmi_get_device_logic_id` + `dcmi_get_device_phyid_from_logicid` 显式映射到
+  `/dev/davinciN`，输出以物理 `minor` 为准；`npu_id` 与物理 minor 保持一致，
+  厂商 card/device ID 只作为可选附加字段（如 `vendor_card_id`），不冒充 minor。
+  重复/冲突/多芯片同 BDF/缺节点/无法证明的虚拟设备标 `mapping_certain=false`，
+  指标与进程不参与可信读数并保持忙。
+- 显存语义不变：NVIDIA `memory_total_mb`/`memory_used_mb` 是 framebuffer，
+  昇腾是 HBM（`dcmi_get_device_hbm_info`）。不累加其它显存域，也不把其它显存域
+  当作 HBM 回退或忙闲依据。
+- 昇腾利用率只使用 `dcmi_get_device_utilization_rate` 的 AI core 语义
+  （type 2），不拿 overall（type 13）顶替；NVIDIA 使用 `utilization.gpu`。
+- 昇腾进程来自 `dcmi_get_device_resource_info`：最多 32 条、宿主机 PID，覆盖
+  范围是 SVM 业务进程（`processes_coverage="svm"`），**不是**所有 open-fd/纯图形
+  进程的通用覆盖；查询失败/溢出/权限不足时 `processes_known=false`。进程明细
+  只保留旧的 PID/`chip_id` 字段，不把 SVM 字节口径的 `proc_mem_usage` 输出成
+  `memory_mb`；厂商负错误码与缺失符号分开诊断。
+- 准入（每次最小采集）、展示缓存（单飞/TTL）和持续空闲回收仍是三条独立路径；
+  空闲回收只看可信利用率，不因 CPU 忙或显存被持有而豁免。
+
+`NEU_BOX_DEVICE_INFO_SCRIPT` 指向自定义脚本时保持原有行为，包装脚本与采集器
+不会改写或绕过该配置。
 
 ## 默认配置 profile（nvidia / ascend）
 

@@ -36,6 +36,14 @@ DRIVER_HANDLERS = (
     "neu-box-ascend-guard",
     "neu-box-nvidia-guard",
 )
+TELEMETRY_BINARY = "neu-box-telemetry"
+VENDOR_DRIVER_LIBRARY_PATTERNS = (
+    "libnvidia-ml.so",
+    "libcuda.so",
+    "libdcmi.so",
+    "libdrvdcmi.so",
+    "libdrvdsmi",
+)
 
 # 默认配置 profile：成对选择 Worker 与 runtime 模板，避免跨 profile 错配。
 # 两个 profile 装的是**同一份程序**（Worker/client/runtime/两个 handler 全都在），
@@ -518,6 +526,54 @@ def _validate_runtime_binaries(directory: Path) -> None:
             _validate_handler(binary, name)
 
 
+def _validate_telemetry_binary(path: Path) -> None:
+    """Validate the standalone Go+cgo/dlfcn collector artifact before packaging.
+
+    The collector must be our own ELF, must run its driver-free self-check, and
+    must not link/bundle host vendor driver libraries (they are dlopen()ed from
+    the host at runtime only).
+    """
+    _require_file(path, "telemetry collector", executable=True)
+    headers = _elf_headers(path, "telemetry collector")
+    expected = {
+        "Class": "ELF64",
+        "Data": "2's complement, little endian",
+        "Machine": _expected_elf_machine(),
+    }
+    for field, value in expected.items():
+        if headers.get(field) != value:
+            raise SystemExit(
+                f"telemetry collector has unexpected {field}: "
+                f"{headers.get(field)!r} (expected {value!r})"
+            )
+    if not headers.get("Type", "").startswith(("EXEC ", "DYN ")):
+        raise SystemExit(
+            "telemetry collector is not an executable ELF: "
+            f"{headers.get('Type')!r}"
+        )
+    dynamic = _capture(
+        ["readelf", "-d", str(path)],
+        f"reading telemetry collector dynamic dependencies: {path}",
+    )
+    needed = re.findall(r"\(NEEDED\)\s+Shared library: \[([^\]]+)\]", dynamic)
+    for soname in needed:
+        for pattern in VENDOR_DRIVER_LIBRARY_PATTERNS:
+            if soname.startswith(pattern):
+                raise SystemExit(
+                    "telemetry collector must dlopen host vendor driver "
+                    f"libraries, not link {soname!r}"
+                )
+    output = _capture(
+        [str(path), "--self-check"],
+        f"running telemetry collector self-check: {path}",
+    )
+    if "neu-box-telemetry" not in output:
+        raise SystemExit(
+            "telemetry collector --self-check output is not recognizable: "
+            f"{output.strip()[:200]!r}"
+        )
+
+
 def _validate_bpf_object(path: Path) -> None:
     observed_headers = _elf_headers(path, "BPF")
     expected_headers = {
@@ -622,6 +678,12 @@ def _parser(
             "prebuilt Go OCI runtime binaries: "
             + ", ".join(RUNTIME_BINARIES + DRIVER_HANDLERS)
         ),
+    )
+    parser.add_argument(
+        "--telemetry-executable",
+        type=_path,
+        default=DEFAULT_BUILD / "telemetry" / TELEMETRY_BINARY,
+        help="prebuilt Go+cgo/dlfcn direct-driver telemetry collector",
     )
     parser.add_argument(
         "--info-dir",
@@ -903,6 +965,7 @@ def _validate_args(args: argparse.Namespace) -> None:
     args.client_version = str(client_version)
     _require_dir(args.runtime_bin_dir, "OCI runtime binary directory")
     _validate_runtime_binaries(args.runtime_bin_dir)
+    _validate_telemetry_binary(args.telemetry_executable)
     _require_dir(args.info_dir, "device info script directory")
     info_scripts = list(args.info_dir.glob("*_info.sh"))
     if not info_scripts:
@@ -961,6 +1024,11 @@ def _compose_rootfs(args: argparse.Namespace, rootfs: Path) -> dict:
             rootfs / "usr" / "libexec" / "neu-box" / runtime_name,
             0o755,
         )
+    _copy_file(
+        args.telemetry_executable,
+        rootfs / "usr" / "libexec" / "neu-box" / TELEMETRY_BINARY,
+        0o755,
+    )
     # 包里选中的两份默认配置：runtime.env.example 是 Go runtime 的 profile
     # 默认值，worker.env.example 是 Worker 补缺用的同一 profile 模板
     # （src/neu_box/runtime/devices.py 的 PACKAGED_WORKER_DEFAULT）。两者必须
@@ -980,6 +1048,26 @@ def _compose_rootfs(args: argparse.Namespace, rootfs: Path) -> dict:
         "*_info.sh"
     ):
         script.chmod(0o755)
+    # Host vendor driver libraries are loaded dynamically at runtime and must
+    # never be bundled in the package payload.
+    for root_directory in (
+        rootfs / "usr" / "libexec" / "neu-box",
+        rootfs / "usr" / "share" / "neu-box" / "info",
+    ):
+        if not root_directory.is_dir():
+            continue
+        for candidate in root_directory.rglob("*"):
+            if not candidate.is_file():
+                continue
+            name = candidate.name
+            if any(pattern in name for pattern in (
+                "libnvidia-ml.so", "libcuda.so", "libdcmi.so",
+                "libdrvdcmi.so", "libdrvdsmi",
+            )):
+                raise SystemExit(
+                    "package payload must not bundle vendor driver library: "
+                    f"{candidate.relative_to(rootfs)}"
+                )
     # 实机验收套件是 PyInstaller onedir 产物（自带 pytest 与套件源码），
     # 部署机上不需要 Python 环境。
     _copy_tree(
@@ -1073,7 +1161,7 @@ def _compose_rootfs(args: argparse.Namespace, rootfs: Path) -> dict:
         "package": PACKAGE_NAME,
         # 只是默认配置的选组标记；两个 profile 装的是同一份程序。
         "config_profile": args.profile,
-        "bundled_components": ["worker", "client", "runtime"],
+        "bundled_components": ["worker", "client", "runtime", "telemetry"],
         # version/release 是排错用的展示信息；兼容性只看 api_version、
         # schema_version、compatibility 里列出的真实能力与 ABI。
         "version": args.version,
@@ -1093,6 +1181,7 @@ def _compose_rootfs(args: argparse.Namespace, rootfs: Path) -> dict:
                 "containers-v2",
                 "node-local-maintenance",
                 "driver-handler",
+                "direct-driver-telemetry",
             ],
             "runtime_abi": {"oci_runtime_spec": "1.0",
                             "hook_phase": "createRuntime",
@@ -1103,6 +1192,15 @@ def _compose_rootfs(args: argparse.Namespace, rootfs: Path) -> dict:
         "driver_handlers": {
             name: f"/usr/libexec/neu-box/{name}"
             for name in DRIVER_HANDLERS
+        },
+        "telemetry_collector": {
+            "path": f"/usr/libexec/neu-box/{TELEMETRY_BINARY}",
+            "vendors": ["nvidia", "ascend"],
+            "libraries": "host-dlopen-only",
+            "wrappers": {
+                "nvidia": "/usr/share/neu-box/info/gpu_info.sh",
+                "ascend": "/usr/share/neu-box/info/npu_info.sh",
+            },
         },
         "entrypoints": {
             "client": "/usr/local/bin/neubox",

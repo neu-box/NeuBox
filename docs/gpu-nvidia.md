@@ -14,7 +14,7 @@
 
 | 组件 | 要求 |
 |---|---|
-| NVIDIA 驱动 | 正常安装，`/proc/driver/nvidia/gpus/*/information` 可读（里面有 `Device Minor` 与 `GPU UUID`） |
+| NVIDIA 驱动 | 正常安装，`/proc/driver/nvidia/gpus/*/information` 可读（里面有 `Device Minor` 与 `GPU UUID`），且宿主机有 `libnvidia-ml.so.1`（由采集器通过 `dlopen` 使用；包内不携带，遥测也不调用 `nvidia-smi`） |
 | NVIDIA Container Toolkit | 必须以 **legacy** 模式工作（见下） |
 | Neu Box RPM | 提供 `neu-box-runtime`、`neu-box-hook`、`neu-box-nvidia-guard` |
 
@@ -198,6 +198,10 @@ SH
 
 # 5. 任务结束会停止它登记的容器并清理任务沙盒；容器只停不删
 ```
+
+遥测/状态读取由 `/usr/share/neu-box/info/gpu_info.sh` 薄包装调用
+`/usr/libexec/neu-box/neu-box-telemetry`（直接 NVML 查询 + 驱动 procfs 物理映射），
+不再依赖 `nvidia-smi` 输出。上面的 `nvidia-smi -L` 仅作为人工排查命令保留。
 
 已有 Neu Box 受管容器可在命令任务中通过 `neubox docker start <容器>` 借卡启动；
 原生 Docker 创建、没有 Neu Box annotation 的旧容器需要用 `neubox docker run` 重建。

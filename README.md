@@ -74,7 +74,7 @@ Neu Box 由本仓库和 WebUI 仓库组成：
   BPF CO-RE 读取当前任务和 mount namespace
 - root 或可用的 `sudo`（安装、设备隔离与服务管理需要）
 - `/bin/bash`（安装后的管理 CLI 使用；native sandbox 直接调用 libbpf）
-- 对应厂商的设备驱动和状态工具，例如 `nvidia-smi` 或 `npu-smi`
+- 对应厂商的设备驱动与只读查询库（NVIDIA `libnvidia-ml.so.1`、昇腾 `libdcmi.so`）；遥测由随包直连采集器通过 `dlopen` 查询，不调用 `nvidia-smi`/`npu-smi` 子进程（它们仅用于人工排查）
 - Docker 仅在需要容器执行目标时需要
 
 ### 安装节点组件

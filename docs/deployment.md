@@ -38,6 +38,32 @@ sudo neubox node update ./neubox-<profile>-latest.<arch>.rpm
 别名就有一条固定命令；带构建号的产物保留用于排错与复现。显式指定包路径同样
 可用，不会用通配符一次传入多个包。
 
+## 遥测采集器热替换（不改 Worker/DB/BPF）
+
+随包的 `gpu_info.sh` / `npu_info.sh` 是薄包装；默认调用
+`/usr/libexec/neu-box/neu-box-telemetry`。需要在不重启旧 Worker、不改数据库/
+配置/BPF 的情况下切换采集器时，使用仓库维护的
+`deploy/hot_replace_telemetry.py`（自包含、兼容 Python 3.8+）：
+
+```bash
+# 1) 先把新采集器按内容/版本安装为
+#    /usr/libexec/neu-box/telemetry/neu-box-telemetry-<version>
+# 2) 备份旧包装脚本和旧 unversioned 二进制
+# 3) 原子替换 /usr/share/neu-box/info/{gpu_info,npu_info}.sh，
+#    让薄包装直接 exec 该 versioned 采集器
+sudo python3 deploy/hot_replace_telemetry.py apply \
+    --collector ./neu-box-telemetry --version <version>
+# 回滚：原子恢复旧包装脚本/旧二进制（新 versioned 文件保留）
+sudo python3 deploy/hot_replace_telemetry.py rollback --backup-id <id>
+```
+
+工具在写入任何目标路径前会校验候选采集器是匹配本机架构的 ELF 并通过有界
+`--self-check`；包装脚本用 shell 单引号字面量固定采集器路径（避免路径中的 shell
+展开）。工具只操作上述版本化采集器和包装脚本，不执行
+`systemctl`/`docker`/BPF/数据库动作，也不依赖新安装的 Worker Python 模块。测试/演练应使用 `--root <临时根>`
+并只对临时根执行；真实安装/切换属于维护窗口的外部操作。旧版本 Worker 下一次
+调用现有脚本路径即可用上新采集器，输出协议保持向后兼容。
+
 `pause` 是升级前必须执行的停服路径：排空任务和沙盒、备份数据库和配置、清理旧 BPF pins 后停止 Worker；`setup` 是唯一启动路径：迁移旧配置和 SQLite schema，加载新版 BPF，`/healthz` 通过后恢复调度。启动和停止统一走 `neubox node setup` / `pause`，只读观察使用 `systemctl status`、`journalctl`；等待超时可用 `--timeout <秒>` 调整。
 
 本机维护命令对 Worker 的 HTTP 请求固定直连 `127.0.0.1`，不经过
@@ -227,7 +253,7 @@ sudo neubox node test
 | 权限 | root 或可用的 sudo | 必选 |
 | C 运行库 | glibc **2.31+**（包内 ELF 按该基线校验） | 必选 |
 | 必需工具 | `/bin/bash` | 必选 |
-| 设备工具 | 对应厂商的驱动和状态工具，例如 `npu-smi` 或 `nvidia-smi` | 必选 |
+| 设备驱动与库 | 对应厂商驱动及只读查询库（NVIDIA `libnvidia-ml.so.1`；昇腾 `libdcmi.so`）由采集器 `dlopen`；`nvidia-smi`/`npu-smi` 仅用于人工排查，遥测不调用 | 必选 |
 | 容器场景 | Docker、OCI wrapper、登记 hook 与选中的驱动处理程序；NVIDIA 还需官方 Toolkit legacy 模式 | 可选 |
 
 检查系统依赖：

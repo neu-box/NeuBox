@@ -72,8 +72,8 @@ Obsoletes:      neuboxd < %{version}-%{release}
 Neu Box runs accelerator jobs and enforces their device isolation. This RPM
 ships two user-facing programs, the Worker daemon (neuboxd) and the client
 (neubox), together with the OCI runtime wrapper, hook, vendor driver handlers
-(Ascend capability guard, NVIDIA GPU guard), native sandbox, BPF object,
-deployment tests, and systemd unit.
+(Ascend capability guard, NVIDIA GPU guard), the direct NVML/DCMI telemetry
+collector, native sandbox, BPF object, deployment tests, and systemd unit.
 
 The package is built with one default configuration profile (nvidia by
 default, or ascend). Both profiles install the same programs and both driver
@@ -102,7 +102,10 @@ test -x %{buildroot}%{_libexecdir}/neu-box/neu-box-hook
 test -x %{buildroot}%{_libexecdir}/neu-box/neu-box-ascend-guard
 test -x %{buildroot}%{_libexecdir}/neu-box/neu-box-nvidia-guard
 test -x %{buildroot}%{_libexecdir}/neu-box/neu-box-sandbox
+test -x %{buildroot}%{_libexecdir}/neu-box/neu-box-telemetry
 test -f %{buildroot}%{_libexecdir}/neu-box/device_block.o
+# 采集器通过 dlopen 使用宿主机驱动库，包里绝不能携带厂商驱动 .so。
+test -z "$(find %{buildroot}%{_libexecdir}/neu-box %{buildroot}%{_datadir}/neu-box/info -maxdepth 1 \( -name 'libnvidia-ml.so*' -o -name 'libcuda.so*' -o -name 'libdcmi.so*' -o -name 'libdrvdcmi.so*' -o -name 'libdrvdsmi*.so*' \) -print -quit)"
 test -x %{buildroot}%{_libexecdir}/neu-box/tests/neu-box-deployment-tests
 # 私有运行时库目录、基线与许可证记录必须存在；不允许出现系统目录下的私有 .so。
 test -d %{buildroot}%{_libexecdir}/neu-box/lib
@@ -192,6 +195,7 @@ fi
 %attr(0755,root,root) %{_libexecdir}/neu-box/neu-box-nvidia-guard
 %{_libexecdir}/neu-box/neuboxd
 %attr(0755,root,root) %{_libexecdir}/neu-box/neu-box-sandbox
+%attr(0755,root,root) %{_libexecdir}/neu-box/neu-box-telemetry
 %attr(0644,root,root) %{_libexecdir}/neu-box/device_block.o
 %dir %attr(0755,root,root) %{_libexecdir}/neu-box/lib
 %attr(0644,root,root) %{_libexecdir}/neu-box/lib/*
