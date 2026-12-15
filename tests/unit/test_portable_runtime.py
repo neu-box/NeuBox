@@ -924,11 +924,19 @@ def _fake_docker(
 
 
 def _offline_wrapper_env(tmp_path: Path, fake_bin: Path) -> dict[str, str]:
+    # Fake Docker only inspects mount arguments. Do not depend on a particular
+    # native toolchain or on rustup's default HOME on the test host.
+    rust = tmp_path / "rust"
+    (rust / "bin").mkdir(parents=True, exist_ok=True)
+    (rust / "lib/rustlib/aarch64-unknown-linux-gnu/lib").mkdir(parents=True, exist_ok=True)
+    for name in ("cargo", "rustc"):
+        (rust / "bin" / name).touch(mode=0o755)
     return {
         **os.environ,
         "PATH": f"{fake_bin}:{os.environ['PATH']}",
         "HOME": str(tmp_path / "home"),
         "NEU_BOX_PORTABLE_SCRATCH": str(tmp_path / "scratch"),
+        "NEUBOX_RUST_SYSROOT": str(rust),
         "NEU_BOX_PORTABLE_CACHE": str(tmp_path / "cache"),
     }
 
@@ -957,6 +965,8 @@ def test_offline_build_never_invokes_docker_build_or_network(tmp_path):
     assert "TMPDIR=/var/tmp/neubox/tmp" in run
     assert "XDG_CACHE_HOME=/var/tmp/neubox/xdg-cache" in run
     assert "PYINSTALLER_CONFIG_DIR=/var/tmp/neubox/pyinstaller" in run
+    assert f"{tmp_path / 'rust'}:/opt/neubox-rust:ro" in run
+    assert "CARGO_HOME=/var/tmp/neubox/cargo" in run
     assert "PYTHONNOUSERSITE=1" in run
     assert f"HOME={environment['HOME']}" in run
     assert "--env HOME" not in run

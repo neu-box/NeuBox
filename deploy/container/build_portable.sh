@@ -72,6 +72,9 @@ usage: deploy/container/build_portable.sh [options] [-- build_release args]
                            always runs inside the package builder)
   -- ...                    arguments forwarded to deploy/build_release.py
 
+Requires a standalone native Rust toolchain. NEUBOX_RUST_SYSROOT defaults
+to the output of rustc --print sysroot. Only that directory is mounted read-only.
+
 Typical reproducible flow:
   python3 deploy/container/portable_inputs.py prepare --with-image
   deploy/container/build_portable.sh --prepare --format rpm --profile nvidia
@@ -194,7 +197,27 @@ fi
 python3 "$INPUTS" --lock "$LOCK" --cache "$CACHE" --arch "$ARCH" \
     validate-image --image "$IMAGE"
 
-mkdir -p "$SCRATCH/tmp" "$SCRATCH/xdg-cache" "$SCRATCH/pyinstaller"
+# Mount only the selected standalone toolchain, never cargo's home (which
+# may contain credentials). Compile/link with the container's system libc.
+RUST_ROOT=${NEUBOX_RUST_SYSROOT:-}
+if [ -z "$RUST_ROOT" ]; then
+    RUST_ROOT=$(rustc --print sysroot) || {
+        echo "Set NEUBOX_RUST_SYSROOT to a local Rust toolchain for $ARCH" >&2
+        exit 2
+    }
+fi
+RUST_ROOT=$(CDPATH= cd -- "$RUST_ROOT" && pwd -P)
+case "$ARCH" in
+    arm64) RUST_TARGET=aarch64-unknown-linux-gnu ;;
+    amd64) RUST_TARGET=x86_64-unknown-linux-gnu ;;
+esac
+if [ "$RUST_ROOT" = / ] || [ "$RUST_ROOT" = /usr ] || [ "$RUST_ROOT" = /usr/local ] ||
+   [ ! -x "$RUST_ROOT/bin/cargo" ] || [ ! -x "$RUST_ROOT/bin/rustc" ] ||
+   [ ! -d "$RUST_ROOT/lib/rustlib/$RUST_TARGET/lib" ]; then
+    echo "NEUBOX_RUST_SYSROOT must point to a standalone Rust toolchain for $RUST_TARGET" >&2
+    exit 2
+fi
+mkdir -p "$SCRATCH/tmp" "$SCRATCH/xdg-cache" "$SCRATCH/pyinstaller" "$SCRATCH/cargo"
 RUN_ARGS=(
     --rm
     --platform "$PLATFORM"
@@ -203,6 +226,8 @@ RUN_ARGS=(
     -e "TMPDIR=/var/tmp/neubox/tmp"
     -e "XDG_CACHE_HOME=/var/tmp/neubox/xdg-cache"
     -e "PYINSTALLER_CONFIG_DIR=/var/tmp/neubox/pyinstaller"
+    -e "CARGO_HOME=/var/tmp/neubox/cargo"
+    -v "$RUST_ROOT:/opt/neubox-rust:ro"
     -e "PYTHONNOUSERSITE=1"
     -e "NEUBOX_INPUTS=/opt/neubox-cache/links-$ARCH"
     -e "NEU_BOX_SQLITE_VERSION=$SQLITE_VERSION"

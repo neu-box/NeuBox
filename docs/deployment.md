@@ -285,7 +285,8 @@ docker info --format '{{.DefaultRuntime}}'   # 期望 neu-box-runtime
 
 发布构建不依赖宿主机的 Python/Go/libbpf 版本：固定输入在
 `deploy/container/versions.lock.json`，构建在 glibc 2.31 的 bullseye 容器中
-执行。宿主机只需要 Docker（或可导入的 builder 镜像）和标准的 `python3`。
+执行。构建机需要 Docker、标准的 `python3` 和[原生 Rust 工具链](build.md#固定输入与离线材料)。
+运行节点无需安装 Rust。
 
 ```bash
 # 首次（联网）：校验并下载固定输入，拉固定基础镜像，构建 builder

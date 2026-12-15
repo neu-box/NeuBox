@@ -107,12 +107,42 @@ def test_high_request_reserves_its_needed_free_cards(monkeypatch):
 
 def test_normal_automatic_request_uses_disjoint_free_prefix(monkeypatch):
     _install(monkeypatch, free=['234:1', '234:2'])
+    monkeypatch.setattr('neu_box.scheduling.selection._topology', lambda _: {})
     queue = _queue()
     queue._enqueue('task', 'high', _task('high', priority=1,
                                        device_ids=['234:0', '234:2']), 1)
     queue._enqueue('task', 'normal', _task('normal', device_num=1), 0)
 
     assert queue._pick_schedulable() == ('task', 'normal')
+
+
+def test_priority_reservation_follows_numa_choice_not_free_list(monkeypatch):
+    free = ['234:1', '234:2', '234:3']
+    topology = {'234:1': 1, '234:2': 0, '234:3': 0}
+    monkeypatch.setattr('neu_box.scheduling.selection._topology', lambda _: topology)
+    queue = _queue()
+    head = _task('high', priority=1, device_ids=['234:0', '234:3'])
+    queue._enqueue('task', 'high', head, 1)
+    queue._enqueue('task', 'normal', _task('normal', device_num=2), 0)
+    queue._enqueue('task', 'cpu', _task('cpu'), 0)
+    managed = ['234:0', *free]
+    # The allocator would select cards 2 and 3, overlapping the reservation.
+    assert queue._select_schedulable(free, managed) == ('task', 'cpu')
+    # Recompute the chosen pair from this round's topology.
+    topology.update({'234:1': 0, '234:3': 1})
+    assert queue._select_schedulable(free, managed) == ('task', 'normal')
+
+
+def test_overtaker_drain_still_allows_cpu_but_no_disjoint_cards():
+    queue = _queue()
+    head = _task('high', priority=1, device_ids=['234:0'])
+    queue._enqueue('task', 'high', head, 1)
+    head['_enqueue_seq'] = 10
+    queue._running = {'later': {'devices': ['234:0'], '_dispatch_seq': 11}}
+    queue._enqueue('task', 'other', _task('other', device_ids=['234:1']), 0)
+    queue._enqueue('task', 'cpu', _task('cpu'), 0)
+    assert queue._select_schedulable(['234:1'], ['234:0', '234:1']) == ('task', 'cpu')
+    assert queue.window_status()['draining'] is True
 
 
 def test_high_auto_count_blocks_new_normal_device_work(monkeypatch):

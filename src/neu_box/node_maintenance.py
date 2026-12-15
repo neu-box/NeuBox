@@ -120,7 +120,9 @@ def _self_check(as_json: bool) -> int:
 
     from neu_box import API_VERSION, __version__
     from neu_box.migrations.engine import discover_migrations
+    from neu_box.scheduling import _native
 
+    _native.library()
     migrations = discover_migrations(MIGRATIONS_PACKAGE)
     latest = migrations[-1].version if migrations else 0
     payload = {
@@ -196,9 +198,9 @@ def main(argv: list[str] | None = None, *, prog: str = "neubox node") -> int:
 
     parser_instance = parser(prog)
     args = parser_instance.parse_args(raw_argv)
-    if args.command == "self-check":
-        return _self_check(args.json)
     try:
+        if args.command == "self-check":
+            return _self_check(args.json)
         config = load_role_environment("worker", args.config)
         if args.command == "db":
             return _run_database(args)

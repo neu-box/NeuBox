@@ -54,7 +54,7 @@ if [ ! -x "$GO_DIR/bin/go" ]; then
     mkdir -p "$GO_DIR"
     tar -xzf "$go_tarball" -C "$GO_DIR" --strip-components=1
 fi
-export PATH="$GO_DIR/bin:$PATH"
+export PATH="$GO_DIR/bin:/opt/neubox-rust/bin:$PATH"
 go version
 
 # ── libbpf static prefix ──────────────────────────────────────────────────

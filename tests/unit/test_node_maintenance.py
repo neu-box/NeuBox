@@ -16,6 +16,20 @@ import pytest
 from neu_box import API_VERSION, app, node_maintenance
 
 
+def test_missing_scheduler_stops_serve_before_db_or_bpf(monkeypatch, capsys):
+    from neu_box.scheduling import _native
+
+    def missing():
+        raise RuntimeError("missing libneubox_scheduler.so")
+
+    monkeypatch.setattr(_native, "library", missing)
+    monkeypatch.setattr(app, "load_role_environment", lambda *a: None)
+    monkeypatch.setattr(app, "configure_logging", lambda *a: None)
+    monkeypatch.setattr(app, "create_app", lambda: pytest.fail("opened database"))
+    assert app.main(["serve"]) == 1
+    assert "libneubox_scheduler.so" in capsys.readouterr().err
+
+
 def test_daemon_still_only_exposes_serve():
     parser = app._parser()
     assert parser.parse_args(["serve"]).command == "serve"

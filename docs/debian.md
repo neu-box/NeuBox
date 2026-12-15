@@ -82,8 +82,8 @@ SQLite 等非 glibc 运行库随包放在 `_internal/` 或 `/usr/libexec/neu-box
 DEB 试试”：打包器会扫描全部 ELF（含 PyInstaller 的 libpython 和内部扩展），
 高于 2.31 的 GLIBC/GLIBCXX 要求会直接拒绝。
 
-推荐使用仓库内、可复现的容器入口（固定输入与 SHA256 在
-`deploy/container/versions.lock.json`）：
+构建机需准备[原生 Rust 工具链](build.md#固定输入与离线材料)。推荐使用仓库内的
+容器入口，其他固定输入与 SHA256 见 `deploy/container/versions.lock.json`。
 
 ```bash
 # 首次（联网）：校验/下载 Go 与 libbpf 官方档案，拉固定基础镜像并构建 builder

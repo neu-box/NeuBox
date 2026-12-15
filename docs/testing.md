@@ -1,12 +1,20 @@
 # Neu Box Worker 测试
 
-构建完成、发布前必须执行测试。以下命令假设已执行 `uv sync --frozen --all-groups`。
+构建完成、发布前必须执行测试。以下命令假设已执行 `uv sync --frozen --all-groups`，
+并且本机有 [Rust 构建工具](rust.md)。
 
 ## 单元测试
 
 ```bash
+cargo fmt --all -- --check
+cargo clippy --workspace --all-targets --locked --offline -- -D warnings
+cargo test --workspace --locked --offline
+cargo build --release --locked --offline
 uv run --frozen pytest -q tests/unit
 ```
+
+`cargo test` 只运行 Rust 测试。Python 测试会直接加载
+`target/release/libneubox_scheduler.so`，修改 Rust 后需要重新执行上面的 release 构建。
 
 ## 集成测试
 

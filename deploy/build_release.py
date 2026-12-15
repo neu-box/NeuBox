@@ -225,6 +225,13 @@ def _build_native(
 
 
 def _build_worker(dist_dir: Path, work_dir: Path) -> None:
+    # Keep the release build separate from the developer's target/ (and its
+    # potentially newer host glibc). Cargo needs no registry or network.
+    target = BUILD_ROOT / "rust"
+    _run([
+        "cargo", "build", "--release", "--locked", "--offline",
+        "--package", "neubox-scheduler", "--target-dir", str(target),
+    ])
     # 多个 PyInstaller 产物共用同一个 --distpath，所以只清自己的目录。
     shutil.rmtree(dist_dir / "neuboxd", ignore_errors=True)
     shutil.rmtree(work_dir, ignore_errors=True)
@@ -238,6 +245,9 @@ def _build_worker(dist_dir: Path, work_dir: Path) -> None:
         if entry and entry != source
     ]
     environment["PYTHONPATH"] = os.pathsep.join([source, *existing])
+    environment["NEU_BOX_SCHEDULER_LIBRARY"] = str(
+        target / "release" / "libneubox_scheduler.so"
+    )
     _run([
         sys.executable,
         "-m", "PyInstaller",
@@ -260,6 +270,7 @@ def _check_maintenance_mode(bundle: Path) -> None:
     """
     entry = bundle / "neuboxd"
     _run([str(entry), "--version"])
+    _run([str(entry), "__node_maintenance__", "self-check", "--json"])
     _run([str(entry), "__node_maintenance__", "help"])
     _run([str(entry), "__node_maintenance__", "db", "--help"])
 

@@ -9,6 +9,7 @@ __pycache__/
 *.db-wal
 .venv/
 build/
+/target/
 dist/
 .env
 *.log

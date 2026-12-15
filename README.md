@@ -50,6 +50,7 @@ flowchart LR
     CLI[neubox CLI] --> Worker
     Agent[Agent / curl] --> Worker
     Worker --> Queue[任务队列与日志]
+    Queue --> Scheduler[Rust 调度决策与 NUMA 选卡]
     Worker --> Sandbox[cgroup v2 / eBPF 沙盒]
     Sandbox --> Device[GPU / NPU 设备]
 ```
@@ -276,6 +277,10 @@ Worker、客户端与 RPM 的展示版本可以不同。部署前用 `neubox che
 - Neu Box 提供节点内资源仲裁与隔离，不替代集群级身份认证、网络边界或厂商驱动安全机制。
 
 ## 开发与测试
+
+源码运行 Worker 前，在仓库根目录执行 `cargo build --release --locked --offline`。
+调度库在 Worker 进程内运行。修改 Rust 后需要重新编译并重启开发进程。
+安装 RPM 或 DEB 的节点无需安装 Rust。详见[迁移边界与开发步骤](docs/rust.md)。
 
 发布包必须在 glibc 2.31 基线上构建。推荐用仓库自带的容器入口；它使用
 `deploy/container/versions.lock.json` 里固定的基础镜像、Go 与 libbpf

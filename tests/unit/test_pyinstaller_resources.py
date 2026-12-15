@@ -83,17 +83,24 @@ def test_spec_makes_source_importable_before_collection():
 
 
 def test_build_worker_forces_current_source_on_pythonpath(monkeypatch, tmp_path):
-    captured = {}
+    commands = []
 
     def fake_run(command, *, cwd=ROOT, env=None):
-        captured["command"] = command
-        captured["env"] = env
+        commands.append((command, env))
 
     monkeypatch.setattr(build_release, "_run", fake_run)
+    monkeypatch.setattr(build_release, "BUILD_ROOT", tmp_path)
     build_release._build_worker(tmp_path / "dist", tmp_path / "work")
-    pythonpath = captured["env"]["PYTHONPATH"].split(os.pathsep)
+    (cargo, _), (freeze, environment) = commands
+    assert cargo[:2] == ["cargo", "build"]
+    assert {"--release", "--locked", "--offline", "neubox-scheduler"} <= set(cargo)
+    assert Path(cargo[cargo.index("--target-dir") + 1]) == tmp_path / "rust"
+    assert Path(environment["NEU_BOX_SCHEDULER_LIBRARY"]) == (
+        tmp_path / "rust/release/libneubox_scheduler.so"
+    )
+    pythonpath = environment["PYTHONPATH"].split(os.pathsep)
     assert pythonpath[0] == str((ROOT / "src").resolve())
-    assert "--distpath" in captured["command"]
+    assert "--distpath" in freeze
 
 
 def test_frozen_worker_contains_migrations_and_self_check_schema9(tmp_path):
@@ -122,6 +129,8 @@ def test_frozen_worker_contains_migrations_and_self_check_schema9(tmp_path):
     assert result.returncode == 0, (result.stdout[-2000:] + result.stderr[-2000:])
 
     bundle = dist / "neuboxd"
+    library = bundle / "_internal" / "libneubox_scheduler.so"
+    assert library.is_file()
     migration_dir = bundle / "_internal" / "neu_box" / "migrations"
     assert migration_dir.is_dir()
     sql = sorted(path.name for path in migration_dir.glob("*.sql"))
@@ -153,3 +162,16 @@ def test_frozen_worker_contains_migrations_and_self_check_schema9(tmp_path):
     assert report["v2_upgrade"]["idempotent"] is True
     assert report["failed_retry"]["rolled_back_v2"] is True
     assert report["failed_retry"]["retry_recovered"] is True
+
+    # A broken package must fail even when a good source-tree build exists.
+    # Keep the separate DB maintenance path usable for diagnosis.
+    library.rename(tmp_path / library.name)
+    entry = [str(bundle / "neuboxd"), "__node_maintenance__"]
+    failure = subprocess.run(
+        entry + ["self-check", "--json"], capture_output=True, text=True,
+        cwd=ROOT, env=environment, timeout=30,
+    )
+    assert failure.returncode != 0
+    assert "libneubox_scheduler.so" in failure.stderr
+    assert "Traceback" not in failure.stderr
+    subprocess.run(entry + ["db", "--help"], check=True, env=environment, timeout=30)

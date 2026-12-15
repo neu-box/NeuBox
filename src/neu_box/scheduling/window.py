@@ -7,25 +7,12 @@ tasks are admitted only when their own hard-runtime bound (timeout plus the
 configured setup/cleanup margin) fits that window and they fit currently free
 cards.  A task with no timeout may start only as the fitting FIFO head.
 
-When no finite head start can be proved (for example an older running task with
-no timeout, or a finite task that has been dispatched but has not yet reported
-its actual execution start), the head gets a fixed speculative window ``W0``.
-The window grows by the configured factor only when its deadline expires;
-dispatches, ticks, early finishes and new arrivals never slide it.  It is
-capped at ``Wmax`` and subsequent windows stay fixed at the cap.  This cap is a
-speculative window width, not a bound on a job's actual FIFO wait.
-
-Candidate admission uses ``dispatch time + effective timeout + margin`` as a
-planning bound.  The margin is intended to cover setup/cleanup, but it is an
-assumption, not a guarantee: if Docker/sandbox setup takes longer, the
-candidate's actual execution start (and therefore its hard deadline) can be
-later than the predicted window.  The scheduler notices the actual start when
-the executor callback arrives and stops claiming that earlier finite release;
-it cannot retroactively undo an admission.  Operators should size the margin
-above their worst normal setup time.
-
-The policy keeps only per-head ephemeral state (width, deadline, drain flag).
-It is reset on an actual head change or removal, never on a tick.
+When no finite head start can be proved the head gets a fixed speculative
+window ``W0``.  The window grows by the configured factor only when its
+deadline expires; dispatches, ticks, early finishes and new arrivals never
+slide it.  It is capped at ``Wmax`` and subsequent windows stay fixed at the
+cap.  The policy itself is implemented and tested in Rust; this module keeps
+the existing Python interface and maps queue entries to numeric columns.
 """
 
 from __future__ import annotations
@@ -33,13 +20,16 @@ from __future__ import annotations
 import math
 import time
 from dataclasses import dataclass, field
-from typing import Any, Callable, Iterable
+from typing import Any, Callable
 
 from neu_box.config import ConfigError, env_float
-from neu_box.scheduling import entries
+from neu_box.scheduling import _native, entries, selection
 from neu_box.scheduling.selection import select_devices
 
-EPS = 1e-9
+_NAN = float('nan')
+_SEQ_NONE = -(1 << 63)
+_MODE_CODES = {None: 0, 'known': 1, 'speculative': 2, 'drain': 3}
+_MODE_NAMES = {code: name for name, code in _MODE_CODES.items()}
 
 
 @dataclass(frozen=True)
@@ -102,17 +92,14 @@ class WindowDecision:
         return None if self.dispatch is None else self.dispatch[1]
 
 
-def _fits(request: tuple[list[str], int], available: Iterable[str]) -> bool:
-    device_ids, device_num = request
-    available = set(available)
-    if device_ids:
-        return all(device in available for device in device_ids)
-    return device_num <= 0 or len(available) >= device_num
-
-
-def _candidate_devices(value: Any, free: list[str]) -> list[str]:
+def _candidate_devices(
+    value: Any,
+    free: list[str],
+    *,
+    topology: dict[str, int | None] | None = None,
+) -> list[str]:
     device_ids, device_num = entries.device_request(value)
-    return select_devices(device_ids, device_num, free)
+    return select_devices(device_ids, device_num, free, topology=topology)
 
 
 @dataclass
@@ -135,7 +122,7 @@ class TrialWindow:
         self.draining = False
         self.mode = None
 
-    def _sync_head(self, pending: list[tuple[str, Any]]) -> tuple[str, Any]:
+    def _sync_head(self, pending):
         if not pending:
             self._reset()
             return ('', '')
@@ -149,54 +136,108 @@ class TrialWindow:
     def _release_deadline(self, value: Any) -> float | None:
         return entries.scheduled_release_deadline(value, self.config.margin)
 
-    def _earliest_head_start(
+    def _run_native(
         self,
+        pending,
+        running,
+        free,
+        managed,
+        *,
         now: float,
-        head: Any,
-        running: list[Any],
-        free: list[str],
-        managed: list[str],
-        extra: list[tuple[float, list[str]]] | None = None,
-    ) -> float | None:
-        """Earliest conservative time the head can fit, or ``None``.
+        mode: int,
+        high_count: int = 0,
+        topology: dict[str, int | None] | None = None,
+    ):
+        # Dense IDs are local to this observation. Reuse the mapping for
+        # free, managed, requested and allocated devices, even during outages.
+        device_map = {}
 
-        Unknown running occupancy (including external busy devices) is forever.
-        Known finite releases are used as release bounds.  Explicit IDs are
-        checked against the resulting device set, so a finite start is not
-        claimed merely because enough *unrelated* cards release.
-        """
-        managed_set = set(managed)
-        if not managed_set:
-            return now if _fits(entries.device_request(head), []) else None
-        permanent: set[str] = set()
-        known: list[tuple[float, list[str]]] = []
-        allocated_running: set[str] = set()
+        def device_id(device):
+            return device_map.setdefault(device, len(device_map))
+
+        free_ids = [device_id(device) for device in free]
+        free_nodes, free_minors = selection.card_metadata(free, topology or {})
+        managed_ids = [device_id(device) for device in managed]
+
+        # The native ABI borrows flat ID arrays. For the common case of
+        # automatic requests no per-row ID metadata is needed.
+        run_deadline, run_dispatch = [], []
+        run_offsets, run_lens, run_flat = [], [], []
         for item in running:
-            devices = set(entries.running_devices(item))
-            allocated_running.update(devices & managed_set)
             deadline = self._release_deadline(item)
-            if deadline is None:
-                permanent.update(devices & managed_set)
-            else:
-                known.append((deadline, sorted(devices & managed_set)))
-        # Everything managed but neither currently free nor allocated to a
-        # running entry is external/unknown occupancy and never releases by a
-        # managed deadline.
-        permanent.update(managed_set - set(free) - allocated_running)
-        for deadline, devices in extra or []:
-            known.append((float(deadline), list(devices)))
-        times = [now] + sorted({
-            deadline for deadline, _devices in known if deadline > now
-        })
-        request = entries.device_request(head)
-        for moment in times:
-            unavailable = set(permanent)
-            for deadline, devices in known:
-                if deadline > moment + EPS:
-                    unavailable.update(devices)
-            if _fits(request, managed_set - unavailable):
-                return moment
-        return None
+            run_deadline.append(_NAN if deadline is None else deadline)
+            seq = entries.dispatch_seq(item)
+            run_dispatch.append(_SEQ_NONE if seq is None else seq)
+            devices = entries.running_devices(item)
+            run_offsets.append(len(run_flat))
+            run_lens.append(len(devices))
+            run_flat.extend(device_id(device) for device in devices)
+
+        pending_num, pending_timeout, pending_flat = [], [], []
+        pending_offsets = pending_lens = None
+        head_seq = entries.enqueue_seq(pending[0][1])
+        for index, (_kind, value) in enumerate(pending):
+            ids, num = entries.device_request(value)
+            pending_num.append(num)
+            timeout = entries.timeout_seconds(value)
+            pending_timeout.append(_NAN if timeout is None else timeout)
+            if ids:
+                if pending_offsets is None:
+                    pending_offsets = [0] * len(pending)
+                    pending_lens = [0] * len(pending)
+                pending_offsets[index] = len(pending_flat)
+                pending_lens[index] = len(ids)
+                pending_flat.extend(device_id(device) for device in ids)
+
+        state = (
+            self.width,
+            self.deadline if self.deadline is not None else 0.0,
+            1 if self.deadline is not None else 0,
+            1 if self.draining else 0,
+            _MODE_CODES[self.mode],
+            self.growth_count,
+            self.max_width_seen,
+        )
+        return _native.schedule(
+            (
+                self.config.initial,
+                self.config.maximum,
+                self.config.growth,
+                self.config.margin,
+            ),
+            state,
+            (
+                pending_num,
+                pending_timeout,
+                pending_offsets,
+                pending_lens,
+                pending_flat,
+            ),
+            (
+                run_offsets,
+                run_lens,
+                run_deadline,
+                run_dispatch,
+                run_flat,
+            ),
+            (free_ids, free_nodes, free_minors),
+            managed_ids,
+            (
+                now,
+                _SEQ_NONE if head_seq is None else head_seq,
+                high_count,
+                mode,
+                len(device_map),
+            ),
+        )
+
+    def _apply_state(self, result: _native.ScheduleOutput):
+        self.width = result.state_width
+        self.deadline = result.state_deadline if result.state_has_deadline else None
+        self.draining = bool(result.state_draining)
+        self.mode = _MODE_NAMES[result.state_mode]
+        self.growth_count = result.state_growth_count
+        self.max_width_seen = result.state_max_width_seen
 
     def observe(
         self,
@@ -207,119 +248,53 @@ class TrialWindow:
         *,
         now: float | None = None,
     ) -> WindowDecision:
-        """Update per-head state and optionally choose a bounded backfill.
-
-        ``pending`` must be in scheduler order with the protected head first.
-        The caller has already tried to dispatch a fitting head (and safe CPU /
-        existing high-priority-disjoint work), so this method starts from "the
-        head does not fit the current free pool".
-        """
+        """Update per-head state and optionally choose a bounded backfill."""
         now = self.clock() if now is None else float(now)
-        kind, head = self._sync_head(pending)
+        self._sync_head(pending)
         if not pending:
             return WindowDecision()
-        head_id = entries.identifier(head)
-
-        head_sequence = entries.enqueue_seq(head)
-        # Overtakers are identified by permanent enqueue/dispatch sequence,
-        # never by priority sort key.  An older low-priority job that was
-        # already running when a new high-priority head arrived must not be
-        # mistaken for an overtaker merely because its sort key is "later".
-        later_running = [
-            item for item in running
-            if head_sequence is not None
-            and entries.dispatch_seq(item) is not None
-            and entries.dispatch_seq(item) > head_sequence
-        ]
-        if self.draining:
-            return WindowDecision(
-                draining=True, mode='drain', head_id=head_id,
-                width=self.width, deadline=self.deadline,
-            )
-        if later_running:
-            baseline = set(free)
-            managed_set = set(managed)
-            for item in later_running:
-                baseline.update(
-                    device for device in entries.running_devices(item)
-                    if device in managed_set
-                )
-            if _fits(entries.device_request(head), baseline):
-                # Later overtakers are the only thing blocking the head.  Stop
-                # new admissions/growth and let the existing ones drain.
-                self.draining = True
-                self.mode = 'drain'
-                self.deadline = None
-                return WindowDecision(
-                    draining=True, mode='drain', head_id=head_id,
-                    width=self.width,
-                )
-
-        protected = self._earliest_head_start(
-            now, head, running, free, managed,
+        result = self._run_native(
+            pending, running, free, managed,
+            now=now, mode=0, high_count=0, topology=None,
         )
-        if protected is not None:
-            # A finite release makes speculative windows unnecessary.  A head
-            # that previously had one stops growing immediately.
-            self.mode = 'known'
-            self.deadline = None
-            for candidate_kind, candidate in pending[1:]:
-                timeout = entries.timeout_seconds(candidate)
-                if timeout is None:
-                    continue
-                if now + timeout + self.config.margin > protected + EPS:
-                    continue
-                if not _fits(entries.device_request(candidate), free):
-                    continue
-                candidate_devices = _candidate_devices(candidate, free)
-                release = now + timeout + self.config.margin
-                after = self._earliest_head_start(
-                    now, head, running, free, managed,
-                    extra=[(release, candidate_devices)],
-                )
-                if after is None or after > protected + EPS:
-                    continue
-                return WindowDecision(
-                    dispatch=(candidate_kind, entries.identifier(candidate)),
-                    mode='known', head_id=head_id,
-                    protected_time=protected,
-                )
-            return WindowDecision(
-                mode='known', head_id=head_id, protected_time=protected,
-            )
-
-        if self.mode != 'speculative' or self.deadline is None:
-            self.width = self.config.initial
-            self.deadline = now + self.width
-            self.mode = 'speculative'
-            self.max_width_seen = max(self.max_width_seen, self.width)
-        elif now >= self.deadline:
-            previous = self.width
-            self.width = min(
-                self.config.maximum, previous * self.config.growth,
-            )
-            self.deadline = now + self.width
-            if self.width > previous + EPS:
-                self.growth_count += 1
-            self.max_width_seen = max(self.max_width_seen, self.width)
-
-        for candidate_kind, candidate in pending[1:]:
-            timeout = entries.timeout_seconds(candidate)
-            if timeout is None:
-                continue
-            if now + timeout + self.config.margin > self.deadline + EPS:
-                continue
-            if not _fits(entries.device_request(candidate), free):
-                continue
-            return WindowDecision(
-                dispatch=(candidate_kind, entries.identifier(candidate)),
-                mode='speculative', head_id=head_id,
-                width=self.width, deadline=self.deadline,
-            )
+        self._apply_state(result)
+        mode = _MODE_NAMES[result.decision_mode]
+        dispatch = None
+        if result.chosen_index >= 0:
+            kind, value = pending[result.chosen_index]
+            dispatch = (kind, entries.identifier(value))
         return WindowDecision(
-            mode='speculative', head_id=head_id,
-            width=self.width, deadline=self.deadline,
+            draining=bool(result.decision_draining),
+            dispatch=dispatch,
+            mode=mode,
+            head_id=entries.identifier(pending[0][1]),
+            width=result.decision_width if mode in ('speculative', 'drain') else None,
+            deadline=self.deadline,
+            protected_time=result.decision_protected if mode == 'known' else None,
         )
+
+    def schedule_pick(
+        self,
+        pending,
+        running,
+        free,
+        managed,
+        *,
+        high_count: int,
+        topology: dict[str, int | None] | None = None,
+        now: float | None = None,
+    ) -> int:
+        """Run window + blocked-head arbitration and return a row index."""
+        now = self.clock() if now is None else float(now)
+        self._sync_head(pending)
+        if not pending:
+            return -1
+        result = self._run_native(
+            pending, running, free, managed,
+            now=now, mode=1, high_count=high_count, topology=topology,
+        )
+        self._apply_state(result)
+        return result.chosen_index
 
     def status(self) -> dict:
         """Ephemeral scheduler state for tests/observability (not persisted)."""

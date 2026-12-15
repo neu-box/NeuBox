@@ -67,7 +67,18 @@ patchelf/readelf 断言 SONAME 与唯一 RUNPATH。私有
 
 ## 固定输入与离线材料
 
-所有第三方构建输入都由 `deploy/container/versions.lock.json` 固定：
+构建机需要与目标架构匹配的独立 Rust 工具链（包含 Cargo、rustc 和标准库）。
+容器入口默认通过 `rustc --print sysroot` 定位它，也可显式设置
+`NEUBOX_RUST_SYSROOT`，指向含 `bin/cargo` 的工具链目录。使用 rustup 时，
+该目录通常位于 `$RUSTUP_HOME/toolchains/` 下。仅选定的工具链目录只读挂载到
+`/opt/neubox-rust`，容器使用独立的 `CARGO_HOME`。系统级 `/usr` 不适合作为挂载源。
+
+调度库仅用 Rust 标准库。打包时 Cargo 在容器内以 `--locked --offline` 编译，
+PyInstaller 把 `libneubox_scheduler.so` 放入 Worker 的 `_internal/`，
+`self-check` 在构建时检查库是否能加载。当前工具链由构建机提供，
+**不含在离线材料包里**。转移到另一台构建机时，请一并准备对应架构的 Rust 工具链。
+
+以下输入由 `deploy/container/versions.lock.json` 固定：
 
 | 输入 | 固定方式 |
 |---|---|

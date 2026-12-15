@@ -1,5 +1,6 @@
 # -*- mode: python ; coding: utf-8 -*-
 
+import os
 import sys
 from pathlib import Path
 
@@ -8,6 +9,11 @@ from PyInstaller.utils.hooks import collect_data_files, collect_submodules
 
 ROOT = Path(SPECPATH).resolve().parents[1]
 SRC = ROOT / "src"
+SCHEDULER = Path(os.environ.get(
+    "NEU_BOX_SCHEDULER_LIBRARY", ROOT / "target/release/libneubox_scheduler.so",
+))
+if not SCHEDULER.is_file():
+    raise SystemExit("Missing Rust scheduler. Run cargo build --release --locked --offline")
 SPEC_DIR = Path(SPECPATH).resolve()
 # A clean builder image does not pip-install this project and intentionally has
 # no host PYTHONPATH.  Collection happens before Analysis(pathex=...), so make
@@ -63,7 +69,7 @@ maintenance_hiddenimports = [
 a = Analysis(
     [str(SRC / "neu_box" / "app.py")],
     pathex=[str(SRC)],
-    binaries=[],
+    binaries=[(str(SCHEDULER), ".")],
     datas=datas,
     hiddenimports=maintenance_hiddenimports,
     hookspath=[],

@@ -108,6 +108,11 @@ def main(argv: list[str] | None = None) -> int:
     try:
         load_role_environment("worker", args.config)
         configure_logging("neuboxd")
+        from neu_box.scheduling import _native
+
+        # Fail before opening the DB or attaching device filters if this
+        # worker is missing the matching scheduler ABI.
+        _native.library()
         app = create_app()
 
         from neu_box.scheduling.queue import TaskQueue

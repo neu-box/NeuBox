@@ -24,11 +24,32 @@ import threading
 
 from neu_box.runtime import devices
 from neu_box.runtime.sandbox import SbxManager
-from neu_box.scheduling import resources
-from neu_box.scheduling.selection import select_devices
+from neu_box.scheduling import resources, selection
 from neu_box.scheduling.window import TrialWindow, WindowConfig
 
 logger = logging.getLogger(__name__)
+
+
+def _safe_later_requires_topology(high, normal, free):
+    if not free or not high:
+        return False
+    reserved = set()
+    for _key, value in high:
+        device_ids, device_num = resources.device_request(value)
+        reserved.update(device_ids)
+        if device_num > 0 and not device_ids:
+            return False
+    if reserved.isdisjoint(free):
+        return False
+    for _key, value in normal:
+        if not resources.is_schedulable(value, free):
+            continue
+        device_ids, device_num = resources.device_request(value)
+        if device_ids and reserved.intersection(device_ids):
+            continue
+        if device_num > 0:
+            return True
+    return False
 
 
 class SchedulerMixin:
@@ -68,55 +89,27 @@ class SchedulerMixin:
     def window_status(self) -> dict:
         return self._window_policy().status()
 
-    def _pick_safe_later(self, high, normal, free):
-        """Immediate non-window admissions while the high bucket head waits.
-
-        This preserves the pre-existing high-priority reservation semantics:
-        CPU-only work may always run, and a normal request may use a card set
-        disjoint from every waiting high-priority request.  Device work behind a
-        blocked normal head is not admitted here; it must fit the bounded
-        window below.
-        """
-        reserved = set()
-        reserve_all = False
-        for _key, value in high:
-            ids, num = resources.device_request(value)
-            reserved.update(ids)
-            if num > 0 and not ids:
-                reserve_all = True
-        for (kind, identifier), value in high[1:]:
-            ids, num = resources.device_request(value)
-            if not ids and num <= 0:
-                return kind, identifier
-        for (kind, identifier), value in normal:
-            if not resources.is_schedulable(value, free):
-                continue
-            ids, num = resources.device_request(value)
-            if not ids and num <= 0:
-                return kind, identifier
-            if ids and (reserve_all or reserved.intersection(ids)):
-                continue
-            if num > 0 and (reserve_all or reserved.intersection(
-                    select_devices(None, num, free))):
-                continue
-            return kind, identifier
-        return None
-
-    def _pick_cpu_later(self, pairs, free):
-        for (kind, identifier), value in pairs:
-            if not resources.is_schedulable(value, free):
-                continue
-            ids, num = resources.device_request(value)
-            if not ids and num <= 0:
-                return kind, identifier
-        return None
-
     def _needs_probe(self) -> bool:
         with self._lock:
             return any(
                 any(resources.device_request(value))
                 for _key, value in self._ordered()
             )
+
+    def _needs_topology(self, free) -> bool:
+        free_list = free if isinstance(free, list) else list(free)
+        if not free_list:
+            return False
+        with self._lock:
+            high_bucket = self._queues[1]
+            if not high_bucket:
+                return False
+            high_head = next(iter(high_bucket.values()))
+            if resources.is_schedulable(high_head, free_list):
+                return False
+            high = list(high_bucket.items())
+            normal = list(self._queues[0].items())
+        return _safe_later_requires_topology(high, normal, free_list)
 
     def _pick_schedulable(self):
         """Synchronous selection helper for tests and pure callers."""
@@ -128,64 +121,45 @@ class SchedulerMixin:
         return self._select_schedulable(free, managed)
 
     async def _pick_schedulable_async(self):
-        """Probe off-loop, then select under the caller's round lock.
-
-        Device status probes run vendor tools (``npu-smi``/``nvidia-smi``) with
-        multi-second timeouts.  Running them on the event-loop thread would also
-        delay every task's timeout watchdog, so the blocking probe is offloaded;
-        selection itself stays on the loop and takes ``self._lock`` exactly as
-        before.
-        """
+        """Probe off-loop, then select under the caller's round lock."""
         if SbxManager.get_instance().allocations_paused():
             return None
         needs_probe = self._needs_probe()
+        topology = {}
         if needs_probe:
             free = await asyncio.to_thread(resources.free_devices)
             managed = await asyncio.to_thread(devices.discover_nodes)
+            if free and self._needs_topology(free):
+                topology = await asyncio.to_thread(
+                    selection._topology, free,
+                )
         else:
             free, managed = [], []
-        return self._select_schedulable(free, managed)
+        return self._select_schedulable(
+            free, managed, topology=topology,
+        )
 
-    def _select_schedulable(self, free, managed):
+    def _select_schedulable(self, free, managed, *, topology=None):
+        free = list(free)
+        if topology is None:
+            topology = selection._topology(free) if self._needs_topology(free) else {}
         with self._lock:
-            high = list(self._queues[1].items())
-            normal = list(self._queues[0].items())
-            pending_pairs = high + normal
-            pending = [(kind, value) for ((kind, _id), value) in pending_pairs]
+            pairs = list(self._queues[1].items())
+            high_count = len(pairs)
+            pairs.extend(self._queues[0].items())
+            if pairs and resources.is_schedulable(pairs[0][1], free):
+                return pairs[0][0]
+
+            # Only the index crosses back from Rust. The key remains owned
+            # by the same locked queue snapshot throughout the decision.
+            pending = [(kind, value) for (kind, _), value in pairs]
             running = list(getattr(self, '_running', {}).values())
-            running += list(getattr(self, '_running_acquires', {}).values())
-
-            if high:
-                head_key, head = high[0]
-                if resources.is_schedulable(head, free):
-                    return head_key
-                decision = self._window_policy().observe(
-                    pending, running, free, managed,
-                )
-                if decision.draining:
-                    return self._pick_cpu_later(pending_pairs[1:], free)
-                safe = self._pick_safe_later(high, normal, free)
-                if safe is not None:
-                    return safe
-                return decision.dispatch
-
-            if not normal:
-                self._window_policy().observe(
-                    pending, running, free, managed,
-                )
-                return None
-            head_key, head = normal[0]
-            if resources.is_schedulable(head, free):
-                return head_key
-            decision = self._window_policy().observe(
+            running.extend(getattr(self, '_running_acquires', {}).values())
+            chosen = self._window_policy().schedule_pick(
                 pending, running, free, managed,
+                high_count=high_count, topology=topology,
             )
-            if decision.draining:
-                return self._pick_cpu_later(pending_pairs[1:], free)
-            cpu_only = self._pick_cpu_later(pending_pairs[1:], free)
-            if cpu_only is not None:
-                return cpu_only
-            return decision.dispatch
+            return pairs[chosen][0] if chosen >= 0 else None
 
     async def _consume_loop(self):
         self._loop = asyncio.get_running_loop()
