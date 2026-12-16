@@ -32,16 +32,14 @@ impl<'a> App<'a> {
             "status" => return self.run_docker_status(&args[1..]),
             "exec" => {
                 return self.usage_error(
-                    "neubox docker exec 不支持更换设备授权。请先用 neubox docker status <容器> 查看授权，再使用 docker exec <容器> <命令>；详见 neubox help verbose",
+                    "neubox docker exec 不支持更换设备授权。请先用 neubox docker status <容器> 查看授权，再使用 docker exec <容器> <命令>；详见 neubox help",
                 );
             }
             "help" | "-h" | "--help" => {
-                if args.len() == 2 && args[1] == "verbose" {
-                    self.print_verbose_help();
-                } else if args.len() == 1 {
+                if args.len() == 1 {
                     self.print_help();
                 } else {
-                    return self.usage_error("用法: neubox help [verbose]");
+                    return self.usage_error("用法: neubox docker help");
                 }
                 return 0;
             }

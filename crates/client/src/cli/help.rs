@@ -3,7 +3,6 @@ use super::App;
 const HELP: &str = r#"neubox — 命令任务与设备沙盒完整参考
 
 本手册是默认帮助，覆盖全部公开命令、别名、选项、环境变量、示例、限制和常见错误。
-neubox help verbose、neubox docker help verbose 等旧入口仍可使用，并显示同一份完整内容。
 
 一、运行模型与安全边界
     持卡工作统一通过 submit 提交为命令任务。任务沙盒由 Worker 创建，并随任务结束清理。
@@ -87,13 +86,12 @@ SH
         neubox docker | dk <run|start|restart|status|help>
         neubox node <status|setup|pause|resume|db|sandbox|test|update|help>
         neubox version | -v | --version
-        neubox help | -h | --help [verbose|docker|node]
+        neubox help | -h | --help [docker|node]
         docker exec 是明确拒绝的入口，仍会在 Docker 章节说明。
 
     帮助入口
-        不带参数以及 neubox help、-h、--help、help verbose、docker help、
-        help docker、docker --help、docker help verbose、help docker verbose
-        都显示本手册。
+        不带参数以及 neubox help、-h、--help、docker help、
+        help docker、docker --help 都显示本手册。
         neubox node、node help、node -h、node --help、help node
         显示节点维护帮助。
         neubox help 的其他参数组合按用法错误处理，退出码 2。
@@ -414,8 +412,7 @@ SH
         已有授权保持不变。
 
     neubox docker help | -h | --help
-        docker help、help docker、docker --help 显示主手册。docker help verbose、
-        help docker verbose 也显示主手册并保持旧入口兼容。
+        docker help、help docker、docker --help 显示主手册。
         新增容器、授权绑定、重启中断、任务结束清理和绑定确认失败时的停止行为都需要
         按上述安全语义处理。任务结束后 Worker 会停止本任务登记的容器，带 --rm 的
         容器由 Docker 删除。
@@ -622,10 +619,6 @@ impl<'a> App<'a> {
         let _ = self.out.write_all(HELP.as_bytes());
         let _ = self.out.write_all(b"\n");
         let _ = self.out.write_all(NODE_HELP.as_bytes());
-    }
-
-    pub(crate) fn print_verbose_help(&mut self) {
-        self.print_help();
     }
 
     pub(crate) fn print_node_help(&mut self) {

@@ -185,21 +185,22 @@ pub fn require_client_binary(_deployment: &mut Deployment) -> Result<String> {
             "required prerequisite failed: neubox client binary not found; install it or set NEU_BOX_CLIENT_BIN"
         );
     };
-    let help = run_command(
-        &[binary.clone(), "help".to_string(), "verbose".to_string()],
-        None,
-        10.0,
-    );
+    check_client_capabilities(&binary)?;
+    Ok(binary)
+}
+
+fn check_client_capabilities(binary: &str) -> Result<()> {
+    let help = run_command(&[binary.to_string(), "help".to_string()], None, 10.0);
     let help_text = match help {
         Ok(result) if result.returncode == Some(0) && !result.timed_out => result.combined(),
         Ok(result) => {
             bail!(
-                "required prerequisite failed: neubox help verbose failed (exit {:?}); cannot verify client capabilities",
+                "required prerequisite failed: neubox help failed (exit {:?}); cannot verify client capabilities",
                 result.returncode
             );
         }
         Err(error) => {
-            bail!("required prerequisite failed: failed to run neubox help verbose: {error}");
+            bail!("required prerequisite failed: failed to run neubox help: {error}");
         }
     };
     let required = [
@@ -221,7 +222,7 @@ pub fn require_client_binary(_deployment: &mut Deployment) -> Result<String> {
             missing.join(", ")
         );
     }
-    Ok(binary)
+    Ok(())
 }
 
 pub fn neubox_cli_env(
@@ -295,4 +296,23 @@ pub fn require_basic_fields(deployment: &Deployment) -> Result<Value> {
         }
     }
     Ok(status)
+}
+
+#[test]
+fn client_capability_check_uses_plain_help() {
+    use std::fs;
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = tempfile::tempdir().unwrap();
+    let client = dir.path().join("neubox");
+    fs::write(
+        &client,
+        r#"#!/bin/sh
+[ "$#" = 1 ] && [ "$1" = help ] || exit 2
+echo 'submit cancel docker run docker status docker restart docker start'
+"#,
+    )
+    .unwrap();
+    fs::set_permissions(&client, fs::Permissions::from_mode(0o700)).unwrap();
+    check_client_capabilities(client.to_str().unwrap()).unwrap();
 }

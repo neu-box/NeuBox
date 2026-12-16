@@ -429,7 +429,6 @@ fn help_and_version_contracts() {
         "\ndocker exec dev python /workspace/train.py\nSH\n",
         "neubox docker restart train-1",
         "\n        neubox docker status",
-        "neubox help verbose",
         "priority 1",
         "--timeout DURATION",
         "NEU_BOX_URL",
@@ -443,11 +442,9 @@ fn help_and_version_contracts() {
         "sandbox_cgroup",
         "__node_maintenance__",
         "NEU_BOX_NODE_ACTION",
+        "help verbose",
     ] {
-        assert!(
-            !main_help.contains(forbidden),
-            "internal detail {forbidden}"
-        );
+        assert!(!main_help.contains(forbidden), "stale help {forbidden}");
     }
 
     let routes: &[&[&str]] = &[
@@ -455,12 +452,9 @@ fn help_and_version_contracts() {
         &["help"],
         &["-h"],
         &["--help"],
-        &["help", "verbose"],
         &["docker", "help"],
         &["help", "docker"],
         &["docker", "--help"],
-        &["docker", "help", "verbose"],
-        &["help", "docker", "verbose"],
     ];
     for args in routes {
         out.reset();
@@ -485,6 +479,43 @@ fn help_and_version_contracts() {
 }
 
 #[test]
+fn verbose_help_forms_are_rejected() {
+    let rejected: &[&[&str]] = &[
+        &["help", "verbose"],
+        &["-h", "verbose"],
+        &["--help", "verbose"],
+        &["help", "docker", "verbose"],
+        &["-h", "docker", "verbose"],
+        &["--help", "docker", "verbose"],
+        &["docker", "help", "verbose"],
+        &["docker", "-h", "verbose"],
+        &["docker", "--help", "verbose"],
+        &["dk", "help", "verbose"],
+        &["dk", "-h", "verbose"],
+        &["dk", "--help", "verbose"],
+    ];
+    let (mut app, out, err) = test_app("http://127.0.0.1:1");
+    app.look_path = Box::new(|_| panic!("must not resolve external programs"));
+    app.exec_fn = Box::new(|_, _, _| panic!("must not execute external programs"));
+    app.output_fn = Box::new(|_, _| panic!("must not run external programs"));
+    app.run_fn = Box::new(|_, _, _| panic!("must not run external programs"));
+    app.start_fn = Box::new(|_, _, _| panic!("must not start external programs"));
+    app.probe_fn = Some(Box::new(|_, _| panic!("must not probe external programs")));
+    for args in rejected {
+        out.reset();
+        err.reset();
+        assert_eq!(run_cli(&mut app, args), 2, "{args:?}: {}", err.string());
+        assert!(out.string().is_empty(), "{args:?}: {}", out.string());
+        assert!(err.string().contains("用法:"), "{args:?}: {}", err.string());
+        assert!(
+            !err.string().contains("verbose"),
+            "{args:?}: {}",
+            err.string()
+        );
+    }
+}
+
+#[test]
 fn help_completeness_covers_commands_aliases_options_and_env() {
     let (mut app, out, _) = test_app("http://127.0.0.1:1");
     assert_eq!(run_cli(&mut app, &["--help"]), 0);
@@ -501,7 +532,7 @@ fn help_completeness_covers_commands_aliases_options_and_env() {
         "neubox docker | dk",
         "neubox node <status|setup|pause|resume|db|sandbox|test|update|help>",
         "neubox version | -v | --version",
-        "neubox help | -h | --help [verbose|docker|node]",
+        "neubox help | -h | --help [docker|node]",
         "acquire、a、shell、join、j、release、r、status、st",
         "interactive_terminal_removed",
         "-- <命令及参数...>",
@@ -1898,7 +1929,7 @@ fn docker_run_errors_are_local_and_safe() {
     app.exec_fn = Box::new(|_, _, _| panic!("must not exec docker"));
     app.run_fn = Box::new(|_, _, _| panic!("must not run docker"));
     assert_eq!(run_cli(&mut app, &["docker", "exec", "train"]), 2);
-    for want in ["docker exec", "docker status", "neubox help verbose"] {
+    for want in ["docker exec", "docker status", "neubox help"] {
         assert!(err.string().contains(want), "missing {want}");
     }
 }

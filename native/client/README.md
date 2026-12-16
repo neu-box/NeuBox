@@ -13,7 +13,7 @@ Neu Box 的命令任务与设备沙盒客户端。Rust 命令行程序，
 ## 查看本机命令参考
 
 `neubox --help` 直接显示完整帮助，包含命令别名、参数组合、默认值、输出格式和示例。
-直接运行 `neubox`、`neubox help`、`neubox -h` 或旧的 `neubox help verbose` 也能读取这份说明。
+直接运行 `neubox`、`neubox help` 或 `neubox -h` 也能读取这份说明。
 只查本机维护命令时用 `neubox node --help`。这些帮助入口无需连接 Worker。
 
 自动化调用可以先运行以下只读命令。将 `--json` 放在子命令前，检查退出码后再解析标准输出。

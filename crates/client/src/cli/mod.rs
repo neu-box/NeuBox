@@ -191,7 +191,11 @@ impl<'a> App<'a> {
             self.print_help();
             return 0;
         }
-        if args.len() > 2 && (args[1] == "-h" || args[1] == "--help") {
+        if args.len() > 2
+            && args[0] != "docker"
+            && args[0] != "dk"
+            && (args[1] == "-h" || args[1] == "--help")
+        {
             self.print_help();
             return 0;
         }
@@ -202,20 +206,12 @@ impl<'a> App<'a> {
                     self.print_help();
                     return 0;
                 }
-                if args.len() == 3 && args[1] == "docker" && args[2] == "verbose" {
-                    self.print_verbose_help();
-                    return 0;
-                }
-                if args.len() == 2 && args[1] == "verbose" {
-                    self.print_verbose_help();
-                    return 0;
-                }
                 if args.len() == 2 && args[1] == "node" {
                     self.print_node_help();
                     return 0;
                 }
                 if args.len() != 1 {
-                    return self.usage_error("用法: neubox help [verbose]");
+                    return self.usage_error("用法: neubox help [docker|node]");
                 }
                 self.print_help();
                 0
