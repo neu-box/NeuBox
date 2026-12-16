@@ -174,11 +174,16 @@ Worker 保持在线且暂停，不会自动杀任务或继续升级。
 
 ## 使用 `neubox`
 
-`neubox` 直连 Worker，不经过 WebUI：
+`neubox` 直连 Worker。运行 `neubox --help` 可离线查看完整命令、参数、默认值和示例。
+脚本和 Agent 可以先读取本机帮助，再用 `neubox --json check` 检查目标 Worker。
 
 ```bash
-# 检查 Worker 和 API 兼容性
-neubox check
+neubox --help
+neubox --json check
+neubox --json devices
+
+# 列出当前用户运行中的前 10 条任务，省略 command 字段
+neubox --json tasks -u "$USER" --status running -k 10 --no-command
 
 # 本机节点维护（只管理运行命令的这台机器）
 sudo neubox node status

@@ -10,6 +10,22 @@ Neu Box 的命令任务与设备沙盒客户端。Rust 命令行程序，
 持卡工作统一使用 `submit`；面向终端的 `shell` / `acquire` / `join` / `status` /
 `release` 入口已经移除，不会再为终端或任意 PID 创建或加入沙盒。
 
+## 查看本机命令参考
+
+`neubox --help` 直接显示完整帮助，包含命令别名、参数组合、默认值、输出格式和示例。
+直接运行 `neubox`、`neubox help`、`neubox -h` 或旧的 `neubox help verbose` 也能读取这份说明。
+只查本机维护命令时用 `neubox node --help`。这些帮助入口无需连接 Worker。
+
+自动化调用可以先运行以下只读命令。将 `--json` 放在子命令前，检查退出码后再解析标准输出。
+
+```bash
+neubox --help
+neubox --json version
+neubox --json check
+neubox --json devices
+neubox --json tasks --user "$USER" --status running --topk 10 --no-command
+```
+
 ## 命令
 
 ```
@@ -30,7 +46,7 @@ neubox list --since 4h         自定义结束记录时间窗
 neubox list --sandboxes        只查看沙盒
 neubox tasks                   list 的别名
 neubox tasks -u USER --status running -k 10 --no-command
-                               按用户、状态和条数筛选；隐藏命令输出
+                               按用户、状态和条数筛选，省略 command 字段
 neubox tasks --command REGEX   按命令正则筛选
 neubox --json tasks --task-id ID --health
                                任务结果与日志末尾 1500 字节
@@ -39,7 +55,8 @@ neubox wait TASK_ID [ID...]    增量跟踪日志并等待任务结束
 neubox check                   检查 worker 可达性与 API 版本兼容性
 neubox node <action>           本机节点维护（只管理这台机器）
 neubox [--json] version        展示版本 + api_version + capabilities
-neubox help [node]             查看命令用法与容器生命周期说明
+neubox help                    完整命令参考与示例
+neubox help node               本机节点维护命令
 ```
 
 ## 本机节点维护：`neubox node`
@@ -55,19 +72,24 @@ neubox help [node]             查看命令用法与容器生命周期说明
 
 ```
 neubox node status                  组件路径、服务状态、维护模式、健康摘要
-neubox node setup [--timeout N]     配置 runtime 与 Docker、迁移数据库、启动 Worker
+neubox node setup [--timeout N] [--real-runc PATH] [--restart-docker]
+                                    配置 runtime 与 Docker、迁移数据库、启动 Worker
 neubox node pause [--timeout N]     排空任务、备份数据、清理设备后停服
 neubox node resume                  恢复仍在运行 Worker 的调度
-neubox node db <status|migrate|check|backup|restore> [选项]
+neubox node db <status|migrate|check>
+neubox node db backup [--output-dir DIR]
+neubox node db restore --input FILE [--output-dir DIR]
 neubox node sandbox <参数...>        native sandbox 管理命令
 neubox node test [验收参数...]   部署后实机验收套件
 neubox node update [--timeout N] [--skip-pause] <package.rpm|deb>
                                     暂停 → 安装或重装 → setup 并健康检查
 ```
 
-`--config PATH` 是全局选项，写在动作前或后都可以（默认
-`/etc/neu-box/worker.env`）；缺值会报用法错误且不执行任何动作。转发保留参数、
-环境、TTY、退出码和信号；用户看到的是 `neubox node ...`，不需要记内部路径。
+`node` 的 `--config PATH` 可写在动作前后。配置路径依次取显式参数、
+`NEU_BOX_CONFIG`、`/etc/neu-box/worker.env`。缺值会报用法错误且不执行任何动作。
+`setup --real-runc PATH` 指定实际的 runc 路径。`--restart-docker` 允许在需要时
+重启 Docker，可能中断现有容器。维护命令的 `--timeout` 以整数秒为单位。
+客户端转发维护命令时保留参数、环境、TTY、退出码和信号。
 
 实现方式：这些动作由 `neuboxd` 随包发布的隐藏维护模式
 （`neuboxd --config CFG __node_maintenance__ <action> ...`）执行。它是一次性短
@@ -119,7 +141,7 @@ Debian 后端；旧 `/opt` 部署没有包记录，会在停服前明确拒绝�
 
 | 选项 | 说明 |
 |---|---|
-| `--priority 1` | 高优先级：0=普通，1=赶论文；不抢占已运行任务 |
+| `--priority 1` | Worker 只接受普通优先级 `0`（默认）和高优先级 `1`。高优先级不会抢占已运行任务 |
 | `--timeout 30m` | 可选任务级执行时限（如 `30m`/`90s`）。到点是硬截止：强制杀死整个任务进程树和本任务容器，**未保存结果/检查点可能丢失**；请预留时间并主动保存检查点。排队时间不计入；省略不设用户时限，但仍受节点 `NEU_BOX_COMMAND_TIMEOUT` 上限和独立的持卡任务空闲回收策略（默认 900 秒连续低利用率）约束。显式有限时限可在资源窗口允许时让后续任务回填，但不保证启动顺序、不抢占、也不等于 `--priority 1`。 |
 | `--image IMAGE` | 使用 Worker 创建并登记的一次性容器 |
 | `--wait` | 提交后直接跟踪日志和退出状态；中断跟踪不取消任务 |
@@ -132,7 +154,9 @@ Debian 后端；旧 `/opt` 部署没有包记录，会在停服前明确拒绝�
 | `--command "..."` | 命令字符串；也可把命令及参数放在 `--` 后 |
 | `--script FILE|-` | 提交时读取脚本原文并保存快照；`-` 从标准输入读取；与 `--command` / `--` 互斥 |
 
-`--` 后的命令按参数数组提交，保留每个参数的边界。`--script` 保留脚本的换行、
+宿主机任务将 `--` 后的命令按参数数组提交，保留每个参数的边界。使用
+`--image` 直接提交容器任务时，客户端将参数转义后拼接为命令字符串。
+`--script` 保留脚本的换行、
 缩进、注释和 heredoc；修改本地脚本文件不会改变已经排队的任务。脚本里引用的
 其他文件仍须存在于执行节点，客户端只上传脚本本身。脚本按宿主机任务运行，
 由 Bash 解释（首行 shebang 不切换解释器），执行时 stdin 是 `/dev/null`；
@@ -214,11 +238,17 @@ Worker 查询失败显示 `unknown`。设备列表是授权记录，不代表驱
 `--all` 显示 Worker 返回的全部最近记录，`--sandboxes` 只显示沙盒。
 
 `--task-id`（别名 `--hash`）可重复指定。`--status`、`--user`（`-u`）和
-`--command REGEX` 用于筛选，`--topk`（`-k`）限制筛选后的条数；显式
-`--status` 也会纳入时间窗内的终态记录。`--no-command` 在文本和 JSON 列表中
-隐藏任务命令，筛选始终按完整命令进行。`--health` 显示任务结果和日志末尾
-1500 字节，只查询任务条目 —— acquire 会话没有结果和日志接口，不会被当作
-任务 ID 请求 `/tasks/<id>`。
+`--command REGEX` 用于筛选，`--topk`（`-k`）限制筛选后的条数。
+显式 `--status` 也会纳入时间窗内的终态记录。客户端先执行 `--topk`，
+再追加未关联到可见任务的沙盒，因此最终行数可能多于指定数量。
+`--color` 和 `--no-color` 控制文本颜色。
+
+**`--no-command` 只影响列表展示。** 它省略文本中的命令行和 JSON 队列条目的
+`command` 字段。正则仍按完整命令匹配，JSON 中的 `script` 或 `command_argv`
+可能保留原文，日志也可能包含命令。转发给其他人或外部服务前，请只选取需要的字段。
+
+`--health` 显示任务结果与日志末尾 1500 字节，跳过历史 acquire 会话。
+与 `--task-id` 或 `--hash` 同用时直接按指定 ID 查询，跳过队列筛选、时间窗和条数限制。
 
 `result` 返回调用时的状态与完整日志快照。长任务应使用：
 
@@ -231,7 +261,7 @@ neubox --json wait TASK_ID OTHER_TASK_ID --timeout 10m
 
 `wait` 使用日志接口的字节 offset 只读取新增部分，同时轮询任务状态；进入终态后
 再拉取一次剩余日志。日志写到 stdout，状态变化写到 stderr，任务 `completed`
-退出 0，`failed` 退出 1，`cancelled` 退出 130。中断或本地超时只停止跟踪，
+退出 0，`failed` 或单任务文本跟踪超时退出 1，`cancelled` 退出 130。中断或本地超时只停止跟踪，
 不会取消远端任务。
 
 指定多个任务 ID 或使用 `--json` 时，`wait` 会在状态、结果或日志末尾 1500 字节
@@ -239,7 +269,9 @@ neubox --json wait TASK_ID OTHER_TASK_ID --timeout 10m
 任一任务失败时退出 1，监控超时退出 124。轮询间隔默认为 2 秒，`--timeout 0`
 表示不限时。
 
-`submit` 默认返回任务 ID；`submit --wait` 会在提交后直接执行同样的增量跟踪。
+`submit` 默认返回任务 ID。`submit --wait` 会在提交后直接执行增量跟踪，不能与
+`--json` 合用。自动化程序可以先用 `neubox --json submit` 取得 `task_id`，
+再用 `neubox --json wait TASK_ID` 逐行读取状态快照。
 `--timeout` 是任务执行时限，与 `wait --timeout`（只限制本地跟踪等待）不是同一个
 参数；任务超时后 `result` 显示 `timed_out=true`、退出码 124。
 Host 任务会从提交时的工作目录启动，不会自动复制提交终端的所有环境变量；

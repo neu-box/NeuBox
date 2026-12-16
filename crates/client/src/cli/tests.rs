@@ -428,44 +428,46 @@ fn help_and_version_contracts() {
         "neubox submit --wait --device-num 2 --script - <<'SH'\nset -e\n",
         "\ndocker exec dev python /workspace/train.py\nSH\n",
         "neubox docker restart train-1",
-        "\n    neubox docker status",
+        "\n        neubox docker status",
         "neubox help verbose",
-    ] {
-        assert!(main_help.contains(expected), "missing {expected}");
-    }
-    assert!(!main_help.contains("annotation"));
-    assert!(!main_help.contains("NEU_BOX_URL"));
-
-    out.reset();
-    assert_eq!(run_cli(&mut app, &["help", "verbose"]), 0);
-    let verbose = out.string();
-    for expected in [
         "priority 1",
         "--timeout DURATION",
         "NEU_BOX_URL",
         "任务不会自动接管运行中容器",
-        "完整示例: neubox help",
         "硬截止",
         "900 秒",
     ] {
-        assert!(verbose.contains(expected), "missing {expected}");
+        assert!(main_help.contains(expected), "missing {expected}");
     }
-    for args in [
-        vec!["docker", "help"],
-        vec!["help", "docker"],
-        vec!["docker", "--help"],
+    for forbidden in [
+        "sandbox_cgroup",
+        "__node_maintenance__",
+        "NEU_BOX_NODE_ACTION",
     ] {
-        out.reset();
-        assert_eq!(run_cli(&mut app, &args), 0);
-        assert_eq!(out.string(), main_help);
+        assert!(
+            !main_help.contains(forbidden),
+            "internal detail {forbidden}"
+        );
     }
-    for args in [
-        vec!["docker", "help", "verbose"],
-        vec!["help", "docker", "verbose"],
-    ] {
+
+    let routes: &[&[&str]] = &[
+        &[],
+        &["help"],
+        &["-h"],
+        &["--help"],
+        &["help", "verbose"],
+        &["docker", "help"],
+        &["help", "docker"],
+        &["docker", "--help"],
+        &["docker", "help", "verbose"],
+        &["help", "docker", "verbose"],
+    ];
+    for args in routes {
         out.reset();
-        assert_eq!(run_cli(&mut app, &args), 0);
-        assert_eq!(out.string(), verbose);
+        err.reset();
+        assert_eq!(run_cli(&mut app, args), 0, "{args:?}");
+        assert!(err.string().is_empty(), "{args:?}: {}", err.string());
+        assert_eq!(out.string(), main_help, "route {args:?} differs");
     }
 
     out.reset();
@@ -480,6 +482,214 @@ fn help_and_version_contracts() {
             .iter()
             .any(|item| item == "node-local-maintenance")
     );
+}
+
+#[test]
+fn help_completeness_covers_commands_aliases_options_and_env() {
+    let (mut app, out, _) = test_app("http://127.0.0.1:1");
+    assert_eq!(run_cli(&mut app, &["--help"]), 0);
+    let help = out.string();
+    for expected in [
+        "neubox submit | sub",
+        "neubox list | ls",
+        "neubox tasks | t",
+        "neubox result | res | log | l",
+        "neubox wait | w",
+        "neubox cancel | c",
+        "neubox devices | dv",
+        "neubox check | ck",
+        "neubox docker | dk",
+        "neubox node <status|setup|pause|resume|db|sandbox|test|update|help>",
+        "neubox version | -v | --version",
+        "neubox help | -h | --help [verbose|docker|node]",
+        "acquire、a、shell、join、j、release、r、status、st",
+        "interactive_terminal_removed",
+        "-- <命令及参数...>",
+        "--command",
+        "--script FILE|-",
+        "--image IMAGE",
+        "--workdir PATH",
+        "--container-user USER",
+        "--project",
+        "--mount SRC:DST[:ro|rw]",
+        "--output HOST[:DST]",
+        "--device ID",
+        "--devices ID1,ID2,...",
+        "--device-num N",
+        "--cpu N",
+        "--mem N",
+        "--priority N",
+        "--env KEY[=VALUE]",
+        "--wait",
+        "--timeout DURATION",
+        "--history",
+        "--since DURATION",
+        "--all",
+        "--sandboxes",
+        "--task-id ID",
+        "--hash ID",
+        "--status STATUS",
+        "--user USER",
+        "-u USER",
+        "--command REGEX",
+        "--topk N | -k N",
+        "--no-command",
+        "--color | --no-color",
+        "--health",
+        "--interval DURATION",
+        "--kind task|acquire",
+        "--json",
+        "neubox docker run <docker run 参数...>",
+        "-a、--attach",
+        "--detach-keys",
+        "--checkpoint",
+        "--checkpoint-dir",
+        "neubox docker exec",
+        "neubox docker status",
+        "neubox docker restart",
+        "--config PATH 或 --config=PATH",
+        "--real-runc PATH",
+        "--restart-docker",
+        "--output-dir DIR",
+        "--input FILE",
+        "--skip-pause",
+        "--managed-majors LIST",
+        "--shared-devices LIST",
+        "--protected-devices LIST",
+        "--device-major MAJOR",
+        "bind-container",
+        "unbind-container",
+        "--deployment-url URL",
+        "--deployment-user USER",
+        "--deployment-config PATH",
+        "--deployment-manifest PATH",
+        "--deployment-service UNIT",
+        "--deployment-neubox",
+        "--deployment-ctl PATH",
+        "--task-timeout SECONDS",
+        "--reaper-timeout SECONDS",
+        "--collect-only",
+        "-k EXPR",
+        "-q、--quiet",
+        "-v、--verbose",
+        "--junit-xml PATH",
+        "--junitxml PATH",
+        "--self-check",
+        "NEU_BOX_URL",
+        "NEU_BOX_USER",
+        "NO_COLOR",
+        "TERM",
+        "PATH",
+        "NEU_BOX_CONFIG",
+        "NEU_BOX_BACKUP_DIR",
+        "NEU_BOX_COMMAND_TIMEOUT",
+        "NEU_BOX_PORT",
+        "硬截止",
+        "900 秒",
+        "未保存的结果或检查点可能丢失",
+        "现有工作会中断",
+        "低利用率",
+    ] {
+        assert!(help.contains(expected), "missing {expected}");
+    }
+    assert!(help.contains("不会根据 NEU_BOX_URL"));
+    assert!(!help.contains("yuxd"));
+    assert!(!help.contains("sandbox_cgroup"));
+}
+
+#[test]
+fn help_documents_acceptance_clarifications() {
+    let (mut app, out, _) = test_app("http://127.0.0.1:1");
+    assert_eq!(run_cli(&mut app, &["--help"]), 0);
+    let help = out.string();
+    for expected in [
+        "不是脱敏",
+        "script、command_argv 等字段仍可能包含原始脚本",
+        "日志中也可能出现原始命令或参数",
+        "发生在未关联沙盒追加到列表",
+        "带 --health 且显式给出 --task-id 或 --hash 时不会读取任务队列",
+        "JSON 输出是任务健康行的紧凑数组",
+        "每次变化输出一行紧凑 JSON 数组",
+        "只接受 0 或 1，默认 0",
+        "600 秒预热期",
+        "900 秒利用率都不超过 1%",
+        "即使 CPU 很忙",
+        "不论 result.returncode",
+        "本地 --timeout 超时退出 1",
+        "completed 但返回码非 0 时退出 1",
+        "--script FILE|-",
+        "宿主机任务以 argv 形式提交命令并保留参数边界",
+        "按 shell 风格转义后合并成一个",
+        "不校验 role 或 schema_version",
+        "docker run 会把容器命令的标准输出与标准错误直接转发到当前终端",
+        "不能当作单一干净的 JSON 文档",
+        "neubox docker | dk <run|start|restart|status|help>",
+        "docker exec 是明确拒绝的入口",
+        "一直等待现有工作结束",
+        "不会强制杀死正在运行的任务",
+        "排队中的任务会保留",
+        "可能停止或重启 Worker 或容器",
+        "不要假定 Worker 一定处于运行或暂停状态",
+        "--restart-docker 请求 setup 在需要时重启 Docker",
+        "应在维护窗口使用",
+    ] {
+        assert!(help.contains(expected), "missing {expected}");
+    }
+    for forbidden in [
+        "--script FILE|-|...",
+        "neubox docker | dk <run|start|restart|status|exec|help>",
+        "只支持 run、start、restart、status、exec 和 help",
+        "只有未加任何筛选、没有隐藏条目且未使用",
+        "调度优先级，N 必须是非负整数",
+        "任务 completed 且返回码为 0 时退出 0",
+        "安装或 setup 失败时 Worker 保持暂停",
+        "\n    special\n",
+        "\n        neubox node setup\n",
+        "\n        neubox node pause\n",
+        "\n        neubox node resume\n",
+        "\n        neubox node update /path/to/neubox.rpm\n",
+    ] {
+        assert!(!help.contains(forbidden), "stale help: {forbidden}");
+    }
+}
+
+#[test]
+fn protected_command_passthrough_after_double_dash() {
+    let received: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(Vec::new()));
+    let captured = Arc::clone(&received);
+    let server = MockServer::start(move |request| {
+        assert_eq!(request.method, "POST");
+        assert_eq!(request.path, "/tasks");
+        captured.lock().unwrap().push(request.json());
+        MockResponse::json(202, json!({"task_id": "passthrough1"}))
+    });
+    let (mut app, out, err) = test_app(server.url());
+    let command = strings(&[
+        "neubox",
+        "docker",
+        "run",
+        "--rm",
+        "--help",
+        "--json",
+        "--no-command",
+        "--timeout",
+        "30m",
+        "training:latest",
+        "python",
+        "train.py",
+        "--",
+        "--help",
+    ]);
+    let mut args = strings(&["submit", "--device-num", "2", "--"]);
+    args.extend(command.clone());
+    assert_eq!(app.run(&args), 0, "{}", err.string());
+    let payload = received.lock().unwrap()[0].clone();
+    assert_eq!(payload["command_argv"], json!(command));
+    assert!(payload.get("command").is_none());
+    assert!(payload.get("script").is_none());
+    assert!(out.string().contains("passthrough1"));
+    assert!(!out.string().contains("完整参考"));
+    assert!(!out.string().contains("运行模型与安全边界"));
 }
 
 #[test]
@@ -2269,13 +2479,46 @@ fn node_help_contracts() {
     let (mut app, out, err) = node_app(&fake, &[]);
     assert_eq!(run_cli(&mut app, &["node"]), 0, "{}", err.string());
     for expected in [
-        "neubox node — 本机节点维护",
+        "neubox node — 本机节点维护完整参考",
         "只作用于运行命令的这台机器",
+        "不会根据 NEU_BOX_URL",
         "neubox node update",
-        "--config PATH",
+        "--config PATH 或 --config=PATH",
+        "--real-runc PATH",
+        "--restart-docker",
+        "--output-dir DIR",
+        "restore --input FILE",
+        "--skip-pause",
+        "--managed-majors LIST",
+        "--shared-devices LIST",
+        "--protected-devices LIST",
+        "--device-major MAJOR",
+        "bind-container",
+        "unbind-container",
+        "--deployment-url URL",
+        "--deployment-user USER",
+        "--deployment-config PATH",
+        "--deployment-manifest PATH",
+        "--deployment-service UNIT",
+        "--deployment-neubox",
+        "--deployment-ctl PATH",
+        "--task-timeout SECONDS",
+        "--reaper-timeout SECONDS",
+        "--collect-only",
+        "-k EXPR",
+        "-q、--quiet",
+        "-v、--verbose",
+        "--junit-xml PATH",
+        "--junitxml PATH",
+        "--self-check",
+        "NEU_BOX_CONFIG",
+        "NEU_BOX_BACKUP_DIR",
+        "NEU_BOX_PORT",
     ] {
         assert!(out.string().contains(expected), "missing {expected}");
     }
+    assert!(!out.string().contains("__node_maintenance__"));
+    assert!(!out.string().contains("NEU_BOX_NODE_ACTION"));
     for args in [
         vec!["node", "--help"],
         vec!["node", "-h"],
@@ -2284,7 +2527,7 @@ fn node_help_contracts() {
     ] {
         let (mut app, out, err) = node_app(&fake, &[]);
         assert_eq!(run_cli(&mut app, &args), 0, "{args:?}: {}", err.string());
-        assert!(out.string().contains("neubox node — 本机节点维护"));
+        assert!(out.string().contains("neubox node — 本机节点维护完整参考"));
         assert!(!out.string().contains("终端沙盒:"));
     }
     let (mut app, out, _) = test_app("http://127.0.0.1:1");
