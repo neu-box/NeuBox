@@ -1,0 +1,16 @@
+[package]
+name = "neubox-integration"
+version.workspace = true
+edition.workspace = true
+publish = false
+
+[features]
+default = ["bundled-sqlite"]
+bundled-sqlite = ["rusqlite/bundled"]
+
+[dependencies]
+libc.workspace = true
+rusqlite.workspace = true
+serde_json.workspace = true
+tempfile.workspace = true
+wait-timeout.workspace = true

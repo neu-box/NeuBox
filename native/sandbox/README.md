@@ -1,6 +1,6 @@
 # 沙盒
 
-[用户态程序](../../rust/sandbox)使用 Rust 调用 libbpf 和 cgroup v2。
+[用户态程序](../../crates/sandbox)使用 Rust 调用 libbpf 和 cgroup v2。
 本目录保留 eBPF C 程序、共享策略头文件和无需 root 的策略测试。
 
 ```bash

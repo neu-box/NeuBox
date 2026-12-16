@@ -43,7 +43,7 @@ sudo neubox node update ./neubox-<profile>-latest.<arch>.rpm
 随包的 `gpu_info.sh` / `npu_info.sh` 是薄包装；默认调用
 `/usr/libexec/neu-box/neu-box-telemetry`。需要在不重启旧 Worker、不改数据库/
 配置/BPF 的情况下切换采集器时，使用仓库维护的
-`deploy/hot_replace_telemetry.py`（自包含、兼容 Python 3.8+）：
+`neubox-hot-replace-telemetry`。先执行 `cargo build --release --locked -p neubox-admin`。
 
 ```bash
 # 1) 先把新采集器按内容/版本安装为
@@ -51,16 +51,16 @@ sudo neubox node update ./neubox-<profile>-latest.<arch>.rpm
 # 2) 备份旧包装脚本和旧 unversioned 二进制
 # 3) 原子替换 /usr/share/neu-box/info/{gpu_info,npu_info}.sh，
 #    让薄包装直接 exec 该 versioned 采集器
-sudo python3 deploy/hot_replace_telemetry.py apply \
+sudo ./target/release/neubox-hot-replace-telemetry apply \
     --collector ./neu-box-telemetry --version <version>
 # 回滚：原子恢复旧包装脚本/旧二进制（新 versioned 文件保留）
-sudo python3 deploy/hot_replace_telemetry.py rollback --backup-id <id>
+sudo ./target/release/neubox-hot-replace-telemetry rollback --backup-id <id>
 ```
 
 工具在写入任何目标路径前会校验候选采集器是匹配本机架构的 ELF 并通过有界
 `--self-check`；包装脚本用 shell 单引号字面量固定采集器路径（避免路径中的 shell
 展开）。工具只操作上述版本化采集器和包装脚本，不执行
-`systemctl`/`docker`/BPF/数据库动作，也不依赖新安装的 Worker Python 模块。测试/演练应使用 `--root <临时根>`
+`systemctl`/`docker`/BPF/数据库动作。测试/演练应使用 `--root <临时根>`
 并只对临时根执行；真实安装/切换属于维护窗口的外部操作。旧版本 Worker 下一次
 调用现有脚本路径即可用上新采集器，输出协议保持向后兼容。
 
@@ -283,9 +283,9 @@ docker info --format '{{.DefaultRuntime}}'   # 期望 neu-box-runtime
 
 构建机需要 Linux，架构通常与目标机一致。依赖如下：
 
-发布构建不依赖宿主机的 Python/libbpf 版本：固定输入在
+发布构建不依赖宿主机的 libbpf 版本：固定输入在
 `deploy/container/versions.lock.json`，构建在 glibc 2.31 的 bullseye 容器中
-执行。构建机需要 Docker、标准的 `python3` 和[原生 Rust 工具链](build.md#固定输入与离线材料)。
+执行。构建机需要 Docker 和[原生 Rust 工具链](build.md#固定输入与离线材料)。
 运行节点无需安装 Rust。
 
 ```bash
@@ -299,12 +299,12 @@ deploy/container/build_portable.sh --offline --format rpm --profile ascend
 ```
 
 材料缓存在 `build/portable-cache`（Git 忽略）。离线机器先执行
-`python3 deploy/container/portable_inputs.py import --bundle <bundle.tar>`；
+`deploy/container/build_portable.sh --offline --import-bundle <bundle.tar>`；
 导出用同文件的 `export`。`--prepare` 是唯一可能访问网络/代理的步骤，打包
-运行不继承代理，也不会执行 `docker build`/`apt`/`pip`。完整基线、私有运行库
+运行不继承代理，也不会执行 `docker build` 或 `apt`。完整基线、私有运行库
 与离线材料说明见[构建与可移植发布](build.md)。
 
-直接在开发机构建（`uv run --frozen --group build deploy/build_release.py`）
+直接在开发机构建（`deploy/build_release.sh`）
 只适合结构验证。默认 `--target-glibc 2.31` 会扫描全部打包 ELF，高于基线的
 GLIBC/GLIBCXX 会拒绝；开发降级需显式 `--allow-incompatible-glibc`，产物带
 `.unportable` 且不能发布。直接构建需要 GNU Make、C++17 编译器、支持 BPF
@@ -330,17 +330,16 @@ glibc 基线和私有 soname 固化进宏，可以脱离 `--define` 直接 `rpmb
 | RPM `Version` | `Cargo.toml` 的 `workspace.package.version` | 低频信息，包格式要求 |
 | RPM `Release` | 默认自动生成的 UTC 构建标识 | 区分同版本的多次构建 |
 | `API_VERSION` | `Cargo.toml` 的 `workspace.metadata.neubox.api_version` | **真实兼容性依据**：HTTP 协议版本 |
-| schema version | `src/neu_box/migrations/` 的最大编号 | **真实兼容性依据**：数据库结构 |
+| schema version | `crates/control/migrations/` 的最大编号 | **真实兼容性依据**：数据库结构 |
 
 `Release` 默认形如 `20250304T050607Z.1a2b3c4d`：精确到秒再加 8 位十六进制随机后缀，同一构建链只
-生成一次并透传给 RPM 打包。两个构建入口（`deploy/build_release.py` 与
-`deploy/rpm/build_rpm.py`）行为一致，都不需要人工改号；需要复现某次构建时用
+生成一次并传给打包器。构建时无需人工改号。需要复现某次构建时用
 `--release <值>` 显式指定。
 
 Worker、客户端与 RPM 的业务版本字符串**可以不同**，构建、启动和验收都不会因此
 拒绝工作：打包时会把三者实际值写进 `/usr/share/neu-box/manifest.json` 供排错，
 真正的检查只有角色、API 版本、schema、架构、原生 ABI、所需能力与二进制来源。
-`build_rpm.py` 会用只读自检探测**实际待打包的 Worker**（`__node_maintenance__
+`neubox-build` 会用只读自检探测**实际待打包的 Worker**（`__node_maintenance__
 self-check --json`）来确认角色、API、schema 与维护模式，而不是只看退出码。
 
 构建完成后检查产物：
@@ -361,7 +360,7 @@ rpm -qpR dist/rpm/neubox-<profile>-latest.<arch>.rpm
 构建产物本地自检：
 
 ```bash
-build/release/pyinstaller-dist/neu-box-deployment-tests/neu-box-deployment-tests --self-check
+build/release/cargo/release/neu-box-deployment-tests --self-check
 ```
 
 ## 程序的运行时组织
@@ -411,7 +410,7 @@ map 或实际策略（受管 major 清单、共享设备清单、宿主 mount/us
 `db`/`sandbox`/`test` 这些公开子命令。同一份程序另有一个隐藏的、一次性的维护
 模式（`__node_maintenance__`），只由本机 `neubox node ...` 调用：它是独立短进程，
 不启动后台服务，也不产生任何远程管理员 API。服务与本机维护共用同一个 Rust 可执行文件。
-部署验收套件仍是独立的 PyInstaller 产物。
+实机验收程序由 Rust 单独编译，安装在 `/usr/libexec/neu-box/tests/`。
 
 所有 `neubox node ...` 动作只管理**运行命令的这台机器**：它们不读 `NEU_BOX_URL`，
 `node status` 的健康检查只连本机 `worker.env` 里的端口。需要 root 的动作请按命令

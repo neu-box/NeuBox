@@ -50,12 +50,8 @@ Requires:       glibc >= %{neu_box_glibc_baseline}
 Provides:       neuboxd = %{version}-%{release}
 Obsoletes:      neuboxd < %{version}-%{release}
 
-# PyInstaller resolves libraries below _internal itself. Do not advertise those
-# private copies as system capabilities or turn their internal edges into host
-# dependencies. Keep automatic discovery enabled for the top-level bootloaders,
-# native sandbox, and the rest of the package.
-%global __provides_exclude_from ^%{_libexecdir}/neu-box/(lib/|(neuboxd|tests)/_internal/).*\\.so.*$
-%global __requires_exclude_from ^%{_libexecdir}/neu-box/(neuboxd|tests)/_internal/.*$
+# Package-private libraries never provide system-wide capabilities.
+%global __provides_exclude_from ^%{_libexecdir}/neu-box/lib/.*\\.so.*$
 # 私有目录里的库已经随包发布。自动依赖生成会为它们写 Requires，自动 Provides
 # 也会把 soname 声明成系统级能力；两者都必须压掉，否则老目标机仍然会被包管理
 # 器判定为缺依赖，或者被错误地当成 libelf/libstdc++ 的提供者。

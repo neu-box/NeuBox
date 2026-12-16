@@ -117,13 +117,9 @@ Worker 默认监听 `0.0.0.0:59075`，运维入口是 `neubox node`；
 设置 `default-runtime` 和 `runtimes.neu-box-runtime.path`。非交互环境默认暂缓重启，
 可用 `sudo neubox node setup --restart-docker` 自动完成。详见 [部署手册](docs/deployment.md)。
 
-`setup` 通过后跑 `neubox node test` 做验收：套件随 RPM 安装在
-`/usr/libexec/neu-box/tests/`，是一个自带 pytest 的 PyInstaller 产物（部署机不需要
-Python），打真实 HTTP API、真实任务、真实设备、真实容器，最后几条用例还会按维护
-流程停/起 Worker（给 MainPID 发 SIGTERM、再用 `setup` 拉起）。
-它包含 CLI `submit --script` 工作流。普通容器用例使用本机已有镜像；没有 Docker
-或本机没有镜像时跳过容器用例。Worker 不通、没有空闲卡、卡数不够或已安装
-Docker 的 `default-runtime` 配置错误时会失败并说明原因。普通命令任务不能使用
+`setup` 完成后，可以在维护窗口运行 `sudo neubox node test`。
+验收程序随安装包放在 `/usr/libexec/neu-box/tests/`。它向 Worker 提交真实任务，
+会使用设备，也可能启动容器或重启服务。普通命令任务不能使用
 root/UID0 账户；通过 `sudo` 运行验收时默认使用 `SUDO_USER` 对应的非 root 用户，
 从纯 root shell 运行或没有 `SUDO_USER` 时用 `--user <非root用户>` 指定。要在
 维护窗口运行，参数见 `neubox node test --help`。详见
@@ -287,7 +283,7 @@ Worker、客户端与 RPM 的展示版本可以不同。部署前用 `neubox che
 版本/SHA256，材料缓存默认在 `build/portable-cache`（Git 忽略）：
 
 ```bash
-git clone --recurse-submodules https://github.com/neu-box/NeuBox.git
+git clone https://github.com/neu-box/NeuBox.git
 cd NeuBox
 
 # 仅首次需要联网：拉取固定版本输入与基础镜像，并构建 builder 镜像
@@ -299,13 +295,13 @@ deploy/container/build_portable.sh --offline --format deb --profile ascend
 ```
 
 容器内的打包运行默认 `--network none`，不安装宿主机依赖。离线机器用
-`python3 deploy/container/portable_inputs.py import --bundle <bundle.tar>`
-导入材料与 builder 镜像；导出见同一命令的 `export`。完整说明（静态
+`deploy/container/build_portable.sh --offline --import-bundle <bundle.tar>`
+导入材料与 builder 镜像；导出用 `--export-bundle`。完整说明（静态
 libbpf、私有运行库、离线材料、开发用降级开关）见
 [构建与可移植发布](docs/build.md)。
 
 不经过容器、直接在开发机构建只适合结构验证：默认 `--target-glibc 2.31`
-会扫描**每一个**打包 ELF（含 PyInstaller 的 libpython、内部扩展和间接依赖），
+会扫描**每一个**打包 ELF（含所有私有库），
 高于基线的 GLIBC/GLIBCXX 要求会拒绝构建。确需本机开发包时显式使用
 `--allow-incompatible-glibc`，产物会带 `.unportable` 标记且不更新 `latest`
 别名，不能作为发布包。
@@ -315,29 +311,19 @@ Clang、`pkg-config`、libbpf 1.0+ 开发包（仅构建期），以及提供 `r
 的 binutils，详见
 [部署与升级手册](docs/deployment.md#构建打包)。
 
-实机验收套件在 `tests/deployment/`：pytest 写的，覆盖
-基本盘、单卡、多卡、调度、容器、client、脚本提交、收尸和停机
-维护。执行顺序是不碰卡的在前，会停/起 Worker 的维护组独占最后。各组使用 fixture
-检查前置条件；缺少可选 Docker 时跳过容器用例，核心前置缺失时报错。它被打成 PyInstaller onedir 产物随 RPM/DEB
-安装到 `/usr/libexec/neu-box/tests/`，对已部署的 Worker 用
-`neubox node test` 运行。它会创建真实任务、占用设备、起真实容器，还会重启
-Worker，应在维护窗口运行；以 root 运行时默认取 `SUDO_USER` 作为普通任务执行
-账户，没有可用 `SUDO_USER` 时用 `--user` 显式指定非 root 用户。
-
-开发机上这套用例默认**不参与** `pytest tests/`（它需要一台部署好的机器）；要跑
-就显式走入口：
-
-```bash
-uv run --frozen python tests/deployment/run.py --url http://127.0.0.1:59075
-```
+本地回归使用 `cargo test --workspace --locked --offline`，先用
+`cargo build --workspace --bins --locked --offline` 构建调试版程序。
+实机验收程序单独运行，详见[测试说明](docs/testing.md)。
 
 ## 仓库结构
 
 ```text
-rust/                 Worker、客户端、调度、沙盒、采集器和 OCI 组件
-src/neu_box/          SQL 迁移和设备采集入口
+crates/               Worker、客户端、调度、沙盒、采集器和 OCI 组件
+crates/control/migrations/  随 Worker 编译的 SQL 迁移
+tools/                发布构建、离线材料、运维和验收工具
+deploy/info/          GPU、NPU 采集入口
 native/sandbox/bpf/   eBPF C 设备访问策略
-tests/                真实二进制集成测试、兼容性参考与节点验收
+tools/integration/    客户端、Worker 和 hook 集成测试
 deploy/               RPM/DEB 构建、配置和 systemd unit
 docs/                 API、部署、配置、测试与数据库迁移文档
 thirds/webui/         WebUI submodule
@@ -363,7 +349,7 @@ thirds/webui/         WebUI submodule
 
 - 客户端和 Worker 从根目录 `Cargo.toml` 的 `workspace.package.version` 读取展示版本
 - `API_VERSION` 与数据库 schema 版本是真正的兼容性依据
-- 构建入口为 `deploy/build_release.py --format rpm|deb`（缺省 rpm）；产物分别写入
+- 构建入口为 `deploy/build_release.sh --format rpm|deb`（缺省 rpm）；产物分别写入
   `dist/rpm/` 或 `dist/deb/`
 - Release/revision 默认自动生成 UTC 构建标识，无需手工改号；`--release` 用于复现
 - 产物包含带构建号的包和一份稳定别名（RPM 为

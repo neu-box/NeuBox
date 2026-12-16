@@ -1,0 +1,15 @@
+[package]
+name = "neubox-build"
+version.workspace = true
+edition.workspace = true
+publish = false
+
+[dependencies]
+anyhow.workspace = true
+neubox-portable = { path = "../portable" }
+neubox-sqlite-gate = { path = "../gate" }
+regex.workspace = true
+serde_json.workspace = true
+tempfile.workspace = true
+time.workspace = true
+uuid.workspace = true

@@ -96,11 +96,6 @@ fi
 SQLITE_PREFIX=${NEUBOX_SQLITE_PREFIX:-$SCRATCH/neubox-sqlite}
 PINNED_SQLITE_VERSION=${NEU_BOX_SQLITE_VERSION:-}
 if [ -z "$PINNED_SQLITE_VERSION" ]; then
-    PINNED_SQLITE_VERSION=$(python3 -c \
-        'import json, sys; print(json.load(open(sys.argv[1]))["sqlite"]["version"])' \
-        "$ROOT/deploy/container/versions.lock.json")
-fi
-if [ -z "$PINNED_SQLITE_VERSION" ]; then
     echo "cannot determine the lock-pinned SQLite version" >&2
     exit 2
 fi
@@ -229,7 +224,7 @@ esac
 NEU_BOX_SQLITE_VERSION="$PINNED_SQLITE_VERSION"
 export NEU_BOX_SQLITE_VERSION
 export NEU_BOX_SQLITE_PREFIX="$SQLITE_PREFIX"
-# The build interpreter (and PyInstaller's analysis/linking subprocesses) must
+# The release build and the packaged Worker must
 # select this private copy, never bullseye's system 3.34.1.  This variable is
 # confined to the builder container.
 export LD_LIBRARY_PATH="$SQLITE_PREFIX/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
@@ -237,14 +232,14 @@ set -- --sqlite-version "$NEU_BOX_SQLITE_VERSION" \
     --library-search-dir "$SQLITE_PREFIX/lib" "$@"
 
 if [ "${NEUBOX_ALLOW_DYNAMIC_LIBBPF:-0}" = "1" ]; then
-    exec python3 "$ROOT/deploy/build_release.py" "$@"
+    exec "$ROOT/deploy/build_release.sh" "$@"
 fi
 if [ -d "$UAPI/linux" ]; then
-    exec python3 "$ROOT/deploy/build_release.py" \
+    exec "$ROOT/deploy/build_release.sh" \
         --libbpf static \
         --libbpf-static-lib "$PREFIX/lib/libbpf.a" \
         --libbpf-uapi-dir "$UAPI" "$@"
 fi
-exec python3 "$ROOT/deploy/build_release.py" \
+exec "$ROOT/deploy/build_release.sh" \
     --libbpf static \
     --libbpf-static-lib "$PREFIX/lib/libbpf.a" "$@"

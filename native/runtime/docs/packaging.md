@@ -3,7 +3,7 @@
 面向改这个仓库的人。装机步骤在 [`../README.md`](../README.md)，运行时行为契约在
 [`runtime-hook.md`](runtime-hook.md)。
 
-正式发布只使用仓库根目录的 `deploy/build_release.py`，产物是包含 Worker、client、
+正式发布只使用仓库根目录的 `deploy/build_release.sh`，产物是包含 Worker、client、
 runtime 的单个 `neubox` RPM。
 
 ## 构建与测试
@@ -13,7 +13,8 @@ runtime 的单个 `neubox` RPM。
 ```bash
 cargo build --locked -p neubox-runtime --bins --release
 cargo test --locked -p neubox-runtime
-NEU_BOX_HOOK_BIN="$PWD/target/release/neu-box-hook" uv run --frozen pytest -q tests/integration/test_runtime_hook_binary.py
+cargo build --workspace --bins --locked
+cargo test --locked -p neubox-integration
 ```
 
 ## 打包
@@ -21,7 +22,7 @@ NEU_BOX_HOOK_BIN="$PWD/target/release/neu-box-hook" uv run --frozen pytest -q te
 正式发布从仓库根运行：
 
 ```bash
-uv run --frozen --group build deploy/build_release.py
+deploy/build_release.sh
 ```
 
 它构建一个 `neubox` RPM，其中包含 Worker、client、OCI wrapper、登记 hook
@@ -71,10 +72,7 @@ Container Toolkit；仅在该节点需要 GPU 容器时由管理员配置。
 - `%preun`：最终卸载时，如果 daemon.json 还指着 neu-box-runtime 就拒绝 `rpm -e`；
   Worker 仍在运行也拒绝卸载，要求先用 `neubox node pause`。
 - `%pre`：Worker 服务运行中、或仍有 `__node_maintenance__` 维护子进程时拒绝升级。
-  替换 PyInstaller onedir 时不能有旧 Python 进程还在延迟加载模块；日常升级由
-  `neubox node update` 保证"暂停子进程退出后才装包"的顺序。
+  日常升级由 `neubox node update` 等待维护子进程退出后再装包。
 
-`neubox node ...` 的实现在 `neuboxd` 的隐藏维护模式里（随同一个 onedir 打包），
-所以**服务与维护共用一份 Python 运行时**：取消了原来独立的 ctl 运行时，包内没有
-`neuboxctl` 程序和私有 `bin/` 软链。部署验收套件仍是独立的 PyInstaller 产物，自带
-一份运行时（部署机因此不需要装 Python），这一份另计。
+`neuboxd` 同时提供服务入口和本机维护模式。`neubox node test` 会启动
+随包安装的独立验收程序 `neu-box-deployment-tests`。

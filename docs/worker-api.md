@@ -1120,58 +1120,19 @@ Worker SQLite 记录；查询接口不会自动删除记录。
 Docker 错误和清理错误都通过任务的 `status=failed`、`result.returncode` 和
 `result.error` 报告。
 
-## Python 接入示例
+## Rust 接入示例
 
-下面示例依赖 `requests`，显式忽略系统代理，提交一个任务并等待结束：
+[可编译示例](../crates/client/examples/submit.rs) 使用工作区内的 `ureq` 和
+`serde_json`。它禁用环境代理，向指定 Worker 提交一个零卡任务，保存返回的
+`task_id`，定期查询状态，最后读取原始日志。以下命令会在目标节点实际运行
+一次 `/usr/bin/printf`。请选择节点上已存在的非 root 用户。
 
-```python
-import time
-
-import requests
-
-
-worker = "http://127.0.0.1:59075"
-session = requests.Session()
-session.trust_env = False
-
-response = session.post(
-    f"{worker}/tasks",
-    json={
-        "user_id": "yuxd",
-        "command": "python train.py",
-        "device_num": 1,
-        "cpu": 4,
-        "memory": 8,
-        "mem_unit": "GB",
-        "est_time": 30,
-    },
-    timeout=10,
-)
-response.raise_for_status()
-task_id = response.json()["task_id"]
-
-while True:
-    response = session.get(
-        f"{worker}/tasks/{task_id}",
-        timeout=10,
-    )
-    response.raise_for_status()
-    task = response.json()
-    if task["status"] in {"completed", "failed"}:
-        break
-    time.sleep(2)
-
-log = session.get(
-    f"{worker}/tasks/{task_id}/log",
-    params={"raw": 1},
-    timeout=10,
-)
-log.raise_for_status()
-print(log.text)
-
-if task["status"] != "completed":
-    raise RuntimeError(task["result"])
+```bash
+cargo run --locked -p neubox-client --example submit -- http://127.0.0.1:59075 "$USER"
 ```
+
+轮询次数用尽时客户端退出，已提交的任务仍由 Worker 管理。可以用输出的
+`task_id` 查询它。单次 HTTP 请求的超时与 Worker 执行时限互相独立。
 
 生产接入还应持久化 Worker 地址、`task_id`、业务任务 ID 的对应关系，并为查询请求
 增加有限重试和退避。当前 API 没有服务端业务幂等键，业务系统应在自身数据库中

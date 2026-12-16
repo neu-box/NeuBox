@@ -1,2 +1,0 @@
-"""Versioned Worker database migrations."""
-

@@ -446,6 +446,51 @@ dependencies = [
 ]
 
 [[package]]
+name = "neubox-acceptance"
+version = "0.5.0"
+dependencies = [
+ "anyhow",
+ "libc",
+ "percent-encoding",
+ "regex",
+ "serde_json",
+ "tempfile",
+ "tiny_http",
+ "ureq",
+ "wait-timeout",
+]
+
+[[package]]
+name = "neubox-admin"
+version = "0.5.0"
+dependencies = [
+ "libc",
+ "regex",
+ "rusqlite",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tempfile",
+ "time",
+ "ureq",
+ "wait-timeout",
+]
+
+[[package]]
+name = "neubox-build"
+version = "0.5.0"
+dependencies = [
+ "anyhow",
+ "neubox-portable",
+ "neubox-sqlite-gate",
+ "regex",
+ "serde_json",
+ "tempfile",
+ "time",
+ "uuid",
+]
+
+[[package]]
 name = "neubox-client"
 version = "0.5.0"
 dependencies = [
@@ -506,6 +551,26 @@ dependencies = [
 ]
 
 [[package]]
+name = "neubox-inputs"
+version = "0.5.0"
+dependencies = [
+ "serde_json",
+ "sha2",
+ "tempfile",
+]
+
+[[package]]
+name = "neubox-integration"
+version = "0.5.0"
+dependencies = [
+ "libc",
+ "rusqlite",
+ "serde_json",
+ "tempfile",
+ "wait-timeout",
+]
+
+[[package]]
 name = "neubox-isolation"
 version = "0.5.0"
 dependencies = [
@@ -516,6 +581,17 @@ dependencies = [
  "tempfile",
  "time",
  "wait-timeout",
+]
+
+[[package]]
+name = "neubox-portable"
+version = "0.5.0"
+dependencies = [
+ "anyhow",
+ "regex",
+ "serde_json",
+ "sha2",
+ "tempfile",
 ]
 
 [[package]]
@@ -554,6 +630,19 @@ dependencies = [
 [[package]]
 name = "neubox-scheduler"
 version = "0.5.0"
+
+[[package]]
+name = "neubox-sqlite-gate"
+version = "0.5.0"
+dependencies = [
+ "anyhow",
+ "regex",
+ "rusqlite",
+ "serde_json",
+ "sha2",
+ "tempfile",
+ "wait-timeout",
+]
 
 [[package]]
 name = "neubox-telemetry"

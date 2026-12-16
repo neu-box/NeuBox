@@ -1,7 +1,7 @@
 # Neu Box OCI runtime
 
-实现位于 [rust/runtime](../../rust/runtime)。仓库根目录的
-`deploy/build_release.py` 一起构建 Worker、客户端和 runtime，
+实现位于 [crates/runtime](../../crates/runtime)。仓库根目录的
+`deploy/build_release.sh` 一起构建 Worker、客户端和 runtime，
 随 `neubox` RPM 或 DEB 安装。
 
 容器接入 neu-box 沙盒的 **runtime 侧**。合包安装以下四个私有程序：
@@ -31,7 +31,7 @@ sudo neubox node setup
 docker info --format '{{.DefaultRuntime}}'   # 应当输出 neu-box-runtime
 ```
 
-单个 RPM 用仓库根的 `deploy/build_release.py` 构建。`setup` 会自动合并
+单个 RPM 用仓库根的 `deploy/build_release.sh` 构建。`setup` 会自动合并
 `daemon.json`，需要重启时询问 `y/N`；选择 N 后按提示手动重启 Docker 并运行
 `sudo neubox node resume`。详见 [部署手册](../../docs/deployment.md)。
 `setup` 会打印实际使用的 Worker URL、hook、runc 和驱动处理程序路径；配置文件位于
@@ -84,7 +84,7 @@ sudo dnf remove neuboxd
 份程序。
 
 `NEU_BOX_CAP_GUARD` 不再是通用 runtime 配置：它是 **Ascend handler 自己**的键
-（由 `rust/runtime/src/ascendguard.rs` 通过同一套 dotenv 规则读取，默认
+（由 `crates/runtime/src/ascendguard.rs` 通过同一套 dotenv 规则读取，默认
 `drop`）。`neubox node setup` 不读、不校验、不写它；选 NVIDIA handler 的机器上
 文件里残留的旧值不会拦住 setup，也不会被改写。Ascend 模式下需要 `deny`/`off`
 时在 `runtime.env` 里自己加这个键，setup 会把它当站点配置原样保留。

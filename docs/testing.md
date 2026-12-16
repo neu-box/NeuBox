@@ -1,114 +1,45 @@
-# Neu Box Worker 测试
+# NeuBox 测试
 
-构建完成、发布前必须执行测试。以下命令假设已执行 `uv sync --frozen --all-groups`，
-并且本机有 [Rust 构建工具](rust.md)。
+## 开发机
 
-## 单元测试
+在仓库根目录用普通用户运行。需要原生 Rust 工具链、libbpf 开发包、支持
+BPF 的 clang、C++17 编译器和 Make。先构建程序，再执行黑盒测试。
 
 ```bash
 cargo fetch --locked
 cargo fmt --all -- --check
+cargo build --workspace --bins --locked --offline
 cargo clippy --workspace --all-targets --locked --offline -- -D warnings
 cargo test --workspace --locked --offline
-cargo build --workspace --bins --locked --offline
-cargo build -p neubox-scheduler --release --locked --offline --features reference-ffi
-uv run --frozen pytest -q tests/unit
-```
-
-`cargo test` 只运行 Rust 测试。旧 Python 兼容性测试会加载
-`target/release/libneubox_scheduler.so`，修改 Rust 后需要重新执行上面的 release 构建。
-
-## 集成测试
-
-```bash
-uv run --frozen pytest -q tests/integration
-```
-
-未提供 hook 二进制时，跨仓库用例会 skip；发布前建议显式指定：
-
-```bash
-NEU_BOX_HOOK_BIN=/path/to/neu-box-hook uv run --frozen pytest -q tests/integration
-```
-
-## 调度模拟实验（可选研究，不参与默认测试/发布门禁）
-
-生产调度器的回归由 `tests/unit/test_trial_window.py` 与
-`tests/unit/test_scheduler_order.py` 持续覆盖（以及队列、超时相关的单元测试），
-发布前单元测试不依赖任何调度模拟脚本。
-
-历史上的调度策略比较是独立的 stdlib 模拟器，用于研究工作负载与策略差异，
-不是生产调度器的回归测试，也不在默认 `pytest` 路径（`tests/unit`）或发布门禁内。
-这些脚本、冻结协议和生成结果只保留在本地，`/tests/experiments/` 与可选的还原目录
-`/experiments/` 均被 `.gitignore` 忽略，不要提交多 MB 的生成结果。
-如需查阅历史版本，可从发布标签 `build-20261215T022646Z.16f3b741` 恢复脚本与冻结协议文件。
-
-## 客户端、runtime 和设备采集器
-
-```bash
-cargo test --locked --offline -p neubox-client -p neubox-runtime -p neubox-telemetry
 make -C native/sandbox bpf test-bpf
+target/debug/neu-box-deployment-tests --self-check
 ```
 
-采集器外层脚本和热更新工具的测试见 `tests/unit/test_device_info_scripts.py`。
-Rust Worker 与客户端的回环测试见 `tests/integration/test_rust_worker.py`。
-旧的 Python 用例导入 `tests/reference`，不能替代 Rust 二进制或节点验收。
+- `crates/*` 内的测试覆盖客户端、控制面、设备、隔离、调度、执行、OCI 和驱动采集。
+- `tools/integration` 通过回环地址和临时数据库测试实际二进制，设备和沙盒使用测试替身。
+  这些测试需要本机端口和启动子进程的权限。调试版 Worker 的 `--test-root` 只接受
+  回环地址、独立数据库、零卡配置和独立的模拟沙盒路径。
+- `tools/admin` 的测试使用临时目录和模拟命令。真实迁移前仍须验证备份。
+- `make test-bpf` 在用户态验证共享的设备策略，不会挂载 BPF 程序。
 
-## 打包与部署契约
+## 构建验证
 
-`tests/unit/test_build_contract.py` 校验版本解耦与打包契约：默认构建标识、Worker
-探针（错误角色/API/缺维护模式仍失败）、包内不再有 `neuboxctl`、spec 的安装与提示。
-`tests/unit/test_node_maintenance.py` 校验隐藏维护模式不会 serve、自检只读（含
-当前加载的 `sqlite_version` 诊断），以及 `setup` 健康校验只看 role/API/schema。
-`tests/unit/test_frozen_sqlite_gate.py` 校验 SQLite 固定版本来自当前
-`versions.lock.json`、v2 fixture 精确边界，以及打包契约确实调用冻结运行时门禁。
-`tests/unit/test_worker_bundle.py` 把编译出的 Rust Worker 复制到临时目录，
-用独立进程验证 SQLite 版本和迁移场景（新库、v2 priority 0/1/5 升级、幂等、失败回滚重试）。
+[发布构建](build.md) 会检查待打包程序及动态库、默认配置和 SQLite 迁移。
+验证包括创建新库、从 v2 升级至当前版本、重复执行和故意制造迁移失败后重试。
+单独检查开发版 Worker 时传入它自检报告的 SQLite 版本。正式发布必须使用锁定版本。
 
-`tests/unit/test_deb_contract.py` 校验 DEB 的共享 payload、conffiles、preinst/
-prerm/postinst/postrm 的升/卸载边界、静态/动态 libbpf 依赖和 profile 文件名。
-`tests/unit/test_deb_dpkg_contract.py` 在装有 `dpkg-deb` 的机器上创建真实最小 DEB，
-验证 `--showformat` 读取的是裸 Package/Version/Architecture 值（没有 dpkg 时跳过）。
-`tests/unit/test_bpf_probe_contract.py` 锁定只 load 不 attach/pin 的 verifier 探针。
-`tests/unit/test_bpf_host_root_contract.py` 锁定有效 UID 读取、5.10 兼容的
-`bpf_get_current_task()`（helper #35）选择与失败关闭分支。
-`tests/unit/test_migration_script.py` 覆盖旧 /opt 迁移脚本的配置恢复、Docker
-快照比较与 Python 3.8 约束。
+## 已部署节点
 
-客户端测试包含 RPM 与 DEB 两条后端路径：包名/架构预检先于 pause、同版本
-`--reinstall`、`dpkg-query` 的 `${Status}` 只接受 `install ok installed`（
-config-files/half-installed 不能算已安装）、安装失败/目标不匹配不 setup。
-
-## native sandbox 单测
+先在维护窗口检查节点、备份数据并确认可用卡。以下命令会向真实节点提交任务。
 
 ```bash
-make -C native/sandbox BUILD_DIR="$PWD/build/native-sandbox" test
-```
-
-`test` 运行 Rust 用户态沙盒测试和 C 策略头的无特权测试，覆盖预留冲突、
-pinned map 校验和 `.rodata` 布局。测试不会加载或挂载内核程序。
-
-发布构建调用 Cargo、编译 eBPF，并用 PyInstaller 打包独立验收套件。
-
-```bash
-uv run --frozen --group build deploy/build_release.py
-```
-
-构建不需要手工改版本号：RPM Release 默认是自动生成的 UTC 构建标识，产物里还会
-有一份 `neubox-<profile>-latest.<arch>.rpm` 稳定别名。打包会用只读自检探测实际待打包的
-Worker（角色、API、schema、维护模式），所以错误的 Worker bundle 或 `/bin/true`
-这类同架构可执行文件都会被拒绝。
-
-## 部署后验收
-
-默认部署验收覆盖 Worker、设备调度、CLI 和容器路径。没有 Docker 或本机没有
-镜像时，容器用例跳过；核心服务或设备前置缺失仍报告失败。套件不会拉取镜像。
-
-在维护窗口以 root 执行：
-
-```bash
+sudo neubox node status
+sudo neubox node test --help
 sudo neubox node test
 ```
 
-套件还验证真实 `neubox submit --script`：文件脚本在提交时保存快照、stdin 脚本
-保留退出码、脚本中的 `neubox docker run --rm` 在任务结束后释放容器和设备。
-完整前置条件和运行说明见[部署与升级手册](deployment.md#api-与实机验收)。
+普通任务必须使用非 root 账户。从 root shell 调用时用 `--user` 指定执行账户。
+容器用例需要本机已有适合的镜像，可通过 `NEU_BOX_CONTAINER_IMAGE` 指定。
+验收能力与限制见 [验收工具](../tools/acceptance/README.md)。
+硬件验收应分别覆盖 Ascend 和 NVIDIA，检查设备分配、空闲回收、超时、
+容器归属和回收后的隔离，并比对已有任务记录及无关容器状态。

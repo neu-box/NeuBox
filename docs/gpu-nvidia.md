@@ -121,7 +121,7 @@ NEU_BOX_NVIDIA_DEV_ROOT=/dev
 prestart hook，设备选择与 hook 排序由本仓库完成。
 
 `NEU_BOX_CAP_GUARD` 与 NVIDIA 无关：那是昇腾 handler 自己的键（由
-`rust/runtime` 读取，默认 `drop`），既不在通用 Config 里，
+`crates/runtime` 读取，默认 `drop`），既不在通用 Config 里，
 也不由 `neubox node setup` 读写。NVIDIA handler 不读它，也不会用 Linux
 capabilities 隔离 GPU；文件里残留的旧值（哪怕无效）不会拦住 setup，也不会被改写。
 

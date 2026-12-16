@@ -8,7 +8,7 @@ cgroup v2 文件系统，并通过 libbpf API 加载、校验和维护
 
 ## 源码与构建
 
-用户态命令在 `rust/sandbox`。内核侧保留 `native/sandbox/bpf/device_block.bpf.c`
+用户态命令在 `crates/sandbox`。内核侧保留 `native/sandbox/bpf/device_block.bpf.c`
 与 `device_policy_rules.h`。编译和验证策略可在开发机完成，无需挂载程序。
 
 ```bash
@@ -29,8 +29,8 @@ make -C native/sandbox bpf test-bpf
 - root 或等价的 cgroup/BPF 权限；
 - systemd（管理 Worker 系统服务）。
 
-目标节点的 libbpf 共享库由 RPM 依赖安装。节点不需要
-`busctl`、`bpftool`、clang、Make 或系统 Python 环境。native CLI 直接管理
+默认包将 libbpf 静态链接到沙盒程序。节点不需要
+`busctl`、`bpftool`、clang、Make 。沙盒程序直接管理
 cgroup 目录，不通过
 systemd D-Bus
 创建或删除 sandbox cgroup。

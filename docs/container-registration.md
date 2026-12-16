@@ -70,7 +70,7 @@ Worker 收到的 `sandbox_cgroup` 最终来自 Docker 的
 只接受沙盒名这一种形式。**不接受** cgroup 路径、不接受 basename：路径会被
 回收复用，沙盒销毁重建后旧 annotation 会指到一个活的、别人的沙盒上。
 
-Worker 创建容器时，由 `rust/executor` 写入 `HostConfig.Annotations`。
+Worker 创建容器时，由 `crates/executor` 写入 `HostConfig.Annotations`。
 用户也可以通过 `docker run --annotation sandbox_cgroup=<name>` 或
 `neubox docker run` 传递这一字段。
 
@@ -182,7 +182,7 @@ ENTRYPOINT 还没跑）。
 
    **CREATING 不能直接拒。** docker 命令任务的容器按设计**不搬进沙盒 cgroup**，
    所以它永远不调 `join_sandbox`，沙盒会一直停在 CREATING
-   （见 `rust/isolation` 的生命周期处理）。
+   （见 `crates/isolation` 的生命周期处理）。
    直接拒 = **每一个 docker 命令任务**都在 hook 处 409、容器创建失败。
 
    容器不搬进 cgroup，但"登记"在这套授权关系里就是"我加入这个沙盒"的等价动作。
@@ -247,8 +247,8 @@ runtime hook：沙盒还在就幂等登记，沙盒没了就 404、容器起不�
 
 | 删除 | 原来干什么 |
 |---|---|
-| `src/neu_box/runtime/gates.py` | gate token 的创建/等待/放行/丢弃 |
+| 旧 gate 模块 | gate token 的创建/等待/放行/丢弃 |
 | `POST /sandbox/gate` 及 `/<token>/*` | 容器内向 Worker 报告的六个端点 |
 | `POST /sandbox/container` | 按 docker inspect 查 PID 的旧登记入口 |
-| `execution/docker.py` 里的 `_gate_argv` / `_start_container` / `_release_gate` | 包 ENTRYPOINT、SIGSTOP/SIGCONT |
+| 旧 Docker 执行器 里的 `_gate_argv` / `_start_container` / `_release_gate` | 包 ENTRYPOINT、SIGSTOP/SIGCONT |
 | 客户端的 `gateclient` / `dockerargs` 里的 gate 部分 / `gate` 子命令 | 容器内握手（goClient 侧） |

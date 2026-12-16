@@ -12,13 +12,14 @@
 # pinned base image and builds the builder image.  A normal/`--offline` build
 # verifies every material and the complete builder image, refuses to continue
 # when anything is missing, and runs the packaging container with networking
-# disabled.  It never invokes `docker build`, apt or pip.
+# disabled.  It never invokes `docker build`, or apt.
 #
 # Nothing is installed on the host and no service is touched.  Artifacts land in
 # the repository's dist/ directory through the mounted /src.
 set -euo pipefail
 
 ROOT=$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd)
+export NEUBOX_PROJECT_ROOT="$ROOT"
 LOCK=${NEU_BOX_PORTABLE_LOCK:-$ROOT/deploy/container/versions.lock.json}
 CACHE=${NEU_BOX_PORTABLE_CACHE:-$ROOT/build/portable-cache}
 SCRATCH=${NEU_BOX_PORTABLE_SCRATCH:-$ROOT/build/portable-scratch}
@@ -41,7 +42,7 @@ CLI_SMOKE=0
 
 usage() {
     cat <<'EOF'
-usage: deploy/container/build_portable.sh [options] [-- build_release args]
+usage: deploy/container/build_portable.sh [options] [-- neubox-build args]
 
   --format rpm|deb         package format (default: rpm)
   --profile nvidia|ascend  shipped default configuration profile
@@ -68,21 +69,19 @@ usage: deploy/container/build_portable.sh [options] [-- build_release args]
                            when the current namespace reports Disabled
   --cli-smoke              opt-in host smoke of the frozen Rust client's SQLite
                            DB flow (requires unprivileged mount/user namespace;
-                           never required for a build; the frozen Worker gate
+                           never required for a build; the packaged Worker gate
                            always runs inside the package builder)
-  -- ...                    arguments forwarded to deploy/build_release.py
+  -- ...                    arguments forwarded to neubox-build
 
 Requires a standalone native Rust toolchain. NEUBOX_RUST_SYSROOT defaults
 to the output of rustc --print sysroot. Only that directory is mounted read-only.
 
 Typical reproducible flow:
-  python3 deploy/container/portable_inputs.py prepare --with-image
   deploy/container/build_portable.sh --prepare --format rpm --profile nvidia
   deploy/container/build_portable.sh --format deb --profile ascend
 
 Offline machine:
-  python3 deploy/container/portable_inputs.py import --bundle portable.tar
-  deploy/container/build_portable.sh --format rpm --offline
+  deploy/container/build_portable.sh --import-bundle portable.tar --format rpm --offline
 EOF
 }
 
@@ -137,35 +136,41 @@ mkdir -p "$CACHE" "$SCRATCH"
 CACHE=$(CDPATH= cd -- "$CACHE" && pwd)
 SCRATCH=$(CDPATH= cd -- "$SCRATCH" && pwd)
 LOCK=$(CDPATH= cd -- "$(dirname -- "$LOCK")" && pwd)/$(basename -- "$LOCK")
-SQLITE_VERSION=$(python3 -c \
-    'import json, sys; print(json.load(open(sys.argv[1]))["sqlite"]["version"])' \
-    "$LOCK")
-
-INPUTS="$ROOT/deploy/container/portable_inputs.py"
+# The host helper is also distributed as a standalone executable for an offline bootstrap.
+INPUTS=${NEUBOX_INPUTS_BIN:-}
+if [ -z "$INPUTS" ]; then
+    flags=(--locked)
+    if [ "$PREPARE" != 1 ]; then flags+=(--offline); fi
+    cargo build --manifest-path "$ROOT/Cargo.toml" -p neubox-inputs \
+        --target-dir "$ROOT/build/host-tools" "${flags[@]}"
+    INPUTS="$ROOT/build/host-tools/debug/neubox-inputs"
+fi
+SQLITE_VERSION=$("$INPUTS" --lock "$LOCK" --cache "$CACHE" --arch "$ARCH" show | sed -n 's/^sqlite_version=//p')
+test -n "$SQLITE_VERSION" || { echo "No pinned SQLite version" >&2; exit 2; }
 
 if [ -n "$IMPORT_BUNDLE" ]; then
-    python3 "$INPUTS" --lock "$LOCK" --cache "$CACHE" \
-        import --bundle "$IMPORT_BUNDLE"
+    "$INPUTS" --lock "$LOCK" --cache "$CACHE" \
+        --arch "$ARCH" import --bundle "$IMPORT_BUNDLE"
 fi
 
 if [ "$PREPARE" = "1" ]; then
-    python3 "$INPUTS" --lock "$LOCK" --cache "$CACHE" \
+    "$INPUTS" --lock "$LOCK" --cache "$CACHE" \
         --arch "$ARCH" prepare --with-image
 
-    # Minimal Docker context: recipe + lock + metadata verifier only.  Never
+    # Minimal Docker context: recipe + lock only.  Never
     # send the repository (third-party checkouts, deploy/local, build outputs)
     # to the Docker daemon.
     CONTEXT="$ROOT/build/portable-context"
-    python3 "$INPUTS" --lock "$LOCK" --cache "$CACHE" \
-        context --output "$CONTEXT"
-    IMAGE_REF=$(python3 "$INPUTS" --lock "$LOCK" --cache "$CACHE" \
+    "$INPUTS" --lock "$LOCK" --cache "$CACHE" \
+        --arch "$ARCH" context --output "$CONTEXT"
+    IMAGE_REF=$("$INPUTS" --lock "$LOCK" --cache "$CACHE" \
         --arch "$ARCH" show | sed -n 's/^image=//p')
-    LOCK_SHA=$(python3 "$INPUTS" --lock "$LOCK" --cache "$CACHE" \
+    LOCK_SHA=$("$INPUTS" --lock "$LOCK" --cache "$CACHE" \
         --arch "$ARCH" show | sed -n 's/^lock_sha256=//p')
 
     BUILD_ARGS=(
         --platform "$PLATFORM"
-        --build-arg "PYTHON_IMAGE=$IMAGE_REF"
+        --build-arg "BASE_IMAGE=$IMAGE_REF"
         --build-arg "NEUBOX_LOCK_SHA256=$LOCK_SHA"
         --build-arg "NEUBOX_BASE_IMAGE_REF=$IMAGE_REF"
     )
@@ -182,19 +187,19 @@ if [ "$PREPARE" = "1" ]; then
 fi
 
 # Offline gate: every pinned archive is hash-checked before anything runs.
-python3 "$INPUTS" --lock "$LOCK" --cache "$CACHE" --arch "$ARCH" verify
+"$INPUTS" --lock "$LOCK" --cache "$CACHE" --arch "$ARCH" verify
 
 if ! docker image inspect "$IMAGE" >/dev/null 2>&1; then
     echo "builder image $IMAGE is not available locally." >&2
     echo "An offline build needs a complete image: run with --prepare once" >&2
     echo "(online) and export it, or import an offline bundle first." >&2
-    echo "This build will not run docker build, apt or pip." >&2
+    echo "This build will not run docker build, or apt." >&2
     exit 2
 fi
 
 # Never trust an arbitrary preexisting tag: the image must carry the pinned
 # lock digest, base-image reference, architecture and schema labels.
-python3 "$INPUTS" --lock "$LOCK" --cache "$CACHE" --arch "$ARCH" \
+"$INPUTS" --lock "$LOCK" --cache "$CACHE" --arch "$ARCH" \
     validate-image --image "$IMAGE"
 
 # Mount only the selected standalone toolchain, never cargo's home (which
@@ -217,7 +222,7 @@ if [ "$RUST_ROOT" = / ] || [ "$RUST_ROOT" = /usr ] || [ "$RUST_ROOT" = /usr/loca
     echo "NEUBOX_RUST_SYSROOT must point to a standalone Rust toolchain for $RUST_TARGET" >&2
     exit 2
 fi
-mkdir -p "$SCRATCH/tmp" "$SCRATCH/xdg-cache" "$SCRATCH/pyinstaller" "$CACHE/cargo-$ARCH"
+mkdir -p "$SCRATCH/tmp" "$SCRATCH/xdg-cache" "$CACHE/cargo-$ARCH"
 # Only this dedicated cache is passed to the network-disabled builder.
 # Never mount the user's Cargo home, which can include access credentials.
 if [ "$PREPARE" = "1" ]; then
@@ -231,10 +236,8 @@ RUN_ARGS=(
     --network "$NETWORK"
     -e "TMPDIR=/var/tmp/neubox/tmp"
     -e "XDG_CACHE_HOME=/var/tmp/neubox/xdg-cache"
-    -e "PYINSTALLER_CONFIG_DIR=/var/tmp/neubox/pyinstaller"
     -e "CARGO_HOME=/var/tmp/neubox/cargo"
     -v "$RUST_ROOT:/opt/neubox-rust:ro"
-    -e "PYTHONNOUSERSITE=1"
     -e "NEUBOX_INPUTS=/opt/neubox-cache/links-$ARCH"
     -e "NEU_BOX_SQLITE_VERSION=$SQLITE_VERSION"
     -v "$ROOT:/src"
@@ -265,21 +268,25 @@ if [ -n "$OUTPUT_DIR" ]; then
 fi
 COMMAND+=("${EXTRA[@]}")
 
+if [ "$CLI_SMOKE" = "1" ]; then
+    smoke=$(mktemp -d "$SCRATCH/cli-smoke.XXXXXXXX")
+    RUN_ARGS+=(-e "NEUBOX_CLI_SMOKE_DIR=/var/tmp/neubox/${smoke##*/}/snapshot")
+fi
 docker run "${RUN_ARGS[@]}" "$IMAGE" "${COMMAND[@]}"
 
-# The mandatory frozen Worker SQLite/version+real-migration gate runs inside
-# every package build (_compose_rootfs).  The host Rust-client namespace smoke is
+# The mandatory packaged Worker SQLite/version+real-migration gate runs inside
+# every package build .  The host Rust-client namespace smoke is
 # explicitly opt-in so no build depends on new namespace capabilities.
 if [ "$CLI_SMOKE" = "1" ]; then
-    python3 "$ROOT/deploy/frozen_sqlite_gate.py" \
-        --worker-bundle "$ROOT/build/release/pyinstaller-dist/neuboxd" \
-        --client "$ROOT/build/release/cargo/release/neubox" \
+    cargo run --locked --offline --manifest-path "$ROOT/Cargo.toml" -p neubox-sqlite-gate -- \
+        --worker-bundle "$smoke/snapshot/neuboxd" \
+        --client "$smoke/snapshot/neubox" \
         --lock "$LOCK" \
         --expected-sqlite-version "$SQLITE_VERSION" \
         --cli-smoke
 fi
 
 if [ -n "$EXPORT_BUNDLE" ]; then
-    python3 "$INPUTS" --lock "$LOCK" --cache "$CACHE" --arch "$ARCH" \
+    "$INPUTS" --lock "$LOCK" --cache "$CACHE" --arch "$ARCH" \
         export --output "$EXPORT_BUNDLE" --builder-image "$IMAGE"
 fi

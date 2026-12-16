@@ -98,8 +98,7 @@ deploy/config/nvidia/{worker,runtime}.env.example   # 缺省 profile
 deploy/config/ascend/{worker,runtime}.env.example
 ```
 
-构建入口 `deploy/build_release.py --profile nvidia|ascend`（缺省 `nvidia`，
-`deploy/rpm/build_rpm.py` 同样支持）选一组**成对**装进包。选中 profile 的
+构建入口 `deploy/build_release.sh --profile nvidia|ascend`（缺省 `nvidia`）选一组**成对**装进包。选中 profile 的
 **两份模板**被装到三个路径：
 
 - `/etc/neu-box/worker.env`（同一份 worker 模板；`%config(noreplace)`，升级
@@ -124,7 +123,7 @@ handler 全都在），只有装进去的默认配置不同，RPM `Name` 都是 
   常量。它不把对应的进程环境变量持久化进文件，`NEU_BOX_WORKER_URL` 仍然由
   `NEU_BOX_PORT` 算出来。文件里已有的 handler/超时（含 `none`、自定义路径、
   注释）原样保留。
-- **Worker**（`rust/control`）：使用 `load_worker_env`
+- **Worker**（`crates/control`）：使用 `load_worker_env`
   （`/etc/neu-box/worker.env`，环境变量优先且不覆盖已存在值）。唯一的例外是
   `NEU_BOX_AUXILIARY_DEVICES`：进程环境/worker.env 都没给时才读
   `/usr/share/neu-box/worker.env.example`，**不写回** `os.environ` —— 旧

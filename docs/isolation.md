@@ -13,7 +13,7 @@ UDA 设备表。** 三处必须同时对，隔离才成立；任何一处被绕�
 
 | 层 | 载体 | 判据 | 代码 |
 |---|---|---|---|
-| ① 沙盒预留 | BPF map `reserved_devices[(major,minor)] = cgroup_id` | 宿主进程看自己 cgroup 有没有预留 | `native/sandbox/bpf/device_block.bpf.c`、`rust/sandbox/src/reservation.rs` |
+| ① 沙盒预留 | BPF map `reserved_devices[(major,minor)] = cgroup_id` | 宿主进程看自己 cgroup 有没有预留 | `native/sandbox/bpf/device_block.bpf.c`、`crates/sandbox/src/reservation.rs` |
 | ② 容器委托 | BPF map `container_owner[mnt_ns_inum] = sandbox_cgroup_id` | 容器进程先认出"我是容器"，再查委托方沙盒有没有这张卡 | 同上 + `SbxManager.bind_container` |
 | ③ 驱动设备表 | 驱动按 mnt ns 缓存的 UDA ns node | Ascend 驱动自己的 admin 判定 + 该 ns "占"到了哪几张卡 | `gitcode.com/cann/driver`：`uda_access.c` / `uda_fops.c` / `ka_system.c` |
 
@@ -219,48 +219,9 @@ GPU 的隔离靠官方 Container Toolkit 按 Worker 租约注入设备，见
 
 ## 自己验一遍
 
-真机验收里有对应的用例，一条一条对着看即可（`tests/deployment/`，文件顺序在
-`conftest.py` 的 `_FILE_ORDER`）：
-
-| 想看什么 | 用例 |
-|---|---|
-| 带 annotation → 登记 → 容器里能开自己沙盒的卡 | 33 |
-| 不带 annotation → 一张卡都拿不到 | 34 |
-| annotation 指向不存在的沙盒 → hook 拒绝启动业务进程 | 35、83 |
-| 容器退出只注销登记、不释放沙盒设备 | 38 |
-| 容器重启后重复登记幂等 | 39 |
-| release → 名下容器被一并停掉、不删（含借出的终端不被误杀） | 42 |
-| 崩溃重启：占卡任务变 failed、任务沙盒被清、卡回池 | 81 |
-| 崩溃重启：历史 acquire 沙盒保留，但名下容器被停掉、`docker start` 能重新登记回来 | 82 |
-| 已登记容器的 UDA 表只有自己沙盒那几张 | 61 |
-| 未登记容器的 UDA 表为空 | 62 |
-| `--cap-add=ALL` 容器仍非 admin（init 与 exec 的 CapEff 都剪了位） | 64 |
-| `docker exec` 起的进程只借到这一份授权 | 71 |
-| release 之后容器停着、驱动表回收、同一张卡干净地交给下一家 | 72 |
-
-真 `neubox` 走一遍那条经典路径（`test_client_docker.py`）：
-
-| 想看什么 | 用例 |
-|---|---|
-| `neubox docker run` 注入 annotation → 登记到自己那个沙盒 | 67 |
-| 不在沙盒里的 `neubox docker run` 拒绝启动 | 68 |
-| 容器里只开得到自己沙盒的卡（空闲卡也不行） | 69 |
-| 任务结束/历史 release 停掉 client 起的容器（不删） | 70 |
-| 沙盒还在时 `docker stop` → `docker start`：重新登记、卡照旧能用 | 73 |
-| stop 之后再释放：容器留着（可写层不丢），原生 start 被拒绝 | 74 |
-| 停着的老容器不挡路：原生 start 被拒绝，同一张卡照常交给下一个任务沙盒 | 75 |
-| 跨任务：`neubox docker start` 把**当前**任务沙盒借给老容器，同一个容器（annotation 没改）重新拿到卡 | 84 |
-| 不在任务沙盒里的 `neubox docker start`：命令失败，容器保持停止 | 85 |
-
-调度的队列语义（`test_scheduling.py`）：
-
-| 想看什么 | 用例 |
-|---|---|
-| 不占卡的任务不被"等卡的队首"挡住 | 76 |
-| 高优先级要 2 张、只有 1 张空：整单排队、不预占空卡 | 77 |
-| 取消排队条目之后 position 连续、顺序不变 | 78 |
-| 同优先级 8 条任务严格 FIFO | 79 |
-| 同优先级下 task 与历史 acquire 交错也按提交顺序 | 80 |
+先运行 `sudo neubox node test --collect-only` 查看当前安装版本的用例。
+验收时应检查分配卡可用、其他卡拒绝、容器退出后委托回收，
+以及有多卡任务排队时零卡任务是否仍然可运行。详见[测试说明](testing.md)。
 
 手工看现场三件套：
 

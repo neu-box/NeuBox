@@ -79,7 +79,7 @@ DEB 与 RPM 使用同一个 glibc 2.31 基线，并**默认都静态链接 libbp
 SQLite 等非 glibc 运行库随包放在 `_internal/` 或 `/usr/libexec/neu-box/lib`。
 新 SQLite 是迁移 0003 的硬要求（`ALTER TABLE DROP COLUMN` 需要 >= 3.35），
 不再继承发行版自带的旧 SQLite（例如 Debian 11 的 3.34.1）。构建不要在 glibc 2.38 的开发机上“直接打一个
-DEB 试试”：打包器会扫描全部 ELF（含 PyInstaller 的 libpython 和内部扩展），
+DEB 试试”：打包器会扫描全部 ELF（包括私有库），
 高于 2.31 的 GLIBC/GLIBCXX 要求会直接拒绝。
 
 构建机需准备[原生 Rust 工具链](build.md#固定输入与离线材料)。推荐使用仓库内的
@@ -100,13 +100,13 @@ deploy/container/build_portable.sh --offline --format deb --profile ascend
 `sqlite-autoconf-3550000.tar.gz` 也以未修改的 `configure/make/install` 构建为
 私有 `libsqlite3.so.0`，并只对产物做 SONAME/`$ORIGIN` RUNPATH 归一化。依赖实现
 源码不需要、也不会被阅读或修改。材料缓存默认 `build/portable-cache`（Git 忽略）；离线机器用
-`portable_inputs.py import/export` 搬运档案和 builder 镜像。完整说明见
+`--import-bundle` 和 `--export-bundle` 搬运档案和 builder 镜像。完整说明见
 [构建与可移植发布](build.md)。
 
 如果只在开发机上做结构验证，可直接调用构建入口，但必须显式面对基线：
 
 ```bash
-uv run --frozen --group build deploy/build_release.py \
+deploy/build_release.sh \
     --format deb --libbpf static --libbpf-static-lib /path/to/libbpf.a
 ```
 
@@ -158,11 +158,11 @@ verifier 结论。
 
 旧版（`/opt/neu-box/current -> releases/.../worker/neu-box-worker`，
 `neu-box-worker.service`）没有 RPM/DEB 包记录，**不能**用 `neubox node update`
-直接覆盖。仓库提供审阅用脚本，先在 dry-run 模式下检查：
+直接覆盖。在当前架构运行 `cargo build --release --locked -p neubox-admin`。先用默认的只读模式检查。
 
 ```bash
-python3 /tmp/neubox-migrate-gpu.py --deb ./neubox-nvidia_<version>_amd64.deb
-sudo python3 /tmp/neubox-migrate-gpu.py --apply --deb ./neubox-nvidia_<version>_amd64.deb
+./target/release/neubox-migrate-legacy-opt --deb ./neubox-nvidia_<version>_amd64.deb
+sudo ./target/release/neubox-migrate-legacy-opt --apply --deb ./neubox-nvidia_<version>_amd64.deb
 ```
 
 如果旧 `/status` 的 `idle_devices` 因利用率采样抖动没有报满 4 张，但四张卡
@@ -170,9 +170,9 @@ sudo python3 /tmp/neubox-migrate-gpu.py --apply --deb ./neubox-nvidia_<version>_
 任务/沙盒/历史 acquire/cgroup，可显式放宽**仅空闲卡计数**：
 
 ```bash
-python3 /tmp/neubox-migrate-gpu.py \
+./target/release/neubox-migrate-legacy-opt \
     --allow-busy-devices --deb ./neubox-nvidia_<version>_amd64.deb
-sudo python3 /tmp/neubox-migrate-gpu.py --apply --allow-busy-devices \
+sudo ./target/release/neubox-migrate-legacy-opt --apply --allow-busy-devices \
     --deb ./neubox-nvidia_<version>_amd64.deb
 ```
 
@@ -186,9 +186,9 @@ sudo python3 /tmp/neubox-migrate-gpu.py --apply --allow-busy-devices \
 `--allow-busy-devices` 同时指定）：
 
 ```bash
-python3 /tmp/neubox-migrate-gpu.py --allow-busy-devices \
+./target/release/neubox-migrate-legacy-opt --allow-busy-devices \
     --preserve-host-gpu-jobs --deb ./neubox-nvidia_<version>_amd64.deb
-sudo python3 /tmp/neubox-migrate-gpu.py --apply --allow-busy-devices \
+sudo ./target/release/neubox-migrate-legacy-opt --apply --allow-busy-devices \
     --preserve-host-gpu-jobs --deb ./neubox-nvidia_<version>_amd64.deb
 ```
 

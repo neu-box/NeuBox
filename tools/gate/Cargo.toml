@@ -1,0 +1,26 @@
+[package]
+name = "neubox-sqlite-gate"
+version.workspace = true
+edition.workspace = true
+publish = false
+
+[lib]
+name = "neubox_sqlite_gate"
+path = "src/lib.rs"
+
+[[bin]]
+name = "neubox-sqlite-gate"
+path = "src/main.rs"
+
+[features]
+default = ["bundled-sqlite"]
+bundled-sqlite = ["rusqlite/bundled"]
+
+[dependencies]
+anyhow.workspace = true
+regex.workspace = true
+rusqlite.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+tempfile.workspace = true
+wait-timeout.workspace = true

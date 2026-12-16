@@ -3,7 +3,7 @@
 Worker 拥有独立的 SQLite 数据库及迁移序列（WebUI 的 master 数据库迁移由 neu_box_webui 仓库维护，机制相同）：
 
 ```text
-src/neu_box/migrations/
+crates/control/migrations/
 ```
 
 应用启动不创建表、执行 `ALTER TABLE` 或吞掉迁移异常。建表和历史数据转换只发生
@@ -77,8 +77,8 @@ mount namespace 是主键，同时是 BPF `container_owner` map 的 key；
 "恢复运行中任务并重设计时器"的迁移。升级前必须显式运行 `db migrate`，不能直接
 启动新 Worker。
 
-Worker 将 SQL 编译到 `rust/control`。新迁移需要同步检查迁移清单、结构校验
-和最新 schema，重新构建后使用 `tests/unit/test_worker_bundle.py` 校验真实二进制。
+Worker 将 SQL 编译到 `crates/control`。新迁移需要同步检查迁移清单、结构校验
+和最新 schema，重新构建后使用 `neubox-sqlite-gate` 校验真实二进制。
 既有迁移的内容和文件名参与历史校验，请勿改写。
 
 ## 开发流程

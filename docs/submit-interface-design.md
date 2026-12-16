@@ -394,9 +394,9 @@ Worker 的完成不代表页面已经具备这些能力。
 
 ## 11. 相关实现与参考
 
-- [CLI 帮助与现有接口](../rust/client/src)
-- [Host 执行器](../rust/executor/src)
-- [任务调度与结束清理](../rust/queue/src)
+- [CLI 帮助与现有接口](../crates/client/src)
+- [Host 执行器](../crates/executor/src)
+- [任务调度与结束清理](../crates/queue/src)
 - [容器归属登记](container-registration.md)
 - [隔离模型](isolation.md)
 - [Runtime hook](../native/runtime/docs/runtime-hook.md)

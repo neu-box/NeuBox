@@ -60,7 +60,7 @@ neubox node pause [--timeout N]     排空任务、备份数据、清理设备�
 neubox node resume                  恢复仍在运行 Worker 的调度
 neubox node db <status|migrate|check|backup|restore> [选项]
 neubox node sandbox <参数...>        native sandbox 管理命令
-neubox node test [pytest 参数...]   部署后实机验收套件
+neubox node test [验收参数...]   部署后实机验收套件
 neubox node update [--timeout N] [--skip-pause] <package.rpm|deb>
                                     暂停 → 安装或重装 → setup 并健康检查
 ```
@@ -120,7 +120,7 @@ Debian 后端；旧 `/opt` 部署没有包记录，会在停服前明确拒绝�
 | 选项 | 说明 |
 |---|---|
 | `--priority 1` | 高优先级：0=普通，1=赶论文；不抢占已运行任务 |
-| `--timeout 30m` | 可选任务级执行时限（Go duration，如 `30m`/`90s`）。到点是硬截止：强制杀死整个任务进程树和本任务容器，**未保存结果/检查点可能丢失**；请预留时间并主动保存检查点。排队时间不计入；省略不设用户时限，但仍受节点 `NEU_BOX_COMMAND_TIMEOUT` 上限和独立的持卡任务空闲回收策略（默认 900 秒连续低利用率）约束。显式有限时限可在资源窗口允许时让后续任务回填，但不保证启动顺序、不抢占、也不等于 `--priority 1`。 |
+| `--timeout 30m` | 可选任务级执行时限（如 `30m`/`90s`）。到点是硬截止：强制杀死整个任务进程树和本任务容器，**未保存结果/检查点可能丢失**；请预留时间并主动保存检查点。排队时间不计入；省略不设用户时限，但仍受节点 `NEU_BOX_COMMAND_TIMEOUT` 上限和独立的持卡任务空闲回收策略（默认 900 秒连续低利用率）约束。显式有限时限可在资源窗口允许时让后续任务回填，但不保证启动顺序、不抢占、也不等于 `--priority 1`。 |
 | `--image IMAGE` | 使用 Worker 创建并登记的一次性容器 |
 | `--wait` | 提交后直接跟踪日志和退出状态；中断跟踪不取消任务 |
 | `--workdir PATH` | 工作目录；Host 默认提交时所在目录 |

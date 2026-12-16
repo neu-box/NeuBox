@@ -5,8 +5,7 @@
 #   deploy/container/build_portable.sh --offline --format deb
 #
 # This script remains for site-owned manual builds.  It does not install
-# anything or use a Docker builder: point PYTHON at a Python 3.11+ (with
-# os.pidfd_open), put the Go toolchain first on PATH, and point LIBBPF_PREFIX at
+# anything. Install a standalone Rust toolchain and set LIBBPF_PREFIX to
 # a libbpf 1.x prefix that contains lib/pkgconfig/libbpf.pc, lib/libbpf.a and
 # licenses/ (LICENSE/COPYING).  If the host linux/bpf.h is older than libbpf's
 # bpf/libbpf.h, set LIBBPF_UAPI_DIR to the matching include/uapi directory.
@@ -17,7 +16,6 @@
 set -eu
 
 ROOT=$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd)
-PYTHON=${PYTHON:-python3.11}
 LIBBPF_PREFIX=${LIBBPF_PREFIX:-}
 LIBBPF_A=${LIBBPF_A:-}
 LIBBPF_LICENSE_DIR=${LIBBPF_LICENSE_DIR:-}
@@ -44,7 +42,7 @@ if [ -n "${LIBBPF_UAPI_DIR:-}" ]; then
     set -- --libbpf-uapi-dir "$LIBBPF_UAPI_DIR" "$@"
 fi
 
-exec "$PYTHON" "$ROOT/deploy/build_release.py" \
+exec "$ROOT/deploy/build_release.sh" \
     --format deb \
     --libbpf static \
     --libbpf-static-lib "$LIBBPF_A" \
