@@ -1,0 +1,21 @@
+[package]
+name = "neubox-queue"
+version.workspace = true
+edition.workspace = true
+publish = false
+
+[dependencies]
+neubox-scheduler = { path = "../scheduler" }
+anyhow.workspace = true
+libc.workspace = true
+serde_json.workspace = true
+rusqlite.workspace = true
+uuid.workspace = true
+shell-words.workspace = true
+
+[features]
+default = ["bundled-sqlite"]
+bundled-sqlite = ["rusqlite/bundled"]
+
+[dev-dependencies]
+tempfile.workspace = true

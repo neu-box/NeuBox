@@ -7,8 +7,8 @@ which SQLite only supports from 3.35.  A file-count or migration-file inventory
 check cannot catch that failure: the migration only breaks when it runs against
 the SQLite actually loaded by the frozen process.
 
-This module therefore exercises the **actual frozen Worker** (and, on the host
-release path, the actual frozen Go client) against temporary databases:
+This module therefore exercises the **packaged Rust Worker** (and, on the host
+release path, the packaged Rust client) against temporary databases:
 
 * frozen self-check reports the expected SQLite version and schema 9;
 * a fresh database migrates to schema 9;
@@ -44,7 +44,7 @@ ROOT = Path(__file__).resolve().parents[1]
 DEFAULT_LOCK = Path(__file__).resolve().parent / "container" / "versions.lock.json"
 DEFAULT_MIGRATIONS = ROOT / "src" / "neu_box" / "migrations"
 DEFAULT_WORKER_BUNDLE = ROOT / "build" / "release" / "pyinstaller-dist" / "neuboxd"
-DEFAULT_CLIENT = ROOT / "build" / "release" / "client" / "neubox"
+DEFAULT_CLIENT = ROOT / "build" / "release" / "cargo" / "release" / "neubox"
 
 _MIGRATION_RE = re.compile(
     r"^(?P<version>[0-9]{4})_(?P<name>[a-z0-9_]+)\.(?P<kind>sql|py)$"
@@ -434,7 +434,7 @@ class DirectWorkerRunner:
 
 
 class FrozenCliRunner:
-    """Run the actual frozen Go client against a temporary fixed layout.
+    """Run the packaged Rust client against a temporary fixed layout.
 
     The client deliberately hardcodes ``/usr/libexec/neu-box/neuboxd/neuboxd``.
     An unprivileged mount+user namespace lets us bind a temporary directory
@@ -809,7 +809,7 @@ def verify_cli_runtime(
         worker_bundle, expected_version, migrations=migrations,
     )
     if not Path(client).is_file():
-        raise GateError(f"frozen Go client is missing: {client}")
+        raise GateError(f"frozen Rust client is missing: {client}")
     with FrozenCliRunner(client, worker_bundle) as runner:
         report = run_migration_scenarios(runner, migrations=migrations)
     report["sqlite_version"] = payload["sqlite_version"]
@@ -820,11 +820,11 @@ def _parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
         "--worker-bundle", type=Path, default=DEFAULT_WORKER_BUNDLE,
-        help="frozen PyInstaller onedir bundle (default: %(default)s)",
+        help="packaged Rust worker directory (default: %(default)s)",
     )
     parser.add_argument(
         "--client", type=Path, default=DEFAULT_CLIENT,
-        help="frozen Go client used by --cli-smoke (default: %(default)s)",
+        help="frozen Rust client used by --cli-smoke (default: %(default)s)",
     )
     parser.add_argument(
         "--lock", type=Path, default=DEFAULT_LOCK,
@@ -841,7 +841,7 @@ def _parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--cli-smoke", action="store_true",
         help=(
-            "also drive fresh/v2 migration through the actual frozen Go client "
+            "also drive fresh/v2 migration through the packaged Rust client "
             "in a private mount+user namespace"
         ),
     )

@@ -62,9 +62,9 @@ def test_sanitize_ignores_path_prefix_lookalikes():
 
 def test_execution_paths_use_the_sanitizer():
     for relative in (
-        "src/neu_box/execution/host.py",
-        "src/neu_box/runtime/devices.py",
-        "src/neu_box/runtime/sandbox.py",
+        "tests/reference/neu_box/execution/host.py",
+        "tests/reference/neu_box/runtime/devices.py",
+        "tests/reference/neu_box/runtime/sandbox.py",
     ):
         source = (ROOT / relative).read_text(encoding="utf-8")
         assert "sanitize_execution_environment(" in source, relative

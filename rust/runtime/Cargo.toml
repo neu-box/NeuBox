@@ -1,0 +1,29 @@
+[package]
+name = "neubox-runtime"
+version.workspace = true
+edition.workspace = true
+publish = false
+
+[dependencies]
+libc.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tempfile.workspace = true
+ureq.workspace = true
+wait-timeout.workspace = true
+
+[[bin]]
+name = "neu-box-runtime"
+path = "src/neu-box-runtime.rs"
+
+[[bin]]
+name = "neu-box-hook"
+path = "src/neu-box-hook.rs"
+
+[[bin]]
+name = "neu-box-ascend-guard"
+path = "src/neu-box-ascend-guard.rs"
+
+[[bin]]
+name = "neu-box-nvidia-guard"
+path = "src/neu-box-nvidia-guard.rs"

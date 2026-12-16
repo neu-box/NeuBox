@@ -12,6 +12,7 @@ import re
 import shutil
 import subprocess
 import sys
+import tomllib
 import tarfile
 import tempfile
 from pathlib import Path
@@ -124,24 +125,12 @@ def resolve_profile(args: argparse.Namespace) -> tuple[Path, Path]:
 
 
 def _api_version() -> int:
-    """读 Worker 包声明的 HTTP API 版本（真实兼容性依据之一）。"""
-    text = (ROOT / "src" / "neu_box" / "__init__.py").read_text(
-        encoding="utf-8"
-    )
-    match = re.search(r"^API_VERSION\s*=\s*(\d+)", text, re.M)
-    if not match:
-        raise SystemExit("cannot read API_VERSION from src/neu_box/__init__.py")
-    return int(match.group(1))
+    workspace = tomllib.loads((ROOT / "Cargo.toml").read_text())["workspace"]
+    return workspace["metadata"]["neubox"]["api_version"]
 
 
 def _project_version() -> str:
-    text = (ROOT / "src" / "neu_box" / "__init__.py").read_text(
-        encoding="utf-8"
-    )
-    match = re.search(r'^__version__\s*=\s*["\']([^"\']+)["\']', text, re.M)
-    if not match:
-        raise SystemExit("cannot read __version__ from src/neu_box/__init__.py")
-    return match.group(1)
+    return tomllib.loads((ROOT / "Cargo.toml").read_text())["workspace"]["package"]["version"]
 
 
 def _validate_bundle_symlink(root: Path, path: Path, target: str) -> Path:
@@ -319,17 +308,17 @@ def _validate_worker_elf_architecture(
 
 
 def _validate_elf_bundle(bundle: Path, entry: Path, description: str) -> None:
-    """自检 PyInstaller onedir 产物：入口是 ELF、架构对、软链不出目录。"""
+    """自检程序目录：入口是 ELF、架构对、软链不出目录。"""
     if bundle.is_symlink():
         raise SystemExit(
-            f"PyInstaller {description} bundle must not be a symlink: {bundle}"
+            f"{description} bundle must not be a symlink: {bundle}"
         )
     bundle_root = bundle.resolve()
     if entry.is_symlink():
         _validate_bundle_symlink(bundle_root, entry, os.readlink(entry))
     if not _is_elf(entry):
         raise SystemExit(
-            f"PyInstaller {description} entry point is not an ELF executable: "
+            f"{description} entry point is not an ELF executable: "
             f"{entry}"
         )
 
@@ -652,7 +641,7 @@ def _parser(
         "--worker-bundle",
         type=_path,
         default=DEFAULT_BUILD / "pyinstaller-dist" / "neuboxd",
-        help="prebuilt PyInstaller onedir bundle",
+        help="prebuilt Rust worker bundle",
     )
     parser.add_argument(
         "--sandbox-executable",
@@ -667,13 +656,13 @@ def _parser(
     parser.add_argument(
         "--client-executable",
         type=_path,
-        default=DEFAULT_BUILD / "client" / "neubox",
-        help="prebuilt Go client from native/client",
+        default=DEFAULT_BUILD / "cargo" / "release" / "neubox",
+        help="prebuilt Rust client from rust/client",
     )
     parser.add_argument(
         "--runtime-bin-dir",
         type=_path,
-        default=DEFAULT_BUILD / "runtime",
+        default=DEFAULT_BUILD / "cargo" / "release",
         help=(
             "prebuilt Go OCI runtime binaries: "
             + ", ".join(RUNTIME_BINARIES + DRIVER_HANDLERS)
@@ -682,7 +671,7 @@ def _parser(
     parser.add_argument(
         "--telemetry-executable",
         type=_path,
-        default=DEFAULT_BUILD / "telemetry" / TELEMETRY_BINARY,
+        default=DEFAULT_BUILD / "cargo" / "release" / TELEMETRY_BINARY,
         help="prebuilt Go+cgo/dlfcn direct-driver telemetry collector",
     )
     parser.add_argument(
@@ -920,19 +909,19 @@ def _validate_args(args: argparse.Namespace) -> None:
             + ", ".join(external_inputs)
         )
 
-    _require_dir(args.worker_bundle, "PyInstaller worker bundle")
+    _require_dir(args.worker_bundle, "Rust worker bundle")
     worker = args.worker_bundle / "neuboxd"
     _require_file(
         worker,
-        "PyInstaller worker entry point",
+        "Rust worker entry point",
         executable=True,
     )
     _validate_worker_elf_architecture(
         args.worker_bundle,
         worker,
     )
-    worker_version = _read_component_version(worker, "PyInstaller Worker")
-    _record_component_version(worker_version, args.version, "PyInstaller Worker")
+    worker_version = _read_component_version(worker, "Rust Worker")
+    _record_component_version(worker_version, args.version, "Rust Worker")
     args.worker_version = worker_version
     # 真实探针结果留到 manifest 里，与迁移文件算出的 schema 一起交叉校验。
     args.worker_probe = _probe_worker(worker, _api_version())
@@ -945,22 +934,22 @@ def _validate_args(args: argparse.Namespace) -> None:
             "directory"
         )
     _validate_bpf_object(args.bpf_object)
-    _require_file(args.client_executable, "Go client", executable=True)
-    client_headers = _elf_headers(args.client_executable, "Go client")
+    _require_file(args.client_executable, "Rust client", executable=True)
+    client_headers = _elf_headers(args.client_executable, "Rust client")
     if client_headers.get("Machine") != _expected_elf_machine():
-        raise SystemExit("Go client architecture does not match the RPM")
+        raise SystemExit("Rust client architecture does not match the RPM")
     client_version_json = _capture(
         [str(args.client_executable), "--json", "version"],
-        "checking Go client version",
+        "checking Rust client version",
     )
     try:
         client_version = json.loads(client_version_json)["version"]
     except (ValueError, KeyError, TypeError) as exc:
         raise SystemExit(
-            f"Go client did not return a JSON version: {client_version_json!r}"
+            f"Rust client did not return a JSON version: {client_version_json!r}"
         ) from exc
     _record_component_version(
-        str(client_version), args.version, "Go client",
+        str(client_version), args.version, "Rust client",
     )
     args.client_version = str(client_version)
     _require_dir(args.runtime_bin_dir, "OCI runtime binary directory")
@@ -1029,9 +1018,9 @@ def _compose_rootfs(args: argparse.Namespace, rootfs: Path) -> dict:
         rootfs / "usr" / "libexec" / "neu-box" / TELEMETRY_BINARY,
         0o755,
     )
-    # 包里选中的两份默认配置：runtime.env.example 是 Go runtime 的 profile
+    # 包里选中的两份默认配置：runtime.env.example 是 Rust runtime 的 profile
     # 默认值，worker.env.example 是 Worker 补缺用的同一 profile 模板
-    # （src/neu_box/runtime/devices.py 的 PACKAGED_WORKER_DEFAULT）。两者必须
+    # （rust/devices/src/context.rs 的 packaged_default）。两者必须
     # 来自同一个 --profile，否则就是跨 profile 错配。
     _copy_file(
         args.resolved_runtime_config,
@@ -1083,7 +1072,7 @@ def _compose_rootfs(args: argparse.Namespace, rootfs: Path) -> dict:
 
     # Collect the non-glibc closure privately and gate every packaged ELF on the
     # declared glibc baseline.  This runs on the composed rootfs, after the
-    # PyInstaller bundles and the native helper have been copied, so it sees
+    # Rust binaries and the deployment test suite have been copied, so it sees
     # exactly what the package ships (including libpython and extensions).
     search_dirs = [args.sandbox_executable.parent, *(args.library_search_dir or [])]
     try:

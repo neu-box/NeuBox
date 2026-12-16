@@ -193,19 +193,13 @@ def test_build_release_has_explicit_format_and_link_modes():
     assert "NEU_BOX_LIBBPF_UAPI_DIR" in build_release_source
 
 
-def test_makefile_static_libbpf_is_opt_in_and_keeps_dynamic_default():
-    makefile = (ROOT / "native" / "sandbox" / "Makefile").read_text(encoding="utf-8")
-    assert "LIBBPF_STATIC_LIB ?=" in makefile
-    assert "ifneq ($(strip $(LIBBPF_STATIC_LIB)),)" in makefile
-    assert "--libs --static libbpf" in makefile
-    assert "sed 's/-lbpf//g'" in makefile
-    # 默认分支仍是原来的动态链接。
-    assert "$(shell $(PKG_CONFIG) --libs libbpf 2>/dev/null)" in makefile
-    # The packaged helper resolves private libraries beside itself; this is a
-    # link flag only and never sets LD_LIBRARY_PATH.
-    assert "SANDBOX_RUNPATH ?= $$ORIGIN/lib" in makefile
-    assert "-Wl,-rpath,'$(SANDBOX_RUNPATH)'" in makefile
-    assert "export LD_LIBRARY_PATH" not in makefile
+def test_cargo_supports_both_libbpf_modes_and_private_runpath():
+    build = (ROOT / "rust" / "sandbox" / "build.rs").read_text(encoding="utf-8")
+    assert "LIBBPF_STATIC_LIB" in build
+    assert "libbpf.a" in build
+    assert "cargo:rustc-link-lib=bpf" in build
+    assert "-Wl,-rpath,$ORIGIN/lib" in build
+    assert "LD_LIBRARY_PATH" not in build
 
 
 def test_deb_payload_is_composed_from_the_shared_rpm_rootfs():

@@ -70,11 +70,10 @@ Worker 收到的 `sandbox_cgroup` 最终来自 Docker 的
 只接受沙盒名这一种形式。**不接受** cgroup 路径、不接受 basename：路径会被
 回收复用，沙盒销毁重建后旧 annotation 会指到一个活的、别人的沙盒上。
 
-docker-py 7.x **没有**一等参数，Worker 自己起容器时只能
-`hc = api.create_host_config(); hc["Annotations"] = {...}` 这样塞进去，这是已知的
-将就写法，别当 bug"修掉"（`src/neu_box/execution/docker.py`）。用户侧
-`docker run --annotation sandbox_cgroup=<name>` 和 `neubox docker run` 由
-goClient 提供。
+Worker 创建容器时，由 `rust/executor` 写入 `HostConfig.Annotations`。
+用户也可以通过 `docker run --annotation sandbox_cgroup=<name>` 或
+`neubox docker run` 传递这一字段。
+
 
 annotation 是**传输通道，不是凭证**。真正的校验在 Worker 侧 —— 见下面「这个入口
 有多危险」。
@@ -183,7 +182,7 @@ ENTRYPOINT 还没跑）。
 
    **CREATING 不能直接拒。** docker 命令任务的容器按设计**不搬进沙盒 cgroup**，
    所以它永远不调 `join_sandbox`，沙盒会一直停在 CREATING
-   （`src/neu_box/runtime/sandbox.py` 的注释：`Keep CREATING until the first join`）。
+   （见 `rust/isolation` 的生命周期处理）。
    直接拒 = **每一个 docker 命令任务**都在 hook 处 409、容器创建失败。
 
    容器不搬进 cgroup，但"登记"在这套授权关系里就是"我加入这个沙盒"的等价动作。

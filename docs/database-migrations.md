@@ -29,7 +29,7 @@ CREATE TABLE schema_migrations (
 
 迁移必须从 `0001` 开始且连续。已发布的迁移文件不可修改；程序发现名称或 checksum 与数据库记录不一致时会拒绝启动或升级。
 
-## SQL 与 Python 迁移
+## SQL 迁移
 
 普通 DDL、索引和简单数据修改使用 SQL：
 
@@ -77,34 +77,9 @@ mount namespace 是主键，同时是 BPF `container_owner` map 的 key；
 "恢复运行中任务并重设计时器"的迁移。升级前必须显式运行 `db migrate`，不能直接
 启动新 Worker。
 
-必须解析 JSON 或执行复杂数据转换时，可以使用 Python（以下为示意文件名）：
-
-```text
-00NN_normalize_task_target.py
-```
-
-```python
-import json
-
-
-def upgrade(conn):
-    rows = conn.execute("SELECT task_id, target_spec FROM tasks").fetchall()
-    for task_id, raw in rows:
-        value = json.loads(raw)
-        conn.execute(
-            "UPDATE tasks SET target_spec=? WHERE task_id=?",
-            (json.dumps(value, separators=(",", ":")), task_id),
-        )
-```
-
-这样重启恢复可以清理尚未落库的带 label 容器；已有容器记录和 Docker target
-任务会在迁移时回填。纯 Host sandbox 保持 `0`，释放时不依赖 Docker daemon。
-
-迁移接收由运行器管理的同一个 connection。不得调用 `commit()`、`rollback()`、`BEGIN`、`SAVEPOINT` 或 `executescript()`；运行器使用 SQLite authorizer 阻止迁移自行控制事务。一个版本的结构变化、数据变化和迁移记录在同一事务内提交，失败时整个版本回滚。
-
-发布构建会把迁移 `.py` 同时作为 PyInstaller 数据资源和动态导入模块收集，因此运行器
-既能读取原始字节计算 checksum，也能执行 `upgrade()`；打包测试会校验这两个入口，
-新增 Python 迁移不需要手工维护 hidden-import 清单。
+Worker 将 SQL 编译到 `rust/control`。新迁移需要同步检查迁移清单、结构校验
+和最新 schema，重新构建后使用 `tests/unit/test_worker_bundle.py` 校验真实二进制。
+既有迁移的内容和文件名参与历史校验，请勿改写。
 
 ## 开发流程
 

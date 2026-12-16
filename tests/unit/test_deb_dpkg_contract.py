@@ -55,9 +55,11 @@ def test_package_fields_reads_bare_values_from_a_real_deb(tmp_path):
     }
 
 
-def test_go_package_file_uses_showformat_not_labeled_multifield_output():
-    source = (ROOT / "native" / "client" / "internal" / "cli" / "node.go").read_text(
+def test_rust_package_file_uses_showformat_not_labeled_multifield_output():
+    source = (ROOT / "rust" / "client" / "src" / "cli" / "node.rs").read_text(
         encoding="utf-8",
     )
-    assert '"--show", "--showformat="+nodeDEBQueryFormat' in source
+    query = source.split("fn package_deb_file(", 1)[1].split("fn systemd_unit_active(", 1)[0]
+    assert '"--show".to_string()' in query
+    assert 'format!("--showformat={}", NODE_DEB_QUERY_FORMAT)' in query
     assert '"-f", path, "Package", "Version", "Architecture"' not in source

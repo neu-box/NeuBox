@@ -27,10 +27,8 @@
 
 ## 为什么需要私有运行库
 
-在 glibc 2.31 基线上构建出的 Worker，其 PyInstaller bootloader 可能只需要
-`GLIBC_2.17`，但 `_internal/libpython3.11.so.1.0`、C 扩展或 native sandbox 可能
-需要更高的 GLIBC/GLIBCXX。只在 2.17 的 bootloader 上做检查会漏掉这些内部
-ELF，因此校验范围是**整个 rootfs**。
+Rust 程序、私有 SQLite 和部署验收套件中的 ELF 各有独立的动态依赖。
+打包时对整个 rootfs 做兼容性校验，覆盖动态库、解释器和可执行文件。
 
 非 glibc 的普通共享库（libelf、libzstd、zlib、libstdc++、libgcc_s、SQLite 等）
 从构建环境收集后复制到：
@@ -41,7 +39,7 @@ ELF，因此校验范围是**整个 rootfs**。
 
 - 打包器为 native sandbox 设置 `$ORIGIN/lib`，为私有库自身设置 `$ORIGIN`；
   间接依赖也通过各自 RUNPATH 解析。
-- PyInstaller onedir 使用既有 `_internal/` 私有目录，不额外引入环境变量。
+- 部署验收套件的 PyInstaller onedir 使用既有 `_internal/` 私有目录，不额外引入环境变量。
 - 这些路径**不会**被写进 `LD_LIBRARY_PATH` 交给用户任务/厂商工具。Worker
   在启动任务、设备信息脚本和 native helper 时会过滤掉自己的私有目录，同时
   保留 unit/用户显式设置的 `LD_LIBRARY_PATH` 条目。
@@ -61,9 +59,8 @@ ELF，因此校验范围是**整个 rootfs**。
   `patchelf --set-soname libsqlite3.so.0` 与 `patchelf --set-rpath '$ORIGIN'`
 （分两次调用，避开基线 patchelf 0.12 同时编辑丢失一项的问题）归一化，并用
 patchelf/readelf 断言 SONAME 与唯一 RUNPATH。私有
-  `libsqlite3.so.0` 会进入 PyInstaller `_internal/` 或私有运行库目录，冻结
-  Worker 的 `_sqlite3` 和 CLI 驱动的数据库命令都加载它，而不是构建镜像自带的
-  SQLite 3.34.1（后者不支持迁移 0003 的 `ALTER TABLE ... DROP COLUMN`）。
+  `libsqlite3.so.0` 随包放在私有运行库目录。Worker 和 CLI 触发的数据库维护
+  通过同一个二进制加载它，避免旧 SQLite 不支持迁移 0003 的 `DROP COLUMN`。
 
 ## 固定输入与离线材料
 
@@ -73,17 +70,16 @@ patchelf/readelf 断言 SONAME 与唯一 RUNPATH。私有
 该目录通常位于 `$RUSTUP_HOME/toolchains/` 下。仅选定的工具链目录只读挂载到
 `/opt/neubox-rust`，容器使用独立的 `CARGO_HOME`。系统级 `/usr` 不适合作为挂载源。
 
-调度库仅用 Rust 标准库。打包时 Cargo 在容器内以 `--locked --offline` 编译，
-PyInstaller 把 `libneubox_scheduler.so` 放入 Worker 的 `_internal/`，
-`self-check` 在构建时检查库是否能加载。当前工具链由构建机提供，
-**不含在离线材料包里**。转移到另一台构建机时，请一并准备对应架构的 Rust 工具链。
+`--prepare` 按 `Cargo.lock` 将目标架构的 crate 归档和索引放入
+`build/portable-cache/cargo-<arch>`。容器运行 `cargo build --locked --offline`，
+发布时关闭默认 feature 并链接私有 SQLite。离线材料包可带走这个独立缓存中的
+公开注册表索引和压缩包。工具链由构建机提供，需要在新机器上单独准备。
 
 以下输入由 `deploy/container/versions.lock.json` 固定：
 
 | 输入 | 固定方式 |
 |---|---|
 | Python 基础镜像 | `python:3.11-bullseye@sha256:…`（glibc 2.31，含 `os.pidfd_open`） |
-| Go | `1.27.5` 官方二进制 tarball，arm64/amd64 各自 SHA256 |
 | libbpf | `1.8.0` 官方 API tarball，SHA256；未修改，按上游 `make` 构建 |
 | SQLite | `3.55.0` 官方 `sqlite-autoconf-3550000.tar.gz`，固定 URL/SHA256/官方 SHA3-256；未修改，按上游 `configure`/`make` 构建 |
 | Python 构建依赖 | `python-requirements.lock` 全量 freeze（含传递依赖），安装后按 metadata 校验版本 |
@@ -122,8 +118,10 @@ deploy/container/build_portable.sh --offline --format rpm --profile nvidia
 ```
 
 导入会拒绝 `..`、绝对路径、符号链接、设备节点和 SHA256 不匹配的档案；
-`verify` 在每次构建前重新校验缓存档案。离线 bundle 包含 Go、libbpf 和 SQLite
-三个固定档案；SQLite 档案名保持 lock 中的 `sqlite-autoconf-3550000.tar.gz`。 离线材料、builder 镜像、checksum/报告与源码只保存在本地
+`verify` 在每次构建前重新校验缓存档案。离线 bundle 包含固定的 libbpf 和 SQLite 档案，
+也会带上 `--prepare` 准备的 Cargo 索引和依赖归档。Rust 工具链由构建机提供。
+SQLite 档案名保持 lock 中的 `sqlite-autoconf-3550000.tar.gz`。
+离线材料、builder 镜像、checksum 报告与源码只保存在本地
 `build/`，不作为公开 release 附件；发布资产只包含 8 个 RPM/DEB 安装包
 （arm64/amd64 × nvidia/ascend × RPM/DEB）。需要重新制作 builder 镜像时，必须
 在联网环境重新执行 `--prepare`（或导入包含 builder 镜像的 bundle），这是
@@ -199,17 +197,17 @@ uv run --frozen --group build deploy/build_release.py \
 
 强制门禁由每个包的 `_compose_rootfs` 执行：对实际冻结 Worker 跑 SQLite 版本
 自检和全部临时库迁移场景。`build_portable.sh --cli-smoke` 是可选的主机侧
-Go 客户端 smoke（在临时非特权 mount+user namespace 中把临时 worker 目录绑定到
+Rust 客户端 smoke（在临时非特权 mount+user namespace 中把临时 worker 目录绑定到
 `/usr/libexec`，不写宿主、不改 HOME，需宿主支持 user namespace）；它不是发布
 构建的前置条件，宿主没有该能力时只记录 skipped，不阻断有效构建。父发布流程在
 干净 Docker 用户空间里用安装后的实际 CLI 独立验收新库/升级路径。
 
 对应测试在 `tests/unit/test_portable_runtime.py`、
-`tests/unit/test_frozen_sqlite_gate.py`、`tests/unit/test_pyinstaller_resources.py`
+`tests/unit/test_frozen_sqlite_gate.py`、`tests/unit/test_worker_bundle.py`
 与 `tests/unit/test_deb_contract.py`：使用真实的小型 ELF 样本验证闭包/RUNPATH/
 实际执行、私有 libpython 的符号版本门禁、禁止打包 glibc、静态/动态 libbpf
 不匹配、固定输入锁（含 SQLite 精确档案/版本）与离线 bundle 的安全性，并用
-真实 PyInstaller 冻结 Worker 跑 SQLite 版本与真实迁移场景。
+真实 Rust Worker 跑 SQLite 版本与真实迁移场景。
 
 ## 仍然存在的边界
 

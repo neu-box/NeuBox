@@ -1,0 +1,17 @@
+[package]
+name = "neubox-telemetry"
+version.workspace = true
+edition.workspace = true
+publish = false
+
+[dependencies]
+libc.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+
+[[bin]]
+name = "neu-box-telemetry"
+path = "src/main.rs"
+
+[dev-dependencies]
+tempfile.workspace = true

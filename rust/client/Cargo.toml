@@ -1,0 +1,21 @@
+[package]
+name = "neubox-client"
+version.workspace = true
+edition.workspace = true
+publish = false
+
+[dependencies]
+libc.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+regex.workspace = true
+ureq.workspace = true
+url.workspace = true
+time.workspace = true
+
+[[bin]]
+name = "neubox"
+path = "src/main.rs"
+
+[dev-dependencies]
+tempfile.workspace = true

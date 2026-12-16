@@ -3,8 +3,6 @@
 #
 # All third-party build inputs are opaque, externally verified artifacts:
 #
-#   /opt/neubox-inputs/go<version>.linux-<arch>.tar.gz
-#       Official Go binary release.  Extracted to /tmp/neubox-go.
 #   /opt/neubox-inputs/libbpf-<version>.tar.gz
 #       Official libbpf source archive, built here with its documented
 #       `make -C src BUILD_STATIC_ONLY=1 PREFIX=... install` command.  We do not
@@ -28,34 +26,10 @@ set -eu
 ROOT=${NEUBOX_ROOT:-/src}
 INPUTS=${NEUBOX_INPUTS:-/opt/neubox-inputs}
 SCRATCH=${TMPDIR:-/tmp}
-GO_DIR=${NEUBOX_GO_DIR:-$SCRATCH/neubox-go}
-
-machine=$(uname -m)
-case "$machine" in
-    x86_64) go_arch=amd64 ;;
-    aarch64|arm64) go_arch=arm64 ;;
-    *) echo "unsupported container architecture: $machine" >&2; exit 2 ;;
-esac
-
-# ── Go toolchain ──────────────────────────────────────────────────────────
-if [ ! -x "$GO_DIR/bin/go" ]; then
-    go_tarball=${NEUBOX_GO_TARBALL:-}
-    if [ -z "$go_tarball" ]; then
-        for candidate in "$INPUTS"/go*.linux-"$go_arch".tar.gz; do
-            [ -f "$candidate" ] || continue
-            go_tarball=$candidate
-            break
-        done
-    fi
-    if [ -z "$go_tarball" ] || [ ! -f "$go_tarball" ]; then
-        echo "no Go binary tarball found (expected $INPUTS/go*.linux-$go_arch.tar.gz)" >&2
-        exit 2
-    fi
-    mkdir -p "$GO_DIR"
-    tar -xzf "$go_tarball" -C "$GO_DIR" --strip-components=1
-fi
-export PATH="$GO_DIR/bin:/opt/neubox-rust/bin:$PATH"
-go version
+export PATH="/opt/neubox-rust/bin:$PATH"
+export CARGO_NET_OFFLINE=true
+rustc --version
+cargo --version
 
 # ── libbpf static prefix ──────────────────────────────────────────────────
 PREFIX=${LIBBPF_PREFIX:-/opt/neubox-libbpf}

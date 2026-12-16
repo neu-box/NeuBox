@@ -43,7 +43,7 @@ struct DeviceId {
     std::uint32_t minor;
 };
 
-// Must stay byte-for-byte aligned with native/sandbox/src/sandbox.hpp's
+// Must stay byte-for-byte aligned with the Rust sandbox loader's
 // BpfConfig (and therefore with the BPF object's struct bpf_config).  The
 // probe refuses to load if the object's .rodata value_size disagrees.
 struct BpfConfig {

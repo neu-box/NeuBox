@@ -50,7 +50,7 @@ sudo neubox node update ./neubox-<profile>-latest_amd64.deb
   `dpkg-deb` + `dpkg-query` + `apt-get`。
 - 同版本重装用 `apt-get install -y --reinstall --allow-downgrades <deb>`；不同
   版本用 `apt-get install -y --allow-downgrades <deb>`。不要求手工版本号，也不
-  绑定 `__version__`。
+  绑定 Cargo 的展示版本。
 - 安装后重新用 `dpkg-query` 校验已装包名/版本/架构；不一致直接失败，不会继续
   setup。
 - 旧 `/opt/neu-box/current` 或旧 `neu-box-worker.service` 没有 RPM/DEB 包记录。
@@ -86,7 +86,7 @@ DEB 试试”：打包器会扫描全部 ELF（含 PyInstaller 的 libpython 和
 容器入口，其他固定输入与 SHA256 见 `deploy/container/versions.lock.json`。
 
 ```bash
-# 首次（联网）：校验/下载 Go 与 libbpf 官方档案，拉固定基础镜像并构建 builder
+# 首次（联网）：校验/下载 SQLite、Rust 依赖与 libbpf 官方档案，拉固定基础镜像并构建 builder
 deploy/container/build_portable.sh --prepare --format deb --profile nvidia
 
 # 日常离线构建：默认 --network none；材料或 builder 镜像缺失直接失败
@@ -124,7 +124,7 @@ uv run --frozen --group build deploy/build_release.py \
 - 产物是 `dist/deb/neubox-<profile>_<version>-<release>_<arch>.deb` 和稳定别名
   `dist/deb/neubox-<profile>-latest_<arch>.deb`。
 
-构建自检会拒绝：没有 `os.pidfd_open` 的 Python、架构/ELF 类型不匹配、
+构建自检会拒绝：架构/ELF 类型不匹配、
 高于基线的 GLIBC/GLIBCXX、缺失 `DT_NEEDED` 闭包、非 `$ORIGIN` RUNPATH、
 私有目录里的 glibc/loader、动态 libbpf 冒充静态包、实际冻结 Worker 加载的
 SQLite 版本不是 lock 固定的 3.55.0 或真实迁移场景失败，以及私有库出现在系统级

@@ -128,9 +128,8 @@ def _run_hook(hook_binary, worker_url, state, timeout=30, stdin_text=None):
     """
     env = dict(os.environ)
     env['NEU_BOX_WORKER_URL'] = worker_url
-    # 别让外面的 NEU_BOX_CONFIG 漏进来指到别的配置文件；环境变量本来就覆盖文件，
-    # 这里只是让"读哪个文件"这件事在测试里是确定的。
-    env.pop('NEU_BOX_CONFIG', None)
+    # Avoid reading the host's live runtime.env even when testing as root.
+    env['NEU_BOX_CONFIG'] = os.devnull
     # 代理变量同理：hook 是被 dockerd 拉起来的，不该用开发机 shell 里的代理。
     # （不清理的话，「Worker 连不上」那条会被一个本地代理挡下来，报出来的错
     # 就不是拒连而是代理的 503 —— 测试要验的是连不上，不是代理配没配。）

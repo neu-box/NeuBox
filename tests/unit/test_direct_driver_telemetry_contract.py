@@ -9,10 +9,10 @@ ROOT = Path(__file__).resolve().parents[2]
 DEPLOY = ROOT / "deploy"
 
 
-def test_release_builds_telemetry_with_cgo_and_passes_it_to_packagers():
+def test_release_builds_telemetry_with_cargo_and_passes_it_to_packagers():
     source = (DEPLOY / "build_release.py").read_text(encoding="utf-8")
-    assert "native\" / \"telemetry" in source
-    assert "CGO_ENABLED\": \"1" in source
+    assert '"cargo", "build", "--workspace", "--bins"' in source
+    assert '"--locked", "--offline"' in source
     assert "neu-box-telemetry" in source
     assert "\"--telemetry-executable\"" in source
 

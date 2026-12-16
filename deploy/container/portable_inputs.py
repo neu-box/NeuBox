@@ -2,7 +2,7 @@
 """Manage the pinned, project-local materials for the portable release build.
 
 The repository only tracks this script and ``versions.lock.json``.  Large input
-archives (Go, libbpf) and builder images live in ``build/portable-cache`` (Git
+archives (SQLite, libbpf) and builder images live in ``build/portable-cache`` (Git
 ignored).  Three workflows are supported:
 
 * ``prepare`` — explicitly online: download missing pinned archives into the
@@ -15,7 +15,7 @@ ignored).  Three workflows are supported:
 
 The container entry script reads the cache through a ``links-<arch>`` directory
 with relative symlinks, so the same paths work inside the mounted container.
-SQLite is a pinned source archive like Go/libbpf: the entry builds it with its
+SQLite is a pinned source archive like libbpf: the entry builds it with its
 unmodified upstream configure/make/install flow, and the archive is part of the
 offline bundle.
 """
@@ -67,7 +67,7 @@ def load_lock(path: Path) -> dict:
         raise InputError(f"missing input lock: {path}") from exc
     except ValueError as exc:
         raise InputError(f"invalid input lock {path}: {exc}") from exc
-    for section, key in (("go", "archives"), ("libbpf", "sha256"),
+    for section, key in (("libbpf", "sha256"),
                          ("sqlite", "sha256"), ("python", "digest")):
         if section not in data or key not in data[section]:
             raise InputError(f"input lock is missing {section}.{key}")
@@ -118,20 +118,6 @@ def validate_image(image: str, arch: str, lock_path: Path) -> dict:
     return {"image": image, "id": image_data.get("Id"), "labels": labels}
 
 
-def _go_entry(lock: dict, arch: str) -> dict:
-    try:
-        entry = lock["go"]["archives"][arch]
-    except KeyError as exc:
-        raise InputError(f"lock has no Go archive for {arch}") from exc
-    return {
-        "name": f"go{lock['go']['version']}.linux-{arch}.tar.gz",
-        "url": entry["url"],
-        "sha256": entry["sha256"],
-        "kind": "go",
-        "arch": arch,
-    }
-
-
 def _libbpf_entry(lock: dict) -> dict:
     return {
         "name": f"libbpf-{lock['libbpf']['version']}.tar.gz",
@@ -157,7 +143,9 @@ def _sqlite_entry(lock: dict) -> dict:
 
 
 def required_materials(lock: dict, arch: str) -> list[dict]:
-    return [_go_entry(lock, arch), _libbpf_entry(lock), _sqlite_entry(lock)]
+    if arch not in ("arm64", "amd64"):
+        raise InputError(f"unsupported architecture: {arch}")
+    return [_libbpf_entry(lock), _sqlite_entry(lock)]
 
 
 def image_ref(lock: dict) -> str:
@@ -357,6 +345,33 @@ def _bundle_member(root: Path, relative: str, description: str) -> Path:
     return candidate
 
 
+def _registry_inventory(root: Path) -> dict[str, str]:
+    """Only transfer public registry metadata and compressed archives.
+
+    Exclude unpacked sources, build artifacts, configuration and credentials.
+    Cargo verifies crate payloads against the repository lock on offline use.
+    """
+    files = {}
+    for pattern in ("index/index.crates.io-*/config.json",
+                    "index/index.crates.io-*/.cache/**/*",
+                    "cache/index.crates.io-*/*.crate"):
+        for item in root.glob(pattern):
+            if item.is_file():
+                if item.is_symlink() or root.resolve() not in item.resolve().parents:
+                    raise InputError("unexpected link in the public Cargo cache")
+                files[item.relative_to(root).as_posix()] = sha256_file(item)
+    return files
+
+
+def _copy_registry(source: Path, target: Path, files: dict[str, str]) -> None:
+    for relative in files:
+        destination = target / relative
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        if destination.is_symlink() or target.resolve() not in destination.resolve().parents:
+            raise InputError("invalid Cargo registry destination")
+        shutil.copyfile(source / relative, destination)
+
+
 def export_bundle(
     cache: Path,
     lock: Path,
@@ -387,6 +402,10 @@ def export_bundle(
                 for material in required_materials(data, arch)
             ],
         }
+        registry = cache / f"cargo-{arch}" / "registry"
+        if files := _registry_inventory(registry):
+            manifest["cargo"] = {"lock_sha256": lock_digest(ROOT / "Cargo.lock"), "files": files}
+            _copy_registry(registry, staging / "registry", files)
         if builder_image:
             provenance = validate_image(builder_image, arch, lock)
             image_archive = staging / "builder-image.tar"
@@ -449,6 +468,15 @@ def import_bundle(cache: Path, bundle: Path, *, load_image: bool = True) -> None
             shutil.copy2(path, destination)
             print(f"imported: {destination}", flush=True)
         arch = manifest.get("architecture")
+        if arch not in ("arm64", "amd64"):
+            raise InputError("invalid offline bundle architecture")
+        if cargo := manifest.get("cargo"):
+            if cargo["lock_sha256"] != lock_digest(ROOT / "Cargo.lock"):
+                raise InputError("offline bundle Cargo.lock does not match this checkout")
+            files = _registry_inventory(root / "registry")
+            if files != cargo["files"]:
+                raise InputError("offline Cargo registry SHA256 mismatch")
+            _copy_registry(root / "registry", cache / f"cargo-{arch}" / "registry", files)
         bundled_lock = root / "versions.lock.json"
         image = manifest.get("builder_image")
         if image and load_image:

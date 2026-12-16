@@ -13,20 +13,7 @@
     "image": "python:3.11-bullseye",
     "digest": "sha256:df0bd610af061603b29d63eb82027b64d5a3f15506e39270422b10b2a55079fc",
     "glibc": "2.31",
-    "note": "Verified base image; the image manifest also carries os.pidfd_open support required by the frozen Worker."
-  },
-  "go": {
-    "version": "1.27.5",
-    "archives": {
-      "arm64": {
-        "url": "https://go.dev/dl/go1.27.5.linux-arm64.tar.gz",
-        "sha256": "6646f0fca41f88090aef3ebbfc2b93a80b33c329f16f8a140302809eea0ebbdb"
-      },
-      "amd64": {
-        "url": "https://go.dev/dl/go1.27.5.linux-amd64.tar.gz",
-        "sha256": "174b28eaedab04ef98bf14ee72d24122d14f66fcde618c76028b61d9f88fff91"
-      }
-    }
+    "note": "Verified base image for packaging, ELF validation and the deployment test runner."
   },
   "libbpf": {
     "version": "1.8.0",

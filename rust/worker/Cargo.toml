@@ -1,0 +1,29 @@
+[package]
+name = "neubox-worker"
+version.workspace = true
+edition.workspace = true
+publish = false
+
+[[bin]]
+name = "neuboxd"
+path = "src/main.rs"
+
+[dependencies]
+anyhow.workspace = true
+serde_json.workspace = true
+tiny_http.workspace = true
+url.workspace = true
+percent-encoding.workspace = true
+neubox-control = { path = "../control", default-features = false }
+neubox-devices = { path = "../devices", default-features = false }
+neubox-executor = { path = "../executor", default-features = false }
+neubox-isolation = { path = "../isolation", default-features = false }
+neubox-queue = { path = "../queue", default-features = false }
+
+[features]
+default = ["bundled-sqlite"]
+bundled-sqlite = [
+    "neubox-control/bundled-sqlite", "neubox-devices/bundled-sqlite",
+    "neubox-executor/bundled-sqlite", "neubox-isolation/bundled-sqlite",
+    "neubox-queue/bundled-sqlite",
+]

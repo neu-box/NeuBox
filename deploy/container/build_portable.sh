@@ -4,7 +4,7 @@
 # Materials are project-local and hash-locked in
 # deploy/container/versions.lock.json:
 #
-#   build/portable-cache/archives/<sha256>/...   Go and libbpf release archives
+#   build/portable-cache/archives/<sha256>/...   SQLite and libbpf release archives
 #   build/portable-cache/links-<arch>/...        stable names used by the builder
 #   build/portable-cache/images/...              optional saved builder images
 #
@@ -66,7 +66,7 @@ usage: deploy/container/build_portable.sh [options] [-- build_release args]
   --disable-selinux-label  add docker run --security-opt label=disable for hosts
                            whose SELinux policy blocks bind-mount writes even
                            when the current namespace reports Disabled
-  --cli-smoke              opt-in host smoke of the frozen Go client's SQLite
+  --cli-smoke              opt-in host smoke of the frozen Rust client's SQLite
                            DB flow (requires unprivileged mount/user namespace;
                            never required for a build; the frozen Worker gate
                            always runs inside the package builder)
@@ -217,7 +217,13 @@ if [ "$RUST_ROOT" = / ] || [ "$RUST_ROOT" = /usr ] || [ "$RUST_ROOT" = /usr/loca
     echo "NEUBOX_RUST_SYSROOT must point to a standalone Rust toolchain for $RUST_TARGET" >&2
     exit 2
 fi
-mkdir -p "$SCRATCH/tmp" "$SCRATCH/xdg-cache" "$SCRATCH/pyinstaller" "$SCRATCH/cargo"
+mkdir -p "$SCRATCH/tmp" "$SCRATCH/xdg-cache" "$SCRATCH/pyinstaller" "$CACHE/cargo-$ARCH"
+# Only this dedicated cache is passed to the network-disabled builder.
+# Never mount the user's Cargo home, which can include access credentials.
+if [ "$PREPARE" = "1" ]; then
+    CARGO_HOME="$CACHE/cargo-$ARCH" "$RUST_ROOT/bin/cargo" fetch --locked \
+        --manifest-path "$ROOT/Cargo.toml" --target "$RUST_TARGET"
+fi
 RUN_ARGS=(
     --rm
     --platform "$PLATFORM"
@@ -234,6 +240,7 @@ RUN_ARGS=(
     -v "$ROOT:/src"
     -v "$CACHE:/opt/neubox-cache:ro"
     -v "$SCRATCH:/var/tmp/neubox"
+    -v "$CACHE/cargo-$ARCH:/var/tmp/neubox/cargo"
     -w /src
 )
 if [ "$SELINUX_LABEL" = "0" ]; then
@@ -261,12 +268,12 @@ COMMAND+=("${EXTRA[@]}")
 docker run "${RUN_ARGS[@]}" "$IMAGE" "${COMMAND[@]}"
 
 # The mandatory frozen Worker SQLite/version+real-migration gate runs inside
-# every package build (_compose_rootfs).  The host Go-client namespace smoke is
+# every package build (_compose_rootfs).  The host Rust-client namespace smoke is
 # explicitly opt-in so no build depends on new namespace capabilities.
 if [ "$CLI_SMOKE" = "1" ]; then
     python3 "$ROOT/deploy/frozen_sqlite_gate.py" \
         --worker-bundle "$ROOT/build/release/pyinstaller-dist/neuboxd" \
-        --client "$ROOT/build/release/client/neubox" \
+        --client "$ROOT/build/release/cargo/release/neubox" \
         --lock "$LOCK" \
         --expected-sqlite-version "$SQLITE_VERSION" \
         --cli-smoke

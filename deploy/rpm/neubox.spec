@@ -131,9 +131,8 @@ test -f %{buildroot}%{_datadir}/neu-box/worker.env.example
 test ! -e %{buildroot}%{_sysconfdir}/neu-box/runtime.env
 
 %pre
-# Replacing an onedir PyInstaller bundle below a live process is unsafe: it can
-# import another bundled module after RPM has changed the files. Stop the
-# Worker first, and make sure no maintenance child is still running.
+# Drain the Worker and wait for its maintenance child before replacing
+# shared libraries, runtime helpers, or an older Python Worker bundle.
 if /usr/bin/systemctl is-active --quiet \
     neuboxd.service >/dev/null 2>&1; then
     echo "neuboxd.service 正在运行；安装前请执行 'sudo neubox node pause'" >&2

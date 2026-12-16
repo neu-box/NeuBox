@@ -1,8 +1,6 @@
 """Thin wrapper + direct-driver collector protocol and hot-replace tests.
 
-These tests do not need GPUs, root, or vendor tools. C ABI integration tests
-live in native/telemetry/telemetry_test.go and compile our own fake NVML/DCMI
-shared libraries from documented ABI types.
+These tests use the Rust collector, without GPUs, root or vendor tools.
 """
 
 from __future__ import annotations
@@ -25,7 +23,6 @@ import pytest
 ROOT = Path(__file__).resolve().parents[2]
 GPU_SCRIPT = ROOT / "src" / "neu_box" / "resources" / "info" / "gpu_info.sh"
 NPU_SCRIPT = ROOT / "src" / "neu_box" / "resources" / "info" / "npu_info.sh"
-COLLECTOR_SOURCE = ROOT / "native" / "telemetry"
 HOT_REPLACE = ROOT / "deploy" / "hot_replace_telemetry.py"
 
 
@@ -35,26 +32,11 @@ def _make_executable(path: Path, text: str) -> None:
 
 
 @pytest.fixture(scope="module")
-def collector_binary(tmp_path_factory):
-    if shutil.which("go") is None or (
-        shutil.which("gcc") is None and shutil.which("cc") is None
-    ):
-        pytest.skip("Go and a C compiler are required to build the collector")
-    output_dir = tmp_path_factory.mktemp("telemetry-collector")
-    binary = output_dir / "neu-box-telemetry"
-    environment = os.environ.copy()
-    environment.update({
-        "CGO_ENABLED": "1",
-        "GOOS": "linux",
-        "GOTOOLCHAIN": "local",
-        "GOCACHE": str(output_dir / "go-cache"),
-    })
-    subprocess.run(
-        [shutil.which("go"), "build", "-trimpath", "-buildvcs=false",
-         "-o", str(binary), "."],
-        cwd=str(COLLECTOR_SOURCE), env=environment, check=True,
-        capture_output=True, text=True, timeout=120,
-    )
+def collector_binary():
+    binary = Path(os.environ.get("NEU_BOX_TEST_COLLECTOR", ROOT / "target/debug/neu-box-telemetry"))
+    if not os.access(binary, os.X_OK):
+        subprocess.run(["cargo", "build", "--locked", "--bin", "neu-box-telemetry"],
+                       cwd=ROOT, check=True, timeout=300)
     assert os.access(binary, os.X_OK)
     return binary
 

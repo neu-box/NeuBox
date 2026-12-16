@@ -6,7 +6,6 @@
 // semantics, not a copied copy of the BPF expression.
 
 #include "../bpf/device_policy_rules.h"
-#include "../src/sandbox.hpp"
 
 #include <cstddef>
 #include <iostream>
@@ -14,12 +13,10 @@
 
 namespace {
 
-static_assert(sizeof(struct bpf_config) ==
-              sizeof(neu_box::sandbox::BpfConfig));
-static_assert(offsetof(struct bpf_config, host_mnt_ns) ==
-              offsetof(neu_box::sandbox::BpfConfig, host_mnt_ns));
-static_assert(offsetof(struct bpf_config, host_user_ns) ==
-              offsetof(neu_box::sandbox::BpfConfig, host_user_ns));
+// ABI shared with the Rust libbpf loader.
+static_assert(sizeof(struct bpf_config) == 216);
+static_assert(offsetof(struct bpf_config, host_mnt_ns) == 200);
+static_assert(offsetof(struct bpf_config, host_user_ns) == 208);
 
 auto failures = 0;
 

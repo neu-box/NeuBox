@@ -10,6 +10,7 @@ __pycache__/
 .venv/
 build/
 /target/
+/native/sandbox/.cache/
 dist/
 .env
 *.log

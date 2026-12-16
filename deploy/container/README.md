@@ -8,12 +8,12 @@ touches a service.
 
 | File | Purpose |
 |---|---|
-| `versions.lock.json` | Pinned base image, Go/libbpf/SQLite URLs/SHA256 (and SQLite official SHA3-256), distro/tool packages |
+| `versions.lock.json` | Pinned base image, libbpf/SQLite URLs/SHA256 (and SQLite official SHA3-256), distro/tool packages |
 | `python-requirements.lock` | Full metadata-backed Python freeze (including transitive wheels) |
 | `Dockerfile.bullseye` | Bullseye builder image; uses `archive.debian.org`, metadata-verifies Python pins |
 | `install_python.py` | Installs and verifies the exact frozen Python versions |
 | `portable_inputs.py` | Prepare/verify/export/import materials, minimal Docker context, safe bundle import |
-| `container_entry.sh` | Extracts Go, builds opaque upstream libbpf into `<prefix>/lib` (explicit LIBDIR), builds opaque upstream SQLite 3.55.0 private `libsqlite3.so.0`, normalizes its SONAME/RUNPATH, verifies it against the lock version, runs `build_release.py` |
+| `container_entry.sh` | Uses the mounted Rust toolchain, builds opaque upstream libbpf into `<prefix>/lib` (explicit LIBDIR), builds opaque upstream SQLite 3.55.0 private `libsqlite3.so.0`, normalizes its SONAME/RUNPATH, verifies it against the lock version, runs `build_release.py` |
 | `build_portable.sh` | Host entry point; offline by default |
 
 ## Workflow
@@ -80,7 +80,7 @@ implementation source is inspected, edited or vendored into this repository.
 
 The mandatory frozen Worker SQLite version/migration gate runs inside every
 package build (`_compose_rootfs`).  `build_portable.sh --cli-smoke` is an opt-in
-host-side Go client smoke which exercises the actual frozen client against
+host-side Rust client smoke which exercises the actual frozen client against
 temporary databases in a private unprivileged mount/user namespace when
 available; it is never required for a build and preserves HOME.  It never
 installs to the host or touches a live database.

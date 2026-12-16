@@ -668,11 +668,9 @@ def _tiny_archive(path: Path, name: str) -> str:
 
 
 def _test_lock(tmp_path: Path) -> Path:
-    go_dir = tmp_path / "downloads"
-    go = go_dir / "go1.2.3.linux-arm64.tar.gz"
-    libbpf = go_dir / "libbpf-9.9.9.tar.gz"
-    sqlite = go_dir / "sqlite-autoconf-3990000.tar.gz"
-    go_sha = _tiny_archive(go, "go.txt")
+    downloads = tmp_path / "downloads"
+    libbpf = downloads / "libbpf-9.9.9.tar.gz"
+    sqlite = downloads / "sqlite-autoconf-3990000.tar.gz"
     libbpf_sha = _tiny_archive(libbpf, "libbpf.txt")
     sqlite_sha = _tiny_archive(sqlite, "sqlite.txt")
     lock = {
@@ -681,13 +679,6 @@ def _test_lock(tmp_path: Path) -> Path:
         "python": {
             "image": "python:3.11-bullseye",
             "digest": "sha256:" + "0" * 64,
-        },
-        "go": {
-            "version": "1.2.3",
-            "archives": {
-                "arm64": {"url": go.as_uri(), "sha256": go_sha},
-                "amd64": {"url": go.as_uri(), "sha256": go_sha},
-            },
         },
         "libbpf": {"version": "9.9.9", "url": libbpf.as_uri(),
                    "sha256": libbpf_sha},
@@ -725,13 +716,8 @@ def test_committed_lock_pins_verified_materials():
     }
     assert {
         material["kind"] for material in inputs.required_materials(lock, "arm64")
-    } == {"go", "libbpf", "sqlite"}
-    assert lock["go"]["archives"]["arm64"]["sha256"] == (
-        "6646f0fca41f88090aef3ebbfc2b93a80b33c329f16f8a140302809eea0ebbdb"
-    )
-    assert lock["go"]["archives"]["amd64"]["sha256"] == (
-        "174b28eaedab04ef98bf14ee72d24122d14f66fcde618c76028b61d9f88fff91"
-    )
+    } == {"libbpf", "sqlite"}
+    assert "go" not in lock
     assert set(inputs.required_materials(lock, "arm64")[0]) >= {
         "name", "url", "sha256",
     }
@@ -748,12 +734,11 @@ def test_online_prepare_verifies_hashes_and_creates_relative_links(tmp_path):
     cache = tmp_path / "cache"
     inputs.prepare(cache, lock_path, "arm64", with_image=False)
     links = cache / "links-arm64"
-    go_link = links / "go1.2.3.linux-arm64.tar.gz"
     libbpf_link = links / "libbpf-9.9.9.tar.gz"
     sqlite_link = links / "sqlite-autoconf-3990000.tar.gz"
-    assert go_link.is_symlink() and libbpf_link.is_symlink()
+    assert libbpf_link.is_symlink()
     assert sqlite_link.is_symlink()
-    assert not go_link.resolve().is_relative_to(links)
+    assert not libbpf_link.resolve().is_relative_to(links)
     inputs.verify(cache, lock_path, "arm64")
 
     # A modified archive must be refused, not silently accepted.
@@ -768,6 +753,11 @@ def test_offline_bundle_round_trip(tmp_path):
     lock_path = _test_lock(tmp_path)
     cache = tmp_path / "cache"
     inputs.prepare(cache, lock_path, "arm64", with_image=False)
+    cargo = cache / "cargo-arm64"
+    archive = Path("registry/cache/index.crates.io-fixture/test-1.crate")
+    (cargo / archive).parent.mkdir(parents=True)
+    (cargo / archive).write_bytes(b"fixture")
+    (cargo / "credentials.toml").write_bytes(b"do not export this file")
     bundle = tmp_path / "offline" / "neubox-portable-arm64.tar"
     inputs.export_bundle(cache, lock_path, "arm64", bundle, builder_image=None)
     assert bundle.is_file()
@@ -775,7 +765,10 @@ def test_offline_bundle_round_trip(tmp_path):
     restored = tmp_path / "restored"
     inputs.import_bundle(restored, bundle, load_image=False)
     inputs.verify(restored, lock_path, "arm64")
-    assert (restored / "links-arm64" / "go1.2.3.linux-arm64.tar.gz").is_file()
+    assert (restored / "cargo-arm64" / archive).read_bytes() == b"fixture"
+    with tarfile.open(bundle) as stream:
+        assert all("credentials" not in path for path in stream.getnames())
+    assert (restored / "links-arm64" / "libbpf-9.9.9.tar.gz").is_file()
     assert (restored / "links-arm64" / "sqlite-autoconf-3990000.tar.gz").is_file()
 
 
@@ -1278,23 +1271,9 @@ def test_container_entry_copies_only_archive_license_texts():
 def test_container_entry_installs_libbpf_into_prefix_lib(tmp_path):
     if shutil.which("make") is None or shutil.which("tar") is None:
         pytest.skip("make/tar are required for the entry preflight")
-    machine = platform.machine().lower()
-    go_arch = "arm64" if machine in {"aarch64", "arm64"} else "amd64"
     inputs_dir = tmp_path / "inputs"
     inputs_dir.mkdir()
 
-    go_tree = tmp_path / "go-tree" / "go" / "bin"
-    go_tree.mkdir(parents=True)
-    fake_go = go_tree / "go"
-    fake_go.write_text(
-        "#!/bin/sh\n"
-        'case "$1" in version) echo "go version go1.2.3 linux/' + go_arch + '"; exit 0;; esac\n'
-        "exit 0\n",
-        encoding="utf-8",
-    )
-    fake_go.chmod(0o755)
-    with tarfile.open(inputs_dir / f"go1.2.3.linux-{go_arch}.tar.gz", "w:gz") as tar:
-        tar.add(tmp_path / "go-tree" / "go", arcname="go")
 
     source = tmp_path / "libbpf-source" / "libbpf-9.9.9"
     (source / "src").mkdir(parents=True)
@@ -1403,22 +1382,8 @@ def test_container_entry_installs_libbpf_into_prefix_lib(tmp_path):
 def test_container_entry_rejects_a_stale_sqlite_prefix(tmp_path):
     if shutil.which("pkg-config") is None:
         pytest.skip("pkg-config is required for the entry preflight")
-    machine = platform.machine().lower()
-    go_arch = "arm64" if machine in {"aarch64", "arm64"} else "amd64"
     inputs_dir = tmp_path / "inputs"
     inputs_dir.mkdir()
-    go_tree = tmp_path / "go-tree" / "go" / "bin"
-    go_tree.mkdir(parents=True)
-    fake_go = go_tree / "go"
-    fake_go.write_text(
-        "#!/bin/sh\n"
-        'case "$1" in version) echo "go version go1.2.3 linux/' + go_arch + '"; exit 0;; esac\n'
-        "exit 0\n",
-        encoding="utf-8",
-    )
-    fake_go.chmod(0o755)
-    with tarfile.open(inputs_dir / f"go1.2.3.linux-{go_arch}.tar.gz", "w:gz") as tar:
-        tar.add(tmp_path / "go-tree" / "go", arcname="go")
     prefix = tmp_path / "prefix"
     (prefix / "lib").mkdir(parents=True)
     (prefix / "lib" / "libbpf.a").write_bytes(b"archive")

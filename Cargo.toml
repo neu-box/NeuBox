@@ -1,3 +1,28 @@
 [workspace]
-members = ["rust/scheduler"]
+members = ["rust/*"]
 resolver = "3"
+
+[workspace.package]
+version = "0.5.0"
+edition = "2024"
+
+[workspace.metadata.neubox]
+api_version = 2
+
+[workspace.dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+libc = "0.2"
+anyhow = "1"
+regex = "1"
+tempfile = "3"
+ureq = { version = "2", features = ["json"] }
+url = "2"
+tiny_http = "0.12"
+sha2 = "0.10"
+rusqlite = { version = "0.38", features = ["backup", "modern_sqlite"] }
+uuid = { version = "1", features = ["v4"] }
+time = { version = "0.3", features = ["formatting", "parsing", "macros", "local-offset"] }
+wait-timeout = "0.2"
+shell-words = "1"
+percent-encoding = "2"

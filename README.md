@@ -10,7 +10,7 @@
 
 <p align="center">
   <img alt="Platform" src="https://img.shields.io/badge/platform-Linux-2d333b">
-  <img alt="Python" src="https://img.shields.io/badge/Python-3.11%2B-3776ab">
+  <img alt="Rust" src="https://img.shields.io/badge/Rust-2024-b7410e">
   <img alt="Worker API" src="https://img.shields.io/badge/Worker%20API-v2-50d1b2">
   <a href="https://github.com/neu-box/NeuBox/releases"><img alt="Releases" src="https://img.shields.io/github/v/release/neu-box/NeuBox?display_name=tag&sort=semver"></a>
 </p>
@@ -19,7 +19,7 @@ Neu Box 为 GPU、NPU 等异构设备节点提供统一的资源入口。它将�
 cgroup v2 进程隔离、eBPF 访问控制、异步任务队列和发布运维组合为一个节点侧
 Worker，同时提供 WebUI、命令行客户端和面向 Agent 的标准 HTTP 使用方式。
 
-本仓库同时维护 Worker、Go 客户端和 OCI runtime；WebUI 独立维护。
+本仓库同时维护 Rust Worker、命令行客户端和 OCI runtime；WebUI 独立维护。
 
 OCI runtime 通过 `NEU_BOX_DRIVER_HANDLER` 调用独立的驱动处理程序：默认使用
 `neu-box-nvidia-guard`（NVIDIA），昇腾节点显式选 `neu-box-ascend-guard`
@@ -278,12 +278,12 @@ Worker、客户端与 RPM 的展示版本可以不同。部署前用 `neubox che
 
 ## 开发与测试
 
-源码运行 Worker 前，在仓库根目录执行 `cargo build --release --locked --offline`。
-调度库在 Worker 进程内运行。修改 Rust 后需要重新编译并重启开发进程。
-安装 RPM 或 DEB 的节点无需安装 Rust。详见[迁移边界与开发步骤](docs/rust.md)。
+源码构建执行 `cargo fetch --locked` 和 `cargo build --workspace --release --locked --offline --bins`。
+服务和命令行程序在 `target/release/`，部署节点无需安装 Rust。
+组件关系和本地回归命令见 [Rust 工作区](docs/rust.md)。
 
-发布包必须在 glibc 2.31 基线上构建。推荐用仓库自带的容器入口；它使用
-`deploy/container/versions.lock.json` 里固定的基础镜像、Go 与 libbpf
+发布构建推荐用仓库自带的容器入口。它使用
+`deploy/container/versions.lock.json` 里固定的基础镜像、SQLite 与 libbpf
 版本/SHA256，材料缓存默认在 `build/portable-cache`（Git 忽略）：
 
 ```bash
@@ -334,10 +334,10 @@ uv run --frozen python tests/deployment/run.py --url http://127.0.0.1:59075
 ## 仓库结构
 
 ```text
-src/neu_box/          Worker 应用、任务执行、沙盒与设备管理
-native/client/        Go 命令行客户端
-native/runtime/       Go OCI runtime、登记 hook 与厂商驱动处理程序
-native/sandbox/       C++17 沙盒 CLI、libbpf 用户态实现与 BPF 源码
+rust/                 Worker、客户端、调度、沙盒、采集器和 OCI 组件
+src/neu_box/          SQL 迁移和设备采集入口
+native/sandbox/bpf/   eBPF C 设备访问策略
+tests/                真实二进制集成测试、兼容性参考与节点验收
 deploy/               RPM/DEB 构建、配置和 systemd unit
 docs/                 API、部署、配置、测试与数据库迁移文档
 thirds/webui/         WebUI submodule
@@ -361,7 +361,7 @@ thirds/webui/         WebUI submodule
 
 ## 版本与发布
 
-- `__version__`（`src/neu_box/__init__.py`）是低频展示信息，构建时注入客户端
+- 客户端和 Worker 从根目录 `Cargo.toml` 的 `workspace.package.version` 读取展示版本
 - `API_VERSION` 与数据库 schema 版本是真正的兼容性依据
 - 构建入口为 `deploy/build_release.py --format rpm|deb`（缺省 rpm）；产物分别写入
   `dist/rpm/` 或 `dist/deb/`

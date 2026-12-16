@@ -1,0 +1,12 @@
+[package]
+name = "neubox-sandbox"
+version.workspace = true
+edition.workspace = true
+publish = false
+
+[dependencies]
+libc.workspace = true
+
+[[bin]]
+name = "neu-box-sandbox"
+path = "src/main.rs"

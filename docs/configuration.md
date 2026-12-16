@@ -53,8 +53,7 @@ HTTP 等待可能延长到约 12 秒。调用方的 HTTP 超时必须大于“�
 ## 直连驱动遥测采集器
 
 随包的 `gpu_info.sh` / `npu_info.sh` 是薄包装，实际调用
-`/usr/libexec/neu-box/neu-box-telemetry`（Go + cgo/dlopen，仅标准库；不带第三方
-包）。它用 `dlopen` 动态加载宿主机已安装的 `libnvidia-ml.so.1` / `libdcmi.so`
+`/usr/libexec/neu-box/neu-box-telemetry`（Rust，按需加载驱动）。它用 `dlopen` 动态加载宿主机已安装的 `libnvidia-ml.so.1` / `libdcmi.so`
 等驱动库，只调用只读查询函数；包里不携带 NVML/DCMI/驱动 `.so`，也不调用
 `nvidia-smi` / `npu-smi` 子进程，没有文本/CSV/XML 回退解析。
 
@@ -116,16 +115,16 @@ handler 全都在），只有装进去的默认配置不同，RPM `Name` 都是 
 
 取值顺序按组件区分（不要当成一套统一规则）：
 
-- **Go runtime**（wrapper/hook/两个 handler，`config.Load`）：内置兜底常量
+- **Rust runtime**（wrapper/hook/两个 handler，`config.Load`）：内置兜底常量
   < 包内 `runtime.env.example` < `/etc/neu-box/runtime.env` < 该进程的环境
   变量。所以 Ascend profile 的包在没有任何显式配置时得到 Ascend handler，
   而环境变量或文件里显式写的 `NEU_BOX_DRIVER_HANDLER`（含 `none`）永远赢。
-- **Python setup**（`neubox node setup`）：只读 `/etc/neu-box/runtime.env` 的
+- **Rust setup**（`neubox node setup`）：只读 `/etc/neu-box/runtime.env` 的
   现有值；缺失的 handler 用包内 `runtime.env.example` 补，再没有才用内置
   常量。它不把对应的进程环境变量持久化进文件，`NEU_BOX_WORKER_URL` 仍然由
   `NEU_BOX_PORT` 算出来。文件里已有的 handler/超时（含 `none`、自定义路径、
   注释）原样保留。
-- **Worker**（`src/neu_box/config.py`）：仍是 `load_role_environment`
+- **Worker**（`rust/control`）：使用 `load_worker_env`
   （`/etc/neu-box/worker.env`，环境变量优先且不覆盖已存在值）。唯一的例外是
   `NEU_BOX_AUXILIARY_DEVICES`：进程环境/worker.env 都没给时才读
   `/usr/share/neu-box/worker.env.example`，**不写回** `os.environ` —— 旧

@@ -1,8 +1,8 @@
 # Neu Box OCI runtime
 
-本目录是 `neu_box` 仓库的一部分。发布入口为仓库根的
-`deploy/build_release.py`；它在同一次发布中构建 Worker、client 和本目录的 runtime，
-由 `neubox` RPM 一起安装。
+实现位于 [rust/runtime](../../rust/runtime)。仓库根目录的
+`deploy/build_release.py` 一起构建 Worker、客户端和 runtime，
+随 `neubox` RPM 或 DEB 安装。
 
 容器接入 neu-box 沙盒的 **runtime 侧**。合包安装以下四个私有程序：
 
@@ -84,7 +84,7 @@ sudo dnf remove neuboxd
 份程序。
 
 `NEU_BOX_CAP_GUARD` 不再是通用 runtime 配置：它是 **Ascend handler 自己**的键
-（由 `native/runtime/internal/ascendguard` 通过同一套 dotenv 规则读取，默认
+（由 `rust/runtime/src/ascendguard.rs` 通过同一套 dotenv 规则读取，默认
 `drop`）。`neubox node setup` 不读、不校验、不写它；选 NVIDIA handler 的机器上
 文件里残留的旧值不会拦住 setup，也不会被改写。Ascend 模式下需要 `deny`/`off`
 时在 `runtime.env` 里自己加这个键，setup 会把它当站点配置原样保留。

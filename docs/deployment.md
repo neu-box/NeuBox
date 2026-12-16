@@ -169,7 +169,7 @@ profile 装昇腾那一套。**新装** ascend profile 时昇腾默认值直接�
 `neu-box-ascend-guard`，缺 `NEU_BOX_AUXILIARY_DEVICES` 由包内
 `worker.env.example` 补成三个管理设备；setup 会验证启用的 handler 存在且可执行。
 
-取值顺序按组件区分：Go runtime 是"内置常量 < 包内 `runtime.env.example` <
+取值顺序按组件区分：Rust runtime 是"内置常量 < 包内 `runtime.env.example` <
 `/etc/neu-box/runtime.env` < 该进程环境变量"；`neubox node setup` 只读
 `runtime.env` 的现有值，缺失的 handler 用包内模板补，不把环境变量持久化到
 文件。GPU 节点还需要安装官方 Container Toolkit（legacy 模式），见
@@ -283,7 +283,7 @@ docker info --format '{{.DefaultRuntime}}'   # 期望 neu-box-runtime
 
 构建机需要 Linux，架构通常与目标机一致。依赖如下：
 
-发布构建不依赖宿主机的 Python/Go/libbpf 版本：固定输入在
+发布构建不依赖宿主机的 Python/libbpf 版本：固定输入在
 `deploy/container/versions.lock.json`，构建在 glibc 2.31 的 bullseye 容器中
 执行。构建机需要 Docker、标准的 `python3` 和[原生 Rust 工具链](build.md#固定输入与离线材料)。
 运行节点无需安装 Rust。
@@ -327,9 +327,9 @@ glibc 基线和私有 soname 固化进宏，可以脱离 `--define` 直接 `rpmb
 
 | 字段 | 来源 | 作用 |
 |---|---|---|
-| RPM `Version` | `src/neu_box/__init__.py` 的 `__version__` | 低频信息，包格式要求 |
+| RPM `Version` | `Cargo.toml` 的 `workspace.package.version` | 低频信息，包格式要求 |
 | RPM `Release` | 默认自动生成的 UTC 构建标识 | 区分同版本的多次构建 |
-| `API_VERSION` | `src/neu_box/__init__.py` | **真实兼容性依据**：HTTP 协议版本 |
+| `API_VERSION` | `Cargo.toml` 的 `workspace.metadata.neubox.api_version` | **真实兼容性依据**：HTTP 协议版本 |
 | schema version | `src/neu_box/migrations/` 的最大编号 | **真实兼容性依据**：数据库结构 |
 
 `Release` 默认形如 `20250304T050607Z.1a2b3c4d`：精确到秒再加 8 位十六进制随机后缀，同一构建链只
@@ -373,7 +373,7 @@ build/release/pyinstaller-dist/neu-box-deployment-tests/neu-box-deployment-tests
 /usr/libexec/neu-box/neuboxd/                   neuboxd bundle（Worker + 本机维护模式）
 /usr/libexec/neu-box/device_block.o             预编译 BPF object
 /usr/libexec/neu-box/neu-box-sandbox            native sandbox
-/usr/local/bin/neubox                            Go client，唯一公开命令
+/usr/local/bin/neubox                            Rust client，唯一公开命令
 /usr/libexec/neu-box/neu-box-runtime             OCI runtime wrapper
 /usr/libexec/neu-box/neu-box-hook                OCI hook
 /usr/libexec/neu-box/neu-box-nvidia-guard        NVIDIA 驱动处理程序（默认）
@@ -410,10 +410,8 @@ map 或实际策略（受管 major 清单、共享设备清单、宿主 mount/us
 `neuboxd` 作为 systemd 服务时只跑 `serve`，不暴露 `setup`/`pause`/`resume`/
 `db`/`sandbox`/`test` 这些公开子命令。同一份程序另有一个隐藏的、一次性的维护
 模式（`__node_maintenance__`），只由本机 `neubox node ...` 调用：它是独立短进程，
-不启动后台服务，也不产生任何远程管理员 API。维护实现随 `neuboxd` 一起打包
-（`src/neu_box/node_maintenance.py`），所以**服务与维护共用同一份 Python 运行时**
-（取消了原来独立的 ctl 运行时）。验收套件仍是单独的 PyInstaller 产物，自带一份
-运行时，不算在这一次合并里。
+不启动后台服务，也不产生任何远程管理员 API。服务与本机维护共用同一个 Rust 可执行文件。
+部署验收套件仍是独立的 PyInstaller 产物。
 
 所有 `neubox node ...` 动作只管理**运行命令的这台机器**：它们不读 `NEU_BOX_URL`，
 `node status` 的健康检查只连本机 `worker.env` 里的端口。需要 root 的动作请按命令

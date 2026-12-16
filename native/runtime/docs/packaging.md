@@ -6,53 +6,15 @@
 正式发布只使用仓库根目录的 `deploy/build_release.py`，产物是包含 Worker、client、
 runtime 的单个 `neubox` RPM。
 
-## 构建
+## 构建与测试
 
-wrapper、登记 hook 与两个驱动处理程序都是静态的（`CGO_ENABLED=0`），
-只使用 Go 标准库：
-
-```bash
-CGO_ENABLED=0 go build -trimpath -ldflags '-s -w' -o dist/neu-box-runtime ./cmd/neu-runtime
-CGO_ENABLED=0 go build -trimpath -ldflags '-s -w' -o dist/neu-box-hook    ./cmd/neu-hook
-CGO_ENABLED=0 go build -trimpath -ldflags '-s -w' -o dist/neu-box-ascend-guard ./cmd/neu-ascend-guard
-CGO_ENABLED=0 go build -trimpath -ldflags '-s -w' -o dist/neu-box-nvidia-guard ./cmd/neu-nvidia-guard
-```
-
-### 版本号
-
-RPM `Version` 取自仓库根的 `src/neu_box/__init__.py`；`Release` 默认由构建自动
-生成一个 UTC 构建标识（`--release` 可显式指定用于复现），不需要人工改号。
-顶层 `deploy/build_release.py` 在同一次发布中构建 Worker、client 和 runtime，
-并把同一个 Release 透传给打包。
-
-业务版本字符串是低频展示信息：Worker、client 与 RPM 版本不同不算错误，打包会把
-各自的实际值写进 `manifest.json`。真正的检查是角色、API 版本、schema、架构、
-原生 ABI 与所需能力——例如打包会用只读自检探测实际待打包的 Worker，确认它确实
-是能维护本机的 Worker。
-
-`neu-box-runtime` / `neu-box-hook` 不提供独立的 `--version`：wrapper 的 argv 要
-原样转发给 runc，hook 由 runc 调用，不面向用户命令行。
-
-## 测试
+在仓库根目录执行下列命令，将四个程序构建到 `target/release`。
 
 ```bash
-go test ./...     # 不需要 root、不需要 Docker、不需要 runc
-go vet ./...
-gofmt -l .
+cargo build --locked -p neubox-runtime --bins --release
+cargo test --locked -p neubox-runtime
+NEU_BOX_HOOK_BIN="$PWD/target/release/neu-box-hook" uv run --frozen pytest -q tests/integration/test_runtime_hook_binary.py
 ```
-
-怎么做到不碰真东西：
-
-- **wrapper**：临时 bundle + 临时 config.json；端到端那条用假 runc（一个 shell
-  脚本，把收到的 argv 写进文件），验证 `syscall.Exec` 之后真 runc 拿到的 argv
-  逐字不变；`TestMain` 里有个子进程模式，让测试二进制把自己当成 `neu-box-runtime`
-  重新拉起来（`run()` 最后会 exec 换掉自己，没法在测试进程里直接调）。
-- **hook**：`httptest` 冒充 Worker，断言请求体只有契约里那三个必填字段、2xx 退 0、
-  4xx 和连不上退非零。
-- **config**：临时 env 文件 + `t.Setenv`，不读这台机器上的真配置。
-- **驱动处理程序**：Ascend 覆盖 create/exec 能力位处理；NVIDIA 使用假 Worker、
-  假 procfs 和指向现有字符设备的链接验证租约映射与 hook 排序，不需要 GPU。
-  这些测试不能代替 [GPU 实机验收](../../../docs/gpu-nvidia.md)。
 
 ## 打包
 

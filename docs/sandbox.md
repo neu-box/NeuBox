@@ -1,61 +1,23 @@
 # Native sandbox
 
-`neu-box-sandbox` 是 Neu Box Worker 的 C++17 特权 helper。它直接操作
+`neu-box-sandbox` 是 Neu Box Worker 的 Rust 特权 helper。它直接操作
 cgroup v2 文件系统，并通过 libbpf API 加载、校验和维护
 `BPF_PROG_TYPE_CGROUP_DEVICE` 程序及 maps。Worker 通过这个程序
 完成 sandbox 的创建、进程加入、设备预留和回收；不再使用
 `sandbox.sh` 或运行时 `bpftool`。
 
-## 源码与产物
+## 源码与构建
 
-```
-native/sandbox/
-├── Makefile
-├── bpf/device_block.bpf.c
-├── src/                         C++17 用户态实现
-└── tests/reservation_test.cpp
-```
-
-Make 一次构建会产生：
-
-- `neu-box-sandbox`：native CLI；
-- `device_block.o`：由 clang 预编译的 BPF ELF object。
-
-生产 RPM 中只安装运行产物：
-
-```
-/usr/libexec/neu-box/neu-box-sandbox
-/usr/libexec/neu-box/device_block.o
-```
-
-CLI 默认从自己所在目录读取 `device_block.o`。只有开发或诊断时
-才应在命令前使用 `--bpf-object PATH` 显式指定其他对象。
-
-## 构建
-
-默认构建使用 C++17，并动态链接构建系统提供的 libbpf：
+用户态命令在 `rust/sandbox`。内核侧保留 `native/sandbox/bpf/device_block.bpf.c`
+与 `device_policy_rules.h`。编译和验证策略可在开发机完成，无需挂载程序。
 
 ```bash
-make -C native/sandbox BUILD_DIR="$PWD/build/native-sandbox"
-make -C native/sandbox BUILD_DIR="$PWD/build/native-sandbox" test
+cargo build --locked --bin neu-box-sandbox
+cargo test --locked -p neubox-sandbox
+make -C native/sandbox bpf test-bpf
 ```
 
-构建机需要 GNU Make、C++17 编译器、clang BPF backend、
-`pkg-config` 和 libbpf 1.0+ 开发包。RPM 会根据 native CLI 的 ELF
-依赖自动生成目标机 libbpf Requires。
-
-### 格式化与静态检查
-
-`native/sandbox/.clang-format` 以 LLVM 风格为基础，使用项目的 4 空格缩进、
-左侧指针、同一行大括号和 100 列宽。`native/sandbox/.clang-tidy` 开启
-`modernize-use-trailing-return-type`。开发时可运行：
-
-```bash
-make -C native/sandbox format
-make -C native/sandbox lint
-```
-
-`clang-format` 和 `clang-tidy` 只用于开发检查，不打进 RPM。
+构建依赖与静态 libbpf 参数见[构建文档](build.md)。
 
 ## 目标节点要求
 

@@ -6,14 +6,16 @@
 ## 单元测试
 
 ```bash
+cargo fetch --locked
 cargo fmt --all -- --check
 cargo clippy --workspace --all-targets --locked --offline -- -D warnings
 cargo test --workspace --locked --offline
-cargo build --release --locked --offline
+cargo build --workspace --bins --locked --offline
+cargo build -p neubox-scheduler --release --locked --offline --features reference-ffi
 uv run --frozen pytest -q tests/unit
 ```
 
-`cargo test` 只运行 Rust 测试。Python 测试会直接加载
+`cargo test` 只运行 Rust 测试。旧 Python 兼容性测试会加载
 `target/release/libneubox_scheduler.so`，修改 Rust 后需要重新执行上面的 release 构建。
 
 ## 集成测试
@@ -40,29 +42,16 @@ NEU_BOX_HOOK_BIN=/path/to/neu-box-hook uv run --frozen pytest -q tests/integrati
 `/experiments/` 均被 `.gitignore` 忽略，不要提交多 MB 的生成结果。
 如需查阅历史版本，可从发布标签 `build-20261215T022646Z.16f3b741` 恢复脚本与冻结协议文件。
 
-## 客户端与 runtime
+## 客户端、runtime 和设备采集器
 
 ```bash
-(cd native/client && go vet ./... && go test ./...)
-(cd native/runtime && go vet ./... && go test ./...)
+cargo test --locked --offline -p neubox-client -p neubox-runtime -p neubox-telemetry
+make -C native/sandbox bpf test-bpf
 ```
 
-客户端测试覆盖 `neubox node ...` 的帮助、参数转发（含 `--config` 位置）、退出码、
-本机提权路径、缺失组件报错，以及 `node update` 的子进程序列与各条失败路径——
-全部使用替身，不执行真实 `dnf`/`systemctl`/`docker`。
-
-直连遥测采集器有独立的 Go+cgo ABI 集成测试：
-
-```bash
-(cd native/telemetry && CGO_ENABLED=1 go vet ./... && CGO_ENABLED=1 go test ./...)
-```
-
-这些测试用 GCC 临时编译本项目自写的 C 假 `libnvidia-ml`/`libdcmi` 共享库（只按
-官方文档的 ABI 类型声明），覆盖缺失库/符号、权限/不支持/部分指标、0 与未知、
-NVML N/A 哨兵与进程计数竞态重试上限、昇腾 32 条进程容量/SVM 语义、多芯片/冲突/
-物理映射缺口等。薄包装、零 SMI 调用、精确最小协议、热替换/回滚临时根测试见
-`tests/unit/test_device_info_scripts.py`；`deploy/hot_replace_telemetry.py` 保持
-Python 3.8 语法兼容且只由维护窗口显式执行。
+采集器外层脚本和热更新工具的测试见 `tests/unit/test_device_info_scripts.py`。
+Rust Worker 与客户端的回环测试见 `tests/integration/test_rust_worker.py`。
+旧的 Python 用例导入 `tests/reference`，不能替代 Rust 二进制或节点验收。
 
 ## 打包与部署契约
 
@@ -72,8 +61,8 @@ Python 3.8 语法兼容且只由维护窗口显式执行。
 当前加载的 `sqlite_version` 诊断），以及 `setup` 健康校验只看 role/API/schema。
 `tests/unit/test_frozen_sqlite_gate.py` 校验 SQLite 固定版本来自当前
 `versions.lock.json`、v2 fixture 精确边界，以及打包契约确实调用冻结运行时门禁。
-`tests/unit/test_pyinstaller_resources.py` 在 PyInstaller 可用时会真的冻结 Worker
-并执行 SQLite 版本/迁移场景（新库、v2 priority 0/1/5 升级、幂等、失败回滚重试）。
+`tests/unit/test_worker_bundle.py` 把编译出的 Rust Worker 复制到临时目录，
+用独立进程验证 SQLite 版本和迁移场景（新库、v2 priority 0/1/5 升级、幂等、失败回滚重试）。
 
 `tests/unit/test_deb_contract.py` 校验 DEB 的共享 payload、conffiles、preinst/
 prerm/postinst/postrm 的升/卸载边界、静态/动态 libbpf 依赖和 profile 文件名。
@@ -95,12 +84,10 @@ config-files/half-installed 不能算已安装）、安装失败/目标不匹配
 make -C native/sandbox BUILD_DIR="$PWD/build/native-sandbox" test
 ```
 
-`test` 跑两组用户态用例：设备预留冲突（`tests/reservation_test.cpp`），以及
-BPF 受管范围策略与 pinned 配置读取路径（`tests/policy_test.cpp`）。后者把内核
-查询接口换成假实现，直接跑生产的解析/规范化/比对代码和 `.rodata` 读取路径，
-不需要 root、bpffs 或 pin，也不会加载或 attach 任何 BPF。
+`test` 运行 Rust 用户态沙盒测试和 C 策略头的无特权测试，覆盖预留冲突、
+pinned map 校验和 `.rodata` 布局。测试不会加载或挂载内核程序。
 
-完整构建会执行 native `make all test`、PyInstaller 打包和验收套件 `--self-check`：
+发布构建调用 Cargo、编译 eBPF，并用 PyInstaller 打包独立验收套件。
 
 ```bash
 uv run --frozen --group build deploy/build_release.py

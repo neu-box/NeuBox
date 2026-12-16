@@ -1,6 +1,6 @@
 # Neu Box CLI (neubox)
 
-Neu Box 的命令任务与设备沙盒客户端。Go 单文件静态二进制，
+Neu Box 的命令任务与设备沙盒客户端。Rust 命令行程序，
 **直连 Worker**（不经过 WebUI）。与 Worker 和 OCI runtime 同仓，由同一个
 `neubox` 包交付（RPM 或 DEB）：装出的用户程序只有 `neuboxd` 和 `neubox` 两个。
 
@@ -95,8 +95,8 @@ Debian 后端；旧 `/opt` 部署没有包记录，会在停服前明确拒绝�
 3. 用 `rpm -q` 确认装上的正是用户给的那个包，包管理器"成功却没换文件"会失败；
 4. 用**新程序**的维护模式 `setup` 并做健康检查。
 
-第 1 步的 Python 维护子进程必须完全退出后才开始第 2 步，否则替换 PyInstaller
-onedir 时旧进程可能延迟加载已被替换的模块。`setup` 若因 Docker 待重启而保持
+客户端等待旧版 `neuboxd __node_maintenance__ pause` 成功退出后再替换包。
+`setup` 若因 Docker 待重启而保持
 暂停，命令以非 0 退出并提示重启 Docker 后执行 `neubox node resume`，不会假报已
 就绪。
 
@@ -301,9 +301,8 @@ bind mount 里的输出文件会保留。
 
 ## 与 worker 的兼容
 
-客户端展示版本由构建时以 ldflags 注入；独立构建
-（`native/client/scripts/build.sh`）不要求存在 Worker 源码树，也不因版本值与
-Worker 不同而拒绝编译：默认取 `git describe`，可用 `NEUBOX_VERSION` 覆盖。
+客户端展示版本来自仓库根目录 `Cargo.toml` 的 `workspace.package.version`。
+在完整仓库中可用 `native/client/scripts/build.sh` 单独构建客户端。
 
 展示版本只用于排错。兼容性以协议与能力为准，`neubox --json version` 同时给出
 `api_version` 与 `capabilities`，自动化应据此判断而不是比较 semver。
@@ -321,24 +320,9 @@ API v2 中实现；面向用户的终端 acquire/join 已移除（`POST /sandbox
 
 ## 构建与安装
 
-需要 **Go >= 1.18**（用到 `any`/`strings.Cut`/`-buildvcs`）；工具链要求由
-`go.mod` 的 `go` 指令保证，过旧的工具链会直接构建失败。
-
-```bash
-./scripts/build.sh                 # → neubox（本机架构，版本号取自 Worker __version__）
-GOARCH=arm64 ./scripts/build.sh    # 交叉构建
-go test ./... && go vet ./...
-sudo install -m 0755 neubox /usr/local/bin/neubox
-```
-
-正常部署不需要手工构建：仓库根的 `deploy/build_release.py` 会构建静态
-`neubox` 并放入 `neubox` RPM。安装后公开的命令是
-`/usr/local/bin/neubox`，与 Worker 一起升级。
-
-| 变量 | 说明 |
-|---|---|
-| `NEUBOX_GO` | go 不在 PATH 时指定，如 `NEUBOX_GO=$HOME/go/bin/go` |
-| `GOARCH` | 目标架构，默认本机 |
+在仓库根目录执行 `cargo build --release --locked --bin neubox`。
+运行测试使用 `cargo test --locked -p neubox-client`。部署时安装统一的
+`neubox` 包，详见 [Rust 工作区](../../docs/rust.md)。
 
 ## 示例
 

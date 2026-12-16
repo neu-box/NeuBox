@@ -544,7 +544,7 @@ def _layout_for(rootfs: Path, path: Path, native_dir: Path) -> _Layout:
         return _Layout(native_dir, ("$ORIGIN/" + native_dir.name,))
     if native_dir in path.parents:
         return _Layout(native_dir, ("$ORIGIN",))
-    # Anything else in the package (for example the static Go client) still
+    # Anything else in the package (for example the Rust client) still
     # resolves through the package-private directory if it ever needs one.
     back = os.path.relpath(native_dir, path.parent).replace(os.sep, "/")
     return _Layout(native_dir, ("$ORIGIN",) if back == "." else (f"$ORIGIN/{back}",))
@@ -553,7 +553,7 @@ def _layout_for(rootfs: Path, path: Path, native_dir: Path) -> _Layout:
 def _patch_runpath(path: Path, info: ElfInfo, entries: tuple[str, ...]) -> None:
     """Set a ``$ORIGIN``-relative RUNPATH with patchelf (idempotent)."""
     if not info.needed:
-        # Static Go binaries have no dynamic loader and patchelf rejects them.
+        # Static binaries have no dynamic loader and patchelf rejects them.
         return
     merged: list[str] = []
     for entry in (*entries, *info.runpath):

@@ -171,11 +171,11 @@ def test_rpm_pre_refuses_install_while_maintenance_child_runs():
     assert "neubox node pause" in pre
 
 
-def test_pyinstaller_spec_collects_the_hidden_maintenance_module():
-    spec = (DEPLOY / "pyinstaller" / "neuboxd.spec").read_text(encoding="utf-8")
-    assert '"neu_box.node_maintenance"' in spec
-    assert "required_modules" in spec
-    assert "a.pure" in spec
+def test_packaging_checks_the_rust_maintenance_entry_point():
+    source = (DEPLOY / "build_release.py").read_text(encoding="utf-8")
+    assert '_check_maintenance_mode(' in source
+    assert '"__node_maintenance__", "self-check", "--json"' in source
+    assert '"__node_maintenance__", "db", "--help"' in source
 
 
 def test_daemon_has_no_public_management_subcommands():

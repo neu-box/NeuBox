@@ -1,10 +1,9 @@
 #!/bin/sh
 # Refuse to replace a live Worker bundle or its maintenance child.
 #
-# Both package formats ship a PyInstaller onedir tree.  Replacing that tree
-# while Python is still importing from it can mix old and new modules.  The
-# operator's only supported stop path is `neubox node pause`; apt/dpkg must
-# not silently do a stop that skips drain/backup/BPF cleanup.
+# Upgrades may replace a legacy Python bundle or the Rust worker and its
+# private libraries. Require `neubox node pause` so apt/dpkg cannot skip
+# draining work, taking a backup or cleaning up BPF state.
 set -e
 
 NEW_UNIT=neuboxd.service

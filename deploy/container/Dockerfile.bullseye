@@ -6,7 +6,7 @@
 # only needs 2.17.
 #
 # The image is intentionally only the *build environment*.  Dependency source
-# (libbpf, Go) is supplied as pinned, externally verified build inputs; this
+# (libbpf, SQLite) is supplied as pinned, externally verified build inputs; this
 # recipe does not vendor or inspect it.  Package-private libraries are collected
 # from the packages installed here, offline, at packaging time.
 #
@@ -57,27 +57,17 @@ RUN set -eux; \
       zlib1g-dev; \
     rm -rf /var/lib/apt/lists/*
 
-# The frozen Worker/tests bundles are built from the repository source with
+# The deployment test bundle is built from the repository source with
 # PyInstaller; the runtime dependencies must be importable in this interpreter.
 # Pins live in versions.lock.json and are metadata-verified after installation
 # (see install_python.py), so the image cannot silently drift from uv.lock.
 COPY versions.lock.json install_python.py /opt/neubox/
 RUN python3 /opt/neubox/install_python.py
 
-# Build-time self checks: baseline libc and the CPython pidfd_open() capability
-# that the packaged Worker requires (see deploy/build_release.py).
-RUN set -eux; \
-    ldd --version; \
-    python3 -c 'import os; assert hasattr(os, "pidfd_open"), "pidfd_open missing"'; \
-    patchelf --version; \
-    rpmbuild --version; \
-    go version 2>/dev/null || true
+RUN set -eux; ldd --version; patchelf --version; rpmbuild --version
 
-# Go, libbpf and SQLite are pinned, externally verified archives mounted at run
-# time under /opt/neubox-inputs.  libbpf is either a prebuilt prefix mounted at
-# /opt/neubox-libbpf or a pinned source archive; libbpf and SQLite are built by
-# the entry script with their standard upstream configure/make commands.
-ENV PATH=/tmp/neubox-go/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+# Rust is mounted read-only. libbpf and SQLite are verified build inputs.
+ENV PATH=/opt/neubox-rust/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 ENV PYTHONDONTWRITEBYTECODE=1
 # Do not let a caller HOME contribute user site-packages to the build.
 ENV PYTHONNOUSERSITE=1

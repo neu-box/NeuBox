@@ -1,9 +1,12 @@
 [package]
 name = "neubox-scheduler"
-version = "0.1.0"
-edition = "2024"
+version.workspace = true
+edition.workspace = true
 publish = false
 
 [lib]
 name = "neubox_scheduler"
 crate-type = ["rlib", "cdylib"]
+
+[features]
+reference-ffi = []

@@ -1,0 +1,22 @@
+[package]
+name = "neubox-devices"
+version.workspace = true
+edition.workspace = true
+publish = false
+
+[dependencies]
+anyhow.workspace = true
+libc.workspace = true
+serde_json.workspace = true
+regex.workspace = true
+time.workspace = true
+rusqlite.workspace = true
+wait-timeout.workspace = true
+
+[features]
+default = ["bundled-sqlite"]
+bundled-sqlite = ["rusqlite/bundled"]
+
+[dev-dependencies]
+serde.workspace = true
+tempfile.workspace = true

@@ -13,7 +13,7 @@ UDA 设备表。** 三处必须同时对，隔离才成立；任何一处被绕�
 
 | 层 | 载体 | 判据 | 代码 |
 |---|---|---|---|
-| ① 沙盒预留 | BPF map `reserved_devices[(major,minor)] = cgroup_id` | 宿主进程看自己 cgroup 有没有预留 | `native/sandbox/bpf/device_block.bpf.c`、`native/sandbox/src/reservation.cpp` |
+| ① 沙盒预留 | BPF map `reserved_devices[(major,minor)] = cgroup_id` | 宿主进程看自己 cgroup 有没有预留 | `native/sandbox/bpf/device_block.bpf.c`、`rust/sandbox/src/reservation.rs` |
 | ② 容器委托 | BPF map `container_owner[mnt_ns_inum] = sandbox_cgroup_id` | 容器进程先认出"我是容器"，再查委托方沙盒有没有这张卡 | 同上 + `SbxManager.bind_container` |
 | ③ 驱动设备表 | 驱动按 mnt ns 缓存的 UDA ns node | Ascend 驱动自己的 admin 判定 + 该 ns "占"到了哪几张卡 | `gitcode.com/cann/driver`：`uda_access.c` / `uda_fops.c` / `ka_system.c` |
 
