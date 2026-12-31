@@ -28,6 +28,17 @@ target/debug/neu-box-deployment-tests --self-check
 验证包括创建新库、从 v2 升级至当前版本、重复执行和故意制造迁移失败后重试。
 单独检查开发版 Worker 时传入它自检报告的 SQLite 版本。正式发布必须使用锁定版本。
 
+## NeuOps 节点与任务页面
+
+按 [NeuOps 说明](../thirds/webui/README.md) 准备后端虚拟环境和前端依赖后，在 NeuBox 仓库根目录运行以下命令。
+
+```bash
+(cd thirds/webui/backend && .venv/bin/pytest -q tests/unit/test_nodes*.py tests/unit/test_task*.py)
+(cd thirds/webui/frontend && npm test && npm run build)
+```
+
+连接旧版 Worker 时，检查资源状态和任务提交仍可用。节点在线配置需要 Worker 支持管理接口并配对管理密钥。
+
 ## 已部署节点
 
 先在维护窗口检查节点、备份数据并确认可用卡。以下命令会向真实节点提交任务。
