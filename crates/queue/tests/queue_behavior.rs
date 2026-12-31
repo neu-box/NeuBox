@@ -117,6 +117,8 @@ struct FakeState {
     fail_create: AtomicBool,
     fail_destroy: AtomicBool,
     hard_kill_ok: AtomicBool,
+    probe_error: AtomicBool,
+    hold_preemption: AtomicBool,
     block_runs: AtomicBool,
     release_blocked_runs: AtomicBool,
     runs: Mutex<Vec<Value>>,
@@ -143,6 +145,8 @@ impl FakeState {
             fail_create: AtomicBool::new(false),
             fail_destroy: AtomicBool::new(false),
             hard_kill_ok: AtomicBool::new(true),
+            probe_error: AtomicBool::new(false),
+            hold_preemption: AtomicBool::new(false),
             block_runs: AtomicBool::new(false),
             release_blocked_runs: AtomicBool::new(false),
             runs: Mutex::new(Vec::new()),
@@ -160,6 +164,9 @@ impl Backend for FakeBackend {
     }
 
     fn free(&self) -> Result<Vec<String>> {
+        if self.state.probe_error.load(Ordering::SeqCst) {
+            return Err(anyhow!("device probe failed"));
+        }
         Ok(self.state.free.lock().unwrap().clone())
     }
 
@@ -253,7 +260,10 @@ impl Backend for FakeBackend {
         if self.state.block_runs.load(Ordering::SeqCst) {
             loop {
                 let code = stop.load(Ordering::SeqCst);
-                if code != 0 {
+                if code == 3 && !self.state.hold_preemption.load(Ordering::SeqCst) {
+                    return Ok(json!({"returncode": -9, "timed_out": false, "error":"preempted"}));
+                }
+                if code == 1 || code == 2 {
                     return Ok(json!({
                         "returncode": -15,
                         "timed_out": false,
@@ -2086,4 +2096,472 @@ fn retention_and_recent_limits_apply_to_tasks_and_sessions() {
     // Recent limit applies before kind filtering, just like Python: the
     // newest single recent entry may be a task, leaving this list empty.
     assert!(view["queue"].as_array().unwrap().len() <= 1);
+}
+
+fn policy_queue(
+    policy: &str,
+    tasks: &[(&str, i64, i64, &[&str])],
+) -> (TempDir, Arc<FakeState>, Arc<Queue>) {
+    let _restore = EnvRestore {
+        keys: vec!["NEU_BOX_SCHED_POLICY".into()],
+    };
+    set_env("NEU_BOX_SCHED_POLICY", policy);
+    let (dir, state, old, db) = setup_paused();
+    drop(old);
+    let connection = open_db(&db);
+    for (index, &(id, priority, count, devices)) in tasks.iter().enumerate() {
+        seed_task(
+            &connection,
+            id,
+            "worker",
+            "queued",
+            priority,
+            index as f64 + 1.0,
+            count,
+            devices,
+            None,
+            None,
+            1,
+            &json!({"type":"host"}),
+            None,
+        );
+        if id.starts_with("shared") {
+            set_task_share_mode(&connection, id, "shared");
+            connection.execute("UPDATE tasks SET timeout_seconds=60,effective_timeout_seconds=60 WHERE task_id=?", [id]).unwrap();
+        }
+    }
+    drop(connection);
+    *state.free.lock().unwrap() = vec!["0:0".into()];
+    state.block_runs.store(true, Ordering::SeqCst);
+    let backend = Arc::new(FakeBackend {
+        state: state.clone(),
+    });
+    let queue = Arc::new(Queue::new(&db, &dir.path().join("logs"), backend, false).unwrap());
+    assert_eq!(queue.scheduler_status()["policy"], policy);
+    (dir, state, queue)
+}
+
+fn task_view(queue: &Queue, id: &str) -> Value {
+    queue
+        .http(
+            "GET",
+            &format!("/tasks/{id}"),
+            &json!({}),
+            &json!({}),
+            false,
+        )
+        .1
+}
+
+fn wait_for_task(queue: &Queue, id: &str, status: &str) {
+    assert!(
+        wait_until(Duration::from_secs(4), || task_view(queue, id)["status"]
+            == status),
+        "{id} expected {status}, got {}",
+        task_view(queue, id)
+    );
+}
+
+fn pending(queue: &Queue) -> Value {
+    queue
+        .http(
+            "GET",
+            "/tasks",
+            &json!({"state":"queued"}),
+            &json!({}),
+            false,
+        )
+        .1["queue"]
+        .clone()
+}
+
+#[test]
+fn policy_defaults_validation_and_fifo_order() {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let _restore = EnvRestore {
+        keys: vec![
+            "NEU_BOX_SCHED_POLICY".into(),
+            "NEU_BOX_SCHED_WINDOW_INITIAL".into(),
+        ],
+    };
+    let (dir, state, old, db) = setup_paused();
+    assert_eq!(old.scheduler_status()["policy"], "window");
+    drop(old);
+    let make_queue = || {
+        Queue::new(
+            &db,
+            &dir.path().join("logs"),
+            Arc::new(FakeBackend {
+                state: state.clone(),
+            }),
+            true,
+        )
+    };
+    set_env("NEU_BOX_SCHED_POLICY", "invalid");
+    assert!(
+        make_queue()
+            .err()
+            .unwrap()
+            .to_string()
+            .contains("NEU_BOX_SCHED_POLICY")
+    );
+    set_env("NEU_BOX_SCHED_WINDOW_INITIAL", "invalid");
+    set_env("NEU_BOX_SCHED_POLICY", "window");
+    assert!(make_queue().is_err());
+    for (policy, count) in [("fifo", 2), ("preemptive", 1)] {
+        let (_dir, state, queue) = policy_queue(
+            policy,
+            &[
+                (
+                    "head00000001",
+                    0,
+                    count,
+                    if count == 2 {
+                        &["0:0", "0:1"]
+                    } else {
+                        &["0:1"]
+                    },
+                ),
+                ("later0000001", 1, 1, &["0:0"]),
+                ("cpu000000001", 0, 0, &[]),
+            ],
+        );
+        let list = pending(&queue);
+        assert_eq!(list[0]["task_id"], "head00000001");
+        assert_eq!(list[1]["queue_position"], json!({"priority":1,"rank":2}));
+        queue.start();
+        wait_for_task(&queue, "cpu000000001", "running");
+        assert_eq!(task_view(&queue, "later0000001")["status"], "queued");
+        state.free.lock().unwrap().push("0:1".into());
+        state.release_blocked_runs.store(true, Ordering::SeqCst);
+        wait_for_task(&queue, "later0000001", "completed");
+        assert!(state.creates.lock().unwrap()[1].0.contains("head"));
+    }
+}
+
+#[test]
+fn preemption_requeues_at_original_position_and_restarts_after_head() {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    for ids in [&["0:0", "0:1"][..], &[][..]] {
+        let (dir, state, queue) = policy_queue(
+            "preemptive",
+            &[
+                ("head00000001", 0, 2, ids),
+                ("later0000001", 1, 1, &["0:0"]),
+                ("later0000002", 0, 1, &["0:0"]),
+            ],
+        );
+        queue.start();
+        wait_for_task(&queue, "later0000001", "running");
+        assert_eq!(task_view(&queue, "later0000001")["preemptible"], true);
+        assert_eq!(queue.scheduler_status()["preemptible_tasks"], 1);
+        state.hold_preemption.store(true, Ordering::SeqCst);
+        *state.free.lock().unwrap() = vec!["0:1".into()];
+        assert!(wait_until(Duration::from_secs(3), || queue
+            .scheduler_status()["preempting_tasks"]
+            == 1));
+        assert_eq!(task_view(&queue, "later0000001")["preempting"], true);
+        assert_eq!(task_view(&queue, "head00000001")["status"], "queued");
+        state.hold_preemption.store(false, Ordering::SeqCst);
+        wait_for_task(&queue, "later0000001", "queued");
+        let list = pending(&queue);
+        assert_eq!(list[1]["task_id"], "later0000001");
+        assert_eq!(list[1]["preempt_count"], 1);
+        assert_eq!(
+            task_view(&queue, "later0000001")["queue_position"],
+            json!({"priority":1,"rank":2})
+        );
+        assert_eq!(list[1]["devices"], json!([]));
+        for field in ["started_at", "execution_started_at", "deadline_at"] {
+            assert!(list[1][field].is_null());
+        }
+        state.free.lock().unwrap().push("0:0".into());
+        wait_for_task(&queue, "head00000001", "running");
+        assert_eq!(pending(&queue)[0]["task_id"], "later0000001");
+        state.release_blocked_runs.store(true, Ordering::SeqCst);
+        wait_for_task(&queue, "later0000002", "completed");
+        let ids: Vec<_> = state
+            .runs
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|r| r["task_id"].clone())
+            .collect();
+        assert_eq!(
+            json!(ids),
+            json!([
+                "later0000001",
+                "head00000001",
+                "later0000001",
+                "later0000002"
+            ])
+        );
+        let log = fs::read_to_string(dir.path().join("logs/later0000001.log")).unwrap();
+        assert!(log.contains("可被抢占") && log.contains("重新排队"));
+    }
+}
+
+#[test]
+fn cancellation_completion_or_cleanup_failure_vetoes_replay() {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    for expected in ["cancelled", "completed", "failed"] {
+        let (_dir, state, queue) = policy_queue(
+            "preemptive",
+            &[("head00000001", 0, 2, &[]), ("later0000001", 0, 1, &[])],
+        );
+        state.hold_preemption.store(true, Ordering::SeqCst);
+        queue.start();
+        wait_for_task(&queue, "later0000001", "running");
+        state.free.lock().unwrap().push("0:1".into());
+        assert!(wait_until(Duration::from_secs(3), || queue
+            .scheduler_status()["preempting_tasks"]
+            == 1));
+        match expected {
+            "cancelled" => {
+                assert_eq!(
+                    queue
+                        .http(
+                            "DELETE",
+                            "/tasks/later0000001",
+                            &json!({}),
+                            &json!({}),
+                            false
+                        )
+                        .1["status"],
+                    "cancelling"
+                );
+            }
+            "completed" => state.release_blocked_runs.store(true, Ordering::SeqCst),
+            _ => state.fail_destroy.store(true, Ordering::SeqCst),
+        }
+        if expected != "completed" {
+            state.hold_preemption.store(false, Ordering::SeqCst);
+        }
+        wait_for_task(&queue, "later0000001", expected);
+        state.fail_destroy.store(false, Ordering::SeqCst);
+        state.release_blocked_runs.store(true, Ordering::SeqCst);
+        wait_for_task(&queue, "head00000001", "completed");
+        assert_eq!(state.runs.lock().unwrap().len(), 2);
+    }
+}
+
+#[test]
+fn preemption_requires_full_capacity_and_preserves_other_cards() {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let (_dir, state, queue) = policy_queue(
+        "preemptive",
+        &[
+            ("head00000001", 0, 2, &["0:0", "0:1"]),
+            ("shared000001", 0, 1, &["0:0"]),
+            ("shared000002", 0, 1, &["0:0"]),
+            ("later0000001", 0, 1, &["0:2"]),
+        ],
+    );
+    state.free.lock().unwrap().push("0:2".into());
+    queue.start();
+    wait_for_task(&queue, "later0000001", "running");
+    assert_eq!(task_view(&queue, "shared000002")["status"], "queued");
+    assert_eq!(queue.scheduler_status()["preemptible_tasks"], 2);
+    state.probe_error.store(true, Ordering::SeqCst);
+    state.free.lock().unwrap().push("0:1".into());
+    thread::sleep(Duration::from_millis(160));
+    assert_eq!(queue.scheduler_status()["preemptible_tasks"], 2);
+    state.probe_error.store(false, Ordering::SeqCst);
+    wait_for_task(&queue, "head00000001", "running");
+    assert_eq!(task_view(&queue, "shared000001")["preempt_count"], 1);
+    assert_eq!(task_view(&queue, "later0000001")["preemptible"], true);
+    state.release_blocked_runs.store(true, Ordering::SeqCst);
+    wait_for_task(&queue, "shared000002", "completed");
+    assert_eq!(state.runs.lock().unwrap().len(), 5);
+}
+
+#[test]
+fn canceling_blocked_head_promotes_borrower_without_restart() {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let (_dir, state, queue) = policy_queue(
+        "preemptive",
+        &[
+            ("head00000001", 0, 2, &[]),
+            ("later0000001", 0, 1, &[]),
+            ("later0000002", 1, 1, &[]),
+        ],
+    );
+    queue.start();
+    wait_for_task(&queue, "later0000001", "running");
+    assert_eq!(task_view(&queue, "later0000001")["preemptible"], true);
+    assert_eq!(
+        queue
+            .http(
+                "DELETE",
+                "/tasks/head00000001",
+                &json!({}),
+                &json!({}),
+                false
+            )
+            .1["status"],
+        "cancelled"
+    );
+    assert!(wait_until(Duration::from_secs(3), || task_view(
+        &queue,
+        "later0000001"
+    )["preemptible"]
+        == false));
+    assert_eq!(task_view(&queue, "later0000002")["status"], "queued");
+    state.release_blocked_runs.store(true, Ordering::SeqCst);
+    wait_for_task(&queue, "later0000002", "completed");
+    assert_eq!(state.runs.lock().unwrap().len(), 2);
+}
+
+#[test]
+fn multiple_borrowers_return_in_order_and_cannot_backfill_twice() {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let (_dir, state, queue) = policy_queue(
+        "preemptive",
+        &[
+            ("head00000001", 0, 3, &[]),
+            ("head00000002", 1, 3, &[]),
+            ("later0000001", 0, 1, &["0:0"]),
+            ("later0000002", 1, 1, &["0:1"]),
+        ],
+    );
+    state.free.lock().unwrap().push("0:1".into());
+    state.hold_preemption.store(true, Ordering::SeqCst);
+    queue.start();
+    wait_for_task(&queue, "later0000002", "running");
+    state.free.lock().unwrap().push("0:2".into());
+    assert!(wait_until(Duration::from_secs(3), || queue
+        .scheduler_status()["preempting_tasks"]
+        == 2));
+
+    // Simulate an external allocation during teardown. There are still two
+    // idle cards, but neither interrupted task may borrow them a second time.
+    state.free.lock().unwrap().pop();
+    state.hold_preemption.store(false, Ordering::SeqCst);
+    wait_for_task(&queue, "later0000001", "queued");
+    wait_for_task(&queue, "later0000002", "queued");
+    assert_eq!(
+        queue
+            .http(
+                "DELETE",
+                "/tasks/head00000001",
+                &json!({}),
+                &json!({}),
+                false
+            )
+            .1["status"],
+        "cancelled"
+    );
+    thread::sleep(Duration::from_millis(350));
+    let list = pending(&queue);
+    assert_eq!(list[0]["task_id"], "head00000002");
+    assert_eq!(list[1]["task_id"], "later0000001");
+    assert_eq!(list[2]["task_id"], "later0000002");
+    assert_eq!(list[1]["preempt_count"], 1);
+    assert_eq!(list[2]["preempt_count"], 1);
+    assert_eq!(state.runs.lock().unwrap().len(), 2);
+    state.free.lock().unwrap().push("0:2".into());
+    state.release_blocked_runs.store(true, Ordering::SeqCst);
+    wait_for_task(&queue, "later0000001", "completed");
+    wait_for_task(&queue, "later0000002", "completed");
+    assert_eq!(state.runs.lock().unwrap().len(), 5);
+}
+
+#[test]
+fn backfill_prefers_short_estimates_only_while_the_head_is_blocked() {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(user) = find_non_root_user() else {
+        return;
+    };
+    let (_dir, state, queue) = policy_queue("preemptive", &[("head00000001", 0, 2, &[])]);
+    let submit = |estimate| {
+        let (status, response) = queue.http(
+            "POST",
+            "/tasks",
+            &json!({}),
+            &json!({"user_id":user,"command":"true","device_num":1,"est_time":estimate}),
+            false,
+        );
+        assert_eq!(status, 202, "{response}");
+        response["task_id"].as_str().unwrap().to_owned()
+    };
+    let unknown = submit(0);
+    let long = submit(20);
+    let short = submit(3);
+    let tie = submit(3);
+    queue.start();
+    // All requests can use the one idle card. Estimation must not change
+    // the actual queue order, including on a subsequent preemption.
+    assert!(wait_until(Duration::from_secs(3), || !state
+        .runs
+        .lock()
+        .unwrap()
+        .is_empty()));
+    assert_eq!(state.runs.lock().unwrap()[0]["task_id"], short);
+    state.free.lock().unwrap().push("0:1".into());
+    wait_for_task(&queue, "head00000001", "running");
+    let list = pending(&queue);
+    for (i, id) in [&unknown, &long, &short, &tie].iter().enumerate() {
+        assert_eq!(list[i]["task_id"].as_str(), Some(id.as_str()));
+    }
+    state.release_blocked_runs.store(true, Ordering::SeqCst);
+    for id in [&unknown, &long, &short, &tie] {
+        wait_for_task(&queue, id, "completed");
+    }
+    assert!(state.creates.lock().unwrap()[2].0.contains(&unknown));
+}
+
+#[test]
+fn automatic_backfill_avoids_the_heads_explicit_cards() {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let (_dir, state, queue) = policy_queue(
+        "preemptive",
+        &[
+            ("head00000001", 0, 2, &["0:0", "0:1"]),
+            ("later0000001", 0, 1, &[]),
+        ],
+    );
+    state.free.lock().unwrap().push("0:2".into());
+    queue.start();
+    wait_for_task(&queue, "later0000001", "running");
+    assert_eq!(task_view(&queue, "later0000001")["devices"], json!(["0:2"]));
+    state.free.lock().unwrap().push("0:1".into());
+    wait_for_task(&queue, "head00000001", "running");
+    assert_eq!(task_view(&queue, "later0000001")["status"], "running");
+    state.release_blocked_runs.store(true, Ordering::SeqCst);
+    wait_for_task(&queue, "head00000001", "completed");
+    wait_for_task(&queue, "later0000001", "completed");
+    assert_eq!(state.runs.lock().unwrap().len(), 2);
+}
+
+#[test]
+fn preemption_uses_execution_time_instead_of_submission_order() {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let (_dir, state, queue) = policy_queue(
+        "preemptive",
+        &[
+            ("head00000001", 0, 3, &[]),
+            ("later0000001", 0, 1, &["0:1"]),
+            ("later0000002", 0, 1, &["0:0"]),
+        ],
+    );
+    state.managed.lock().unwrap().push("0:3".into());
+    queue.start();
+    wait_for_task(&queue, "later0000002", "running");
+    state.free.lock().unwrap().push("0:1".into());
+    assert!(wait_until(Duration::from_secs(3), || state
+        .runs
+        .lock()
+        .unwrap()
+        .len()
+        == 2));
+    state
+        .free
+        .lock()
+        .unwrap()
+        .extend(["0:2".into(), "0:3".into()]);
+    wait_for_task(&queue, "head00000001", "running");
+    assert_eq!(task_view(&queue, "later0000001")["preempt_count"], 1);
+    assert_eq!(task_view(&queue, "later0000002")["status"], "running");
+    state.release_blocked_runs.store(true, Ordering::SeqCst);
+    wait_for_task(&queue, "later0000001", "completed");
 }

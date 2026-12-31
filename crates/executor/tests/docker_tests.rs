@@ -401,3 +401,54 @@ fn docker_unavailable_and_prestop() {
     assert_eq!(sandbox.events().len(), 1);
     assert!(sandbox.events()[0].starts_with("hard_kill:"));
 }
+
+#[test]
+fn docker_preemption_distinguishes_kill_from_concurrent_exit() {
+    let _env_guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    for response in [204, 409] {
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("docker.sock");
+        let running = AtomicBool::new(true);
+        let handler = Arc::new(move |method: &str, path: &str, _: &[u8]| {
+            match (method,path) {
+                ("GET","/_ping") => (200,b"OK".to_vec()),
+                ("GET","/version") => (200,br#"{"ApiVersion":"1.41"}"#.to_vec()),
+                ("POST","/containers/create") => (201,br#"{"Id":"borrower"}"#.to_vec()),
+                ("POST","/containers/borrower/start") => (204,vec![]),
+                ("GET","/containers/borrower/json") => (200,json!({"State":{
+                    "Running":running.load(Ordering::Acquire),"ExitCode":if response==204 {137} else {0}
+                }}).to_string().into_bytes()),
+                ("POST","/containers/borrower/kill?signal=SIGKILL") => {
+                    running.store(false,Ordering::Release);
+                    (response,vec![])
+                }
+                ("DELETE","/containers/borrower?force=1") => (204,vec![]),
+                ("GET",p) if p.starts_with("/containers/borrower/logs") => (200,vec![]),
+                _ => (404,vec![])
+            }
+        });
+        let (stop, server) = spawn_mock_docker(socket.clone(), handler);
+        let _restore = EnvRestore::set_docker_host(&format!("unix://{}", socket.display()));
+        let flag = AtomicU8::new(0);
+        let result = run(
+            &docker_task(dir.path()),
+            "sbx_docker_deadbeef1234",
+            &[],
+            &dir.path().join("db"),
+            &dir.path().join("log"),
+            FakeSandbox::new().as_ref(),
+            &flag,
+            &|| flag.store(3, Ordering::Release),
+        )
+        .unwrap();
+        stop.store(true, Ordering::Release);
+        let requests = server.join().unwrap();
+        assert!(requests.iter().any(|r| r.method == "DELETE"));
+        if response == 204 {
+            assert_eq!(result["error"], "preempted");
+        } else {
+            assert!(result["error"].is_null());
+            assert_eq!(result["returncode"], 0);
+        }
+    }
+}

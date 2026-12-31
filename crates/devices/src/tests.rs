@@ -347,9 +347,16 @@ fn free_orders_subtracts_and_fails_closed() {
     h.queue_script(&json!({"total": 3, "busy_ids": [0], "devices": []}), false);
     assert_eq!(devices.free().unwrap(), vec!["195:2".to_string()]);
 
+    h.queue_script(
+        &json!({"total": 3, "busy_ids": [0, 2], "devices": []}),
+        false,
+    );
+    assert_eq!(devices.probe_free().unwrap(), Some(vec![]));
+
     // Fail closed when script is unavailable: empty, and DB is not required.
     h.env.remove("NEU_BOX_DEVICE_INFO_SCRIPT");
     assert!(devices.free().unwrap().is_empty());
+    assert!(devices.probe_free().unwrap().is_none());
 
     // DB read failure with an available sample is an error, not a free card.
     h.env.set("NEU_BOX_DEVICE_INFO_SCRIPT", "/fake/info");

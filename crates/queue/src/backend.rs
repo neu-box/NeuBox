@@ -29,8 +29,9 @@ pub trait Backend: Send + Sync {
     /// Fresh per-card utilization percentages keyed by "major:minor".
     /// Missing or uncertain measurements MUST NOT count as idle.
     fn utilization(&self) -> Result<HashMap<String, f64>>;
-    /// 0 = running, 1 = cancelled, 2 = idle timeout. The executor enforces its
-    /// hard execution deadline. Queue owns the lifecycle including destruction.
+    /// 0 = running, 1 = cancelled, 2 = idle timeout, 3 = preempt.
+    /// Only an interrupted attempt acknowledges code 3 with error="preempted".
+    /// The executor enforces its hard execution deadline. The queue owns cleanup.
     fn run(
         &self,
         task: &Value,

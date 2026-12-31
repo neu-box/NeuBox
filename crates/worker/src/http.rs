@@ -56,6 +56,7 @@ fn dispatch(
         ("GET", "/status") => {
             let mut status = node.devices.status();
             status["maintenance"] = queue.maintenance_status();
+            status["scheduler"] = queue.scheduler_status();
             status["api_version"] = json!(API_VERSION);
             (200, status)
         }

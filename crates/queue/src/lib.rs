@@ -51,9 +51,13 @@ pub(crate) struct State {
 pub(crate) struct PendingTask {
     pub task: TaskData,
     pub enqueue_seq: i64,
+    pub preempt_count: u8,
 }
 
 pub(crate) struct RunningTask {
+    pub enqueue_seq: i64,
+    pub preempt_count: u8,
+    pub preemptible: bool,
     pub token: u64,
     pub task: TaskData,
     pub dispatch_seq: i64,
@@ -199,8 +203,9 @@ impl Queue {
         let item = PendingTask {
             task,
             enqueue_seq: sequence,
+            preempt_count: 0,
         };
-        if priority != 0 {
+        if self.config.policy.uses_priority() && priority != 0 {
             state.pending_high.push(item);
         } else {
             state.pending_normal.push(item);
@@ -272,9 +277,12 @@ impl Queue {
             recovered.push(task);
         }
         recovered.sort_by(|left, right| {
-            left.sort_key()
-                .0
-                .cmp(&right.sort_key().0)
+            let priority = if self.config.policy.uses_priority() {
+                right.priority.cmp(&left.priority)
+            } else {
+                std::cmp::Ordering::Equal
+            };
+            priority
                 .then_with(|| {
                     left.created_at_or_zero()
                         .partial_cmp(&right.created_at_or_zero())

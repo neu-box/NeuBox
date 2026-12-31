@@ -81,7 +81,9 @@ impl Backend for Node {
     }
 
     fn free(&self) -> Result<Vec<String>> {
-        self.devices.free()
+        self.devices
+            .probe_free()?
+            .ok_or_else(|| anyhow::anyhow!("设备占用未知"))
     }
 
     fn topology(&self, devices: &[String]) -> HashMap<String, i64> {

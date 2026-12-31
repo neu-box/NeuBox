@@ -7,6 +7,9 @@ use std::sync::{Arc, Weak};
 use std::thread;
 use std::time::Duration;
 
+mod fifo;
+
+use crate::config::Policy;
 use crate::idle::{IdleTracker, PHASE_TERMINATING, UtilizationSample};
 use crate::logs;
 use crate::model::{ShareMode, StopReason, TaskData, wall_now};
@@ -29,6 +32,7 @@ struct IdleRef {
 
 enum PickOutcome {
     Entry(String),
+    Backfill(String),
     None,
 }
 
@@ -128,10 +132,11 @@ impl Queue {
             let (outcome, dispatched_attempt) = {
                 let _round = queue.round.lock().unwrap();
                 let pick = queue.pick_round();
+                let backfill = matches!(pick, PickOutcome::Backfill(_));
                 match pick {
-                    PickOutcome::Entry(task_id) => {
+                    PickOutcome::Entry(task_id) | PickOutcome::Backfill(task_id) => {
                         let _dispatch_guard = DispatchGuard::new(&queue);
-                        let outcome = queue.dispatch_task(&queue, &task_id);
+                        let outcome = queue.dispatch_task(&queue, &task_id, backfill);
                         (outcome, true)
                     }
                     PickOutcome::None => (DispatchOutcome::Deferred, false),
@@ -172,6 +177,9 @@ impl Queue {
         let (free, managed, topology) = if needs_probe {
             let free = match catch_unwind(AssertUnwindSafe(|| self.backend.free())) {
                 Ok(Ok(value)) => value,
+                Ok(Err(_)) | Err(_) if self.config.policy != Policy::Window => {
+                    return fifo::cpu_only(&self.state.lock().unwrap());
+                }
                 Ok(Err(_)) | Err(_) => Vec::new(),
             };
             let managed =
@@ -190,6 +198,18 @@ impl Queue {
             (Vec::new(), Vec::new(), HashMap::new())
         };
 
+        match self.config.policy {
+            Policy::Window => self.pick_window(free, managed, topology),
+            Policy::Fifo | Policy::Preemptive => self.pick_fifo(&free, &managed),
+        }
+    }
+
+    fn pick_window(
+        &self,
+        free: Vec<String>,
+        managed: Vec<String>,
+        topology: HashMap<String, i64>,
+    ) -> PickOutcome {
         let mut state_guard = self.state.lock().unwrap();
         {
             let state = &mut *state_guard;
@@ -272,7 +292,12 @@ impl Queue {
         }
     }
 
-    fn dispatch_task(&self, self_arc: &Arc<Self>, task_id: &str) -> DispatchOutcome {
+    fn dispatch_task(
+        &self,
+        self_arc: &Arc<Self>,
+        task_id: &str,
+        preemptible: bool,
+    ) -> DispatchOutcome {
         let task = {
             let state = self.state.lock().unwrap();
             state
@@ -289,13 +314,30 @@ impl Queue {
         let devices = if !task.device_ids.is_empty() || task.device_num > 0 {
             let free = match catch_unwind(AssertUnwindSafe(|| self.backend.free())) {
                 Ok(Ok(value)) => value,
+                Ok(Err(_)) | Err(_) if self.config.policy != Policy::Window => {
+                    return DispatchOutcome::Deferred;
+                }
                 Ok(Err(_)) | Err(_) => Vec::new(),
             };
+            let mut reserved = Vec::new();
             let (shared_used, exclusive_used) = {
                 let state = self.state.lock().unwrap();
-                snapshot_occupied(&state)
+                let (shared, exclusive) = snapshot_occupied(&state);
+                // The second probe may see a release since the scheduling decision.
+                if preemptible && let Some(head) = state.pending_normal.first() {
+                    let pool = available_pool(&head.task, &free, &shared, &exclusive);
+                    if is_schedulable_task(&head.task, &pool) {
+                        return DispatchOutcome::Deferred;
+                    }
+                    reserved.clone_from(&head.task.device_ids);
+                }
+                (shared, exclusive)
             };
-            let available = available_pool(&task, &free, &shared_used, &exclusive_used);
+            let available = if preemptible {
+                exclusive_pool(&free, &shared_used, &exclusive_used)
+            } else {
+                available_pool(&task, &free, &shared_used, &exclusive_used)
+            };
             if !task.device_ids.is_empty() {
                 if task
                     .device_ids
@@ -314,7 +356,11 @@ impl Queue {
                 }
                 let topology = catch_unwind(AssertUnwindSafe(|| self.backend.topology(&available)))
                     .unwrap_or_default();
-                let selected = window::select_automatic(task.device_num, &available, &topology);
+                let selected = if preemptible {
+                    fifo::select_backfill(count, &available, &reserved, &topology)
+                } else {
+                    window::select_automatic(task.device_num, &available, &topology)
+                };
                 if selected.len() < count {
                     return DispatchOutcome::Deferred;
                 }
@@ -352,7 +398,12 @@ impl Queue {
         let stop = Arc::new(AtomicU8::new(0));
         let (executor_task, running_sandbox_name) = {
             let mut state = self.state.lock().unwrap();
-            let Some(mut task) = remove_pending_task(&mut state, task_id) else {
+            let Some(PendingTask {
+                mut task,
+                enqueue_seq,
+                preempt_count,
+            }) = remove_pending_task(&mut state, task_id)
+            else {
                 drop(state);
                 let _allocation = AllocationGuard::new(self);
                 let _ = catch_unwind(AssertUnwindSafe(|| self.backend.destroy(&sandbox_name)));
@@ -370,6 +421,9 @@ impl Queue {
             state.running.insert(
                 task_id.to_string(),
                 RunningTask {
+                    enqueue_seq,
+                    preempt_count,
+                    preemptible,
                     token,
                     task,
                     dispatch_seq,
@@ -410,6 +464,13 @@ impl Queue {
             self.finish_start_failure(task_id, "sandbox 或执行器启动失败: 非法任务 ID".to_string());
             return DispatchOutcome::Failed;
         };
+        if preemptible {
+            logs::append_log(
+                &self.logs_dir,
+                task_id,
+                "\n[neu-box] 提前使用空闲卡，本次执行可被抢占。\n",
+            );
+        }
         let queue_clone = self_arc.clone();
         let backend = self.backend.clone();
         let stop_thread = stop.clone();
@@ -546,6 +607,21 @@ impl Queue {
                 map
             }
         };
+        if cleanup_ok
+            && result_map.get("error").and_then(Value::as_str) == Some("preempted")
+            && result_map.get("timed_out") != Some(&Value::Bool(true))
+        {
+            match self.requeue_preempted(task_id) {
+                Ok(true) => return,
+                Ok(false) => {}
+                Err(error) => {
+                    result_map.insert(
+                        "error".into(),
+                        json!(format!("抢占后重新入队失败: {error}")),
+                    );
+                }
+            }
+        }
         let (stop_reason, idle_hard_kill_failed) = {
             let state = self.state.lock().unwrap();
             match state.running.get(task_id) {
@@ -1033,20 +1109,20 @@ impl Queue {
     }
 }
 
-fn remove_pending_task(state: &mut State, task_id: &str) -> Option<TaskData> {
+fn remove_pending_task(state: &mut State, task_id: &str) -> Option<PendingTask> {
     if let Some(index) = state
         .pending_high
         .iter()
         .position(|item| item.task.task_id == task_id)
     {
-        return Some(state.pending_high.remove(index).task);
+        return Some(state.pending_high.remove(index));
     }
     if let Some(index) = state
         .pending_normal
         .iter()
         .position(|item| item.task.task_id == task_id)
     {
-        return Some(state.pending_normal.remove(index).task);
+        return Some(state.pending_normal.remove(index));
     }
     None
 }

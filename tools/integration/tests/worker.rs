@@ -59,6 +59,10 @@ fn maintenance_and_validation() {
     assert_eq!(status, 200, "{worker}");
     assert_eq!(worker["maintenance"]["paused"], json!(true));
     assert_eq!(worker["total_devices"], json!(0));
+    assert_eq!(
+        worker["scheduler"],
+        json!({"policy":"window","preemptible_tasks":0,"preempting_tasks":0})
+    );
 
     let cli = node.run_cli(&["--json", "check"]);
     assert_success(&cli, "CLI compatibility check");
@@ -205,4 +209,15 @@ fn client_cpu_submit_execution_and_release_printf() {
 #[test]
 fn client_cpu_submit_execution_and_release_hard_timeout() {
     run_cpu_task(true);
+}
+
+#[test]
+fn scheduler_policy_is_local_to_each_worker_config() {
+    let fifo = Node::with_scheduler(Some("fifo"));
+    let preemptive = Node::with_scheduler(Some("preemptive"));
+    assert_eq!(fifo.get_json("/status").1["scheduler"]["policy"], "fifo");
+    assert_eq!(
+        preemptive.get_json("/status").1["scheduler"]["policy"],
+        "preemptive"
+    );
 }

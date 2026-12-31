@@ -107,7 +107,7 @@ curl --noproxy '*' -sS \
   "$WORKER/tasks"
 ```
 
-赶论文（高优先级）任务示例，加上 `"priority": 1` 即可。
+默认 `window` 策略下的赶论文（高优先级）任务示例，加上 `"priority": 1` 即可。
 
 提交多行脚本时使用 `script`。Worker 保存提交时的完整文本，排队期间修改
 客户端文件不会改变任务：
@@ -138,9 +138,9 @@ curl --noproxy '*' -sS \
 | `cpu` | 否 | `0` | CPU 核数，非负整数；`0` 表示不限制 |
 | `memory` | 否 | `0` | 内存数量，非负整数；`0` 表示不限制 |
 | `mem_unit` | 否 | `GB` | `GB` 或 `MB`，大小写不敏感 |
-| `est_time` | 否 | `0` | 预计运行分钟数，仅用于队列 ETA 展示，不是超时 |
+| `est_time` | 否 | `0` | 预计运行分钟数，用于 ETA 展示和 `preemptive` 回填排序。0 表示未知，不设置执行时限 |
 | `timeout` | 否 | 不限制 | 可选任务执行时限，**秒**；必须是有限正数。省略/`null` 表示不设任务级时限（仍可能被 `NEU_BOX_COMMAND_TIMEOUT` 节点上限约束）；`0`、负数、布尔值、字符串、`NaN`/`Infinity` 或超大值返回 400。排队等待不计入，到点强制终止任务进程树（见下） |
-| `priority` | 否 | `0` | 队列优先级，取值 `0` 或 `1`（0=普通、1=赶论文）；数值越大越先执行（同级内按提交时间 FIFO）；超范围（<0、>1）或非整数由数据层拒绝，返回 400 |
+| `priority` | 否 | `0` | 队列优先级，取值 `0` 或 `1`（0=普通、1=赶论文）；仅 `window` 按优先级调度（同级 FIFO）；超范围（<0、>1）或非整数由数据层拒绝，返回 400 |
 | `share_mode` | 否 | `exclusive` | 任务共享模式，取值 `exclusive` 或 `shared`；其他值返回 400。`shared` 任务必须具有生效的硬超时（请求 `timeout` 或非 0 节点 `NEU_BOX_COMMAND_TIMEOUT` 至少提供其一），否则返回 400。任务查询与提交响应也会返回该字段 |
 | `target` | 否 | `{"type":"host"}` | 执行目标，见“执行目标”一节 |
 
@@ -169,14 +169,14 @@ curl --noproxy '*' -sS \
 `timeout` 是**总执行硬上限**，不是 GPU 空闲阈值。它不替代、也不豁免默认启用的
 持卡任务持续空闲回收（默认所有已分配卡连续 900 秒低利用率即终止），也不豁免
 节点管理员上限。请预留足够时间并在长任务中主动保存检查点；硬终止后未保存的结果
-或检查点可能丢失。显式有限时限只在当前试探窗口与空闲设备允许时可能让后续任务
+或检查点可能丢失。默认 `window` 策略下，显式有限时限在试探窗口与空闲设备允许时可能让后续任务
 提前执行/回填，不保证启动顺序、不抢占，也不会自动设置 `priority=1` 或绕过已有
 高优先级/设备约束；需要优先级请显式提交 `priority`。
 
 `share_mode=shared` 表示任务属于共享组：shared 任务可以与其他 shared 任务共用
 同一张物理卡，但绝不能与 exclusive 任务共用同一张物理卡。提交时必须能解析出
-有效的生效硬超时（请求 `timeout` 或节点上限），否则拒绝；运行中的 shared 任务
-靠该硬超时退出，排空阶段不会抢占或延迟已有任务。BPF 预留表采用多 owner 成员
+有效的生效硬超时（请求 `timeout` 或节点上限），否则拒绝。默认 `window` 策略在排空时等待已有任务
+退出。`preemptive` 下，提前执行的 shared 任务也可能被抢占。BPF 预留表采用多 owner 成员
 关系（`reserved_devices[(major,minor,cgroup_id)]=1`）和独立设备成员计数
 （`reserved_device_counts[(major,minor)]`）来支持多个 shared cgroup 同时成为
 同一张卡的预留成员；现有 exclusive 独占隔离、宿主 root 例外、容器委托、保护池
@@ -407,8 +407,8 @@ curl --noproxy '*' -sS "$WORKER/tasks"
 `queue` 是**统一队列视图**：命令任务 + 历史 acquire 会话，两类条目都在里面，靠
 `kind`（`task` / `acquire`）区分。新的 acquire 已经不能创建；`acquire` 条目
 用于查看/收尾旧会话。顺序是"在跑的"（任务的 `running`、历史会话的 `active`）→
-"排队中的"（任务的 `queued`、历史会话的 `queued`/`allocating`，两类一起按优先级
-降序、提交时间升序编号 `position`/`eta`）→ 最近结束的（两类各取最近
+"排队中的"（任务的 `queued`、历史会话的 `queued`/`allocating`，两类一起按节点策略
+计算 `position`/`eta`）→ 最近结束的（两类各取最近
 `NEU_BOX_COMMAND_QUEUE_RECENT` 条，按结束时间倒序合并）。
 
 可用 `?kind=task|acquire`、`?state=<状态>` 过滤。任务条目沿用原来的字段（另加
@@ -424,15 +424,15 @@ curl --noproxy '*' -sS "$WORKER/tasks"
 `eta` 的单位是分钟，只在 queued 任务上计算；它是前方排队任务 `est_time` 的
 简单累加，不包含正在运行任务的剩余时间，因此只能用于展示，不能作为调度保证。
 
-排队顺序按 `priority` 降序、`created_at` 升序排列。当前优先级为 0=普通、
+默认 `window` 的排队顺序按 `priority` 降序、`created_at` 升序排列。当前优先级为 0=普通、
 1=赶论文，同优先级内按提交时间 FIFO；`position` 保留原有全局数字排位，
 `queue_position` 给出 `{ "priority": 1, "rank": 2 }`，其中 rank 从 1 开始，
 **任务和历史 acquire 会话一起编号**。新客户端将其显示为
 `position: priority 1, rank 2`。
 
-调度先选择可运行的高优先级条目。高优先级等待指定卡时，这些卡为它保留；
-普通任务仍可使用不相交的设备。高优先级等待自动分配卡数时，新的普通
-设备任务暂缓，直至它获得所需卡数。已有任务不会被抢占。
+在 `fifo` 和 `preemptive` 下，`priority` 仍回显提交值，`rank` 与 `position` 都是
+等待队列中的全局顺序。正在提前执行的任务计入 running，重排后才重新计入 queued。
+具体调度规则见[队列行为](#队列行为)。
 
 ### 查询单个任务
 
@@ -600,7 +600,33 @@ id 既不在队列里也不在运行中 → `404`；`kind` 不是 task/acquire �
 
 ## 队列行为
 
-- 每个 Worker 有一个独立优先级队列，不同 Worker 之间不共享状态。
+各 Worker 独立调度。`GET /status` 返回 `scheduler` 对象，例如
+
+```json
+{"scheduler": {"policy": "preemptive", "preemptible_tasks": 2, "preempting_tasks": 0}}
+```
+
+两个计数分别表示可抢占和正在抢占的任务数。节点策略由管理员在
+[配置文件](configuration.md#节点调度策略)选择。所有策略都允许纯 CPU 任务绕过缺卡的队首。
+
+### FIFO 与抢占式回填
+
+- `fifo` 下设备任务按原始入队顺序启动，队首无法获得全部设备时，后续设备请求等待。
+- `preemptive` 在多卡队首等待时允许后续任务提前使用空闲卡。独占任务无需有限时限，
+  共享任务仍需有效硬超时。提前执行时只用完全空闲的卡。
+  只有回收后足以满足队首时才抢占。正常派发的任务和已转为正常执行的任务不受影响。
+- 回填时优先选择 `est_time` 较短的可运行设备任务。同估时按入队顺序，未知估时排在
+  有估时的候选之后。估时不改变正常 FIFO 顺序和 `position`，也不保证任务能在抢占前完成。
+  回填自动选卡尽量避开队首指定卡。按数量申请的队首需要回收卡时，优先中断累计
+  损失卡时最少的组合，详见[抢占式回填](configuration.md#抢占式回填)。
+- 此策略下，`GET /tasks` 及 `GET /tasks/<task_id>` 的活动任务附带 `preemptible`
+  （可抢占）、`preempting`（正在抢占）和 `preempt_count`（本次 Worker 运行期间已重排次数）。
+  正在抢占时仍为 `running`。已中断且确认清理成功后，可观察到 `running → queued → running`。
+  跟踪方应继续使用相同的 ID 和日志 offset，直到收到终态。重跑从原始命令开始，
+  每次执行独立计算时限。任务在同一 Worker 进程中最多因抢占重排一次。
+
+### 默认 window 策略
+
 - 高优先级先找可运行条目；若仍在等待设备，其所需设备会为它保留。普通任务可用
   不相交的设备；纯 CPU 任务仍可运行。已有任务不会被抢占。
 - 默认调度是有界试探窗口：队首能放下就正常执行；队首被卡住时，只从运行中任务的
@@ -625,13 +651,15 @@ id 既不在队列里也不在运行中 → `404`；`kind` 不是 task/acquire �
 - shared 任务与 shared 任务可共用调度层的共享资源计数，但 exclusive 与 shared
   不能共用同一张物理卡；显式设备、外部占用未知、纯 CPU 任务和高优先级保留语义
   不变；纯 CPU 任务即使不申请卡也遵守自己的执行超时（如果提供）。
+- 调度窗口参数见[配置](configuration.md)中的 `NEU_BOX_SCHED_WINDOW_*`。
+
+### 所有策略的状态恢复
+
 - queued 和 running 状态持久化在 Worker SQLite 中。
 - Worker 重启后，queued 任务重新入队；重启前处于 running 的任务标记为
   `failed`，错误信息为 Worker 可能在执行过程中重启。
 - 完成记录和队列返回数量分别受 `NEU_BOX_COMMAND_MAX_COMPLETED`、
   `NEU_BOX_COMMAND_QUEUE_RECENT` 控制。
-- 调度窗口参数见[配置](configuration.md)：`NEU_BOX_SCHED_WINDOW_INITIAL/MAX/
-  GROWTH/MARGIN`；执行上限见 `NEU_BOX_COMMAND_TIMEOUT`。
 
 ## 节点状态 API
 

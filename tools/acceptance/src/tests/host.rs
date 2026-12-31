@@ -58,7 +58,7 @@ pub fn registry() -> Vec<TestSpec> {
             "host::priority_jump_and_fifo",
             "host",
             "priority_jump_and_fifo",
-            "priority 1 jumps queue while equal priority stays FIFO",
+            "mixed priorities follow the configured node policy",
             test_priority_jump_and_fifo,
         ),
         plain(
@@ -348,7 +348,16 @@ fn test_priority_jump_and_fifo(d: &mut Deployment) -> Result<TestOutcome> {
     let p_high_first = entries[&high_first]["position"].as_i64().unwrap_or(0);
     let p_high_second = entries[&high_second]["position"].as_i64().unwrap_or(0);
     let p_normal = entries[&normal]["position"].as_i64().unwrap_or(0);
-    if !(p_high_first < p_high_second && p_high_second < p_normal) {
+    let fifo = matches!(
+        d.status()?["scheduler"]["policy"].as_str(),
+        Some("fifo" | "preemptive")
+    );
+    let ordered = if fifo {
+        p_normal < p_high_first && p_high_first < p_high_second
+    } else {
+        p_high_first < p_high_second && p_high_second < p_normal
+    };
+    if !ordered {
         bail!(
             "priority ordering wrong: high1={p_high_first}, high2={p_high_second}, normal={p_normal}"
         );
@@ -367,9 +376,12 @@ fn test_priority_jump_and_fifo(d: &mut Deployment) -> Result<TestOutcome> {
             task.get("started_at").cloned().unwrap_or(Value::Null),
         );
     }
-    if !(ts_lt(&started[&high_first], &started[&high_second])
-        && ts_lt(&started[&high_second], &started[&normal]))
-    {
+    let ordered = if fifo {
+        ts_lt(&started[&normal], &started[&high_first])
+    } else {
+        ts_lt(&started[&high_second], &started[&normal])
+    };
+    if !ordered || !ts_lt(&started[&high_first], &started[&high_second]) {
         bail!("actual start order wrong: {started:?}");
     }
     d.wait_idle_at_least(baseline, 60.0)?;

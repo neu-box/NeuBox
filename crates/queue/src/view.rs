@@ -1,7 +1,8 @@
 use serde_json::{Map, Value, json};
 
 use crate::Queue;
-use crate::model::{SessionData, TaskData};
+use crate::config::Policy;
+use crate::model::{SessionData, StopReason, TaskData};
 
 fn python_truthy(value: &Value) -> bool {
     match value {
@@ -44,6 +45,34 @@ impl WaitingItem {
 }
 
 impl Queue {
+    pub fn scheduler_status(&self) -> Value {
+        let state = self.state.lock().unwrap();
+        json!({
+            "policy": self.config.policy.name(),
+            "preemptible_tasks": state.running.values().filter(|r| r.preemptible && r.stop_reason.is_none() && !r.executor_finished).count(),
+            "preempting_tasks": state.running.values().filter(|r| r.stop_reason == Some(StopReason::Preempted)).count(),
+        })
+    }
+
+    fn insert_running_preemption(&self, value: &mut Value, task_id: &str) {
+        if self.config.policy == Policy::Preemptive
+            && let Some(r) = self.state.lock().unwrap().running.get(task_id)
+        {
+            value["preemptible"] =
+                json!(r.preemptible && r.stop_reason.is_none() && !r.executor_finished);
+            value["preempting"] = json!(r.stop_reason == Some(StopReason::Preempted));
+            value["preempt_count"] = json!(r.preempt_count);
+        }
+    }
+
+    fn insert_pending_preemption(&self, value: &mut Value, count: u8) {
+        if self.config.policy == Policy::Preemptive {
+            value["preemptible"] = json!(false);
+            value["preempting"] = json!(false);
+            value["preempt_count"] = json!(count);
+        }
+    }
+
     pub(crate) fn get_queue(
         &self,
         kind: Option<&str>,
@@ -67,7 +96,8 @@ impl Queue {
         let mut items: Vec<(Value, &'static str)> = Vec::new();
         for task in running_data {
             let idle = self.idle_status(&task.task_id);
-            let value = insert_idle(task.task_public(), idle);
+            let mut value = insert_idle(task.task_public(), idle);
+            self.insert_running_preemption(&mut value, &task.task_id);
             items.push((value, "task"));
         }
         let mut waiting_sessions = Vec::new();
@@ -82,12 +112,26 @@ impl Queue {
         let mut waiting: Vec<WaitingItem> =
             queued_tasks.into_iter().map(WaitingItem::Task).collect();
         waiting.extend(waiting_sessions.into_iter().map(WaitingItem::Session));
+        // Use the scheduler's actual order even when the wall clock changes.
+        let mut fifo = std::collections::HashMap::new();
+        if !self.config.policy.uses_priority() {
+            let state = self.state.lock().unwrap();
+            for item in &state.pending_normal {
+                fifo.insert(
+                    item.task.task_id.clone(),
+                    (item.enqueue_seq, item.preempt_count),
+                );
+            }
+        }
         waiting.sort_by(|left, right| {
             let left_key = left.sort_key();
             let right_key = right.sort_key();
-            left_key
-                .0
-                .cmp(&right_key.0)
+            let priority = if self.config.policy.uses_priority() {
+                left_key.0.cmp(&right_key.0)
+            } else {
+                fifo.get(&left_key.2).cmp(&fifo.get(&right_key.2))
+            };
+            priority
                 .then_with(|| {
                     left_key
                         .1
@@ -101,7 +145,13 @@ impl Queue {
         for (index, item) in waiting.into_iter().enumerate() {
             let position = (index + 1) as i64;
             let priority = item.priority();
-            let rank = ranks.entry(priority).or_insert(0);
+            let rank = ranks
+                .entry(if self.config.policy.uses_priority() {
+                    priority
+                } else {
+                    0
+                })
+                .or_insert(0);
             *rank += 1;
             let queue_position = json!({"priority": priority, "rank": *rank});
             match item {
@@ -110,7 +160,11 @@ impl Queue {
                     task.queue_position = Some(queue_position);
                     task.eta = Some(eta);
                     eta += task.est_time;
-                    items.push((task.task_public(), "task"));
+                    let mut value = task.task_public();
+                    if let Some(&(_, count)) = fifo.get(&task.task_id) {
+                        self.insert_pending_preemption(&mut value, count);
+                    }
+                    items.push((value, "task"));
                 }
                 WaitingItem::Session(session) => {
                     items.push((
@@ -187,11 +241,33 @@ impl Queue {
         if let (Some(idle), Value::Object(object)) = (idle, &mut result) {
             object.insert("idle_watchdog".into(), idle);
         }
+        if task.status == "running" {
+            self.insert_running_preemption(&mut result, task_id);
+        } else if task.status == "queued" && !self.config.policy.uses_priority() {
+            let state = self.state.lock().unwrap();
+            if let Some((index, item)) = state
+                .pending_normal
+                .iter()
+                .enumerate()
+                .find(|(_, item)| item.task.task_id == task_id)
+            {
+                result["position"] = json!(index + 1);
+                result["queue_position"] = json!({"priority":task.priority, "rank":index+1});
+                self.insert_pending_preemption(&mut result, item.preempt_count);
+            }
+        }
         Ok(Some(result))
     }
 
     pub(crate) fn position(&self, task_id: &str) -> i64 {
         let state = self.state.lock().unwrap();
+        if !self.config.policy.uses_priority() {
+            return state
+                .pending_normal
+                .iter()
+                .position(|p| p.task.task_id == task_id)
+                .map_or(0, |i| i as i64 + 1);
+        }
         let mut waiting: Vec<&TaskData> = state
             .pending_high
             .iter()
@@ -222,6 +298,14 @@ impl Queue {
 
     pub(crate) fn priority_rank(&self, identifier: &str) -> Option<Value> {
         let state = self.state.lock().unwrap();
+        if !self.config.policy.uses_priority() {
+            return state
+                .pending_normal
+                .iter()
+                .enumerate()
+                .find(|(_, p)| p.task.task_id == identifier)
+                .map(|(index, p)| json!({"priority": p.task.priority, "rank": index+1}));
+        }
         let mut waiting: Vec<&TaskData> = state
             .pending_high
             .iter()

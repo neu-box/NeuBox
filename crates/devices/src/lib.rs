@@ -53,8 +53,13 @@ impl Devices {
     }
 
     pub fn free(&self) -> anyhow::Result<Vec<String>> {
+        Ok(self.probe_free()?.unwrap_or_default())
+    }
+
+    /// Keep an unavailable probe distinct from a confirmed all-busy node.
+    pub fn probe_free(&self) -> anyhow::Result<Option<Vec<String>>> {
         let Some(external) = devfs::external_busy(&self.inner) else {
-            return Ok(Vec::new());
+            return Ok(None);
         };
         let allocated: HashSet<String> = db::all_sandbox_devices(&self.inner.db_path)?
             .into_iter()
@@ -65,7 +70,7 @@ impl Devices {
             .filter(|device| !allocated.contains(device) && !external.contains(device))
             .collect();
         sort_devices(&mut free);
-        Ok(free)
+        Ok(Some(free))
     }
 
     /// Devices a shared task may join.  Cards allocated by exclusive tasks are

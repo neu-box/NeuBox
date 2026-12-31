@@ -22,6 +22,26 @@ target/debug/neu-box-deployment-tests --self-check
 - `tools/admin` 的测试使用临时目录和模拟命令。真实迁移前仍须验证备份。
 - `make test-bpf` 在用户态验证共享的设备策略，不会挂载 BPF 程序。
 
+### 调度策略回归
+
+在开发机上可单独运行下列测试。队列用临时 SQLite 和模拟设备验证三种策略、
+共享卡、原位重排、用户取消及清理失败。执行器测试使用本地子进程和模拟 Docker 接口。
+
+```bash
+cargo test --locked --offline -p neubox-scheduler -p neubox-queue -p neubox-executor -p neubox-devices -- --test-threads=1
+```
+
+抢占式回填的回归用例覆盖下列边界。
+
+- 自动选卡尽量避开队首指定卡，非冲突卡不足时只借必要数量，并检查 NUMA 选择。
+- 短估时优先只影响回填。相同估时按 FIFO，未知估时可参与回填，抢占后恢复原队位。
+- 按实际执行卡时选择抢占组合。覆盖入队与启动顺序相反、停止多个任务损失更小、
+  代价相同和无法凑齐所需卡数的情况。
+
+实机验收读取 `GET /status` 的 `scheduler.policy`，按当前节点检查混合优先级、
+单卡阻塞和多卡等待。启用 `preemptive` 的双卡节点还会检查提前完成和抢占后重跑。
+验收不会替管理员切换策略。
+
 ## 构建验证
 
 [发布构建](build.md) 会检查待打包程序及动态库、默认配置和 SQLite 迁移。

@@ -315,6 +315,10 @@ pub struct Node {
 
 impl Node {
     pub fn new() -> Self {
+        Self::with_scheduler(None)
+    }
+
+    pub fn with_scheduler(policy: Option<&str>) -> Self {
         let daemon = daemon_binary();
         let cli = cli_binary();
         assert_executable(&cli, "CLI");
@@ -353,6 +357,10 @@ impl Node {
             ),
         )
         .expect("write worker config");
+        if let Some(policy) = policy {
+            let mut file = fs::OpenOptions::new().append(true).open(&config).unwrap();
+            writeln!(file, "NEU_BOX_SCHED_POLICY={policy}").unwrap();
+        }
 
         let env = vec![
             (

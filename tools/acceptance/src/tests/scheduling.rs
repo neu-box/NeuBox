@@ -11,7 +11,7 @@ pub fn registry() -> Vec<TestSpec> {
             "scheduling::priority_does_not_leave_a_free_device_idle",
             "scheduling",
             "priority_does_not_leave_a_free_device_idle",
-            "high-priority task blocked on one device does not block a free other device",
+            "single-card head permits disjoint work only under window",
             test_priority_does_not_leave_free_device_idle,
         ),
         plain(
@@ -57,6 +57,19 @@ fn test_priority_does_not_leave_free_device_idle(d: &mut Deployment) -> Result<T
             .device_ids(&[second])
             .priority(0),
     )?;
+    if matches!(
+        d.status()?["scheduler"]["policy"].as_str(),
+        Some("fifo" | "preemptive")
+    ) {
+        std::thread::sleep(std::time::Duration::from_secs_f64(d.poll * 2.0));
+        require_status(&d.get_task(&low)?, "queued")?;
+        d.delete_owned_tasks(std::slice::from_ref(&blocker))?;
+        d.wait_task(&blocker, None)?;
+        require_status(&d.wait_task(&high, None)?, "completed")?;
+        require_status(&d.wait_task(&low, None)?, "completed")?;
+        d.wait_idle_at_least(baseline, 60.0)?;
+        return pass();
+    }
     let low_task = d.wait_task(&low, None)?;
     if task_status(&low_task) != "completed" {
         bail!("low-priority task on free device {second} did not complete: {low_task}");
@@ -128,7 +141,9 @@ fn test_priority_multi_card_not_half_allocated(d: &mut Deployment) -> Result<Tes
             .device_num(2)
             .priority(1),
     )?;
-    let low = d.submit(TaskRequest::new("sleep 1").device_ids(&[free]).priority(0))?;
+    let preemptive = d.status()?["scheduler"]["policy"] == "preemptive";
+    let command = if preemptive { "sleep 10" } else { "sleep 1" };
+    let low = d.submit(TaskRequest::new(command).device_ids(&[free]).priority(0))?;
     let entry = d
         .queue_entry(&high)?
         .ok_or_else(|| anyhow::anyhow!("high task not in queue"))?;
@@ -143,11 +158,13 @@ fn test_priority_multi_card_not_half_allocated(d: &mut Deployment) -> Result<Tes
     {
         bail!("queued atomic request pre-allocated devices: {entry}");
     }
-    let low_entry = d
-        .queue_entry(&low)?
-        .ok_or_else(|| anyhow::anyhow!("low task not in queue"))?;
-    if low_entry.get("status").and_then(Value::as_str) != Some("queued") {
-        bail!("low task should be queued: {low_entry}");
+    if preemptive {
+        let borrower = d.wait_task_running(&low, Some(15.0))?;
+        if borrower["preemptible"] != true {
+            bail!("backfill is not marked preemptible: {borrower}");
+        }
+    } else {
+        require_status(&d.get_task(&low)?, "queued")?;
     }
     let entry = d
         .queue_entry(&high)?
@@ -174,6 +191,12 @@ fn test_priority_multi_card_not_half_allocated(d: &mut Deployment) -> Result<Tes
     expected.sort_unstable();
     if actual != expected {
         bail!("atomic request got {actual:?}, expected {expected:?}");
+    }
+    if preemptive {
+        let replay = d.wait_task_running(&low, Some(15.0))?;
+        if replay["preempt_count"] != 1 || replay["preemptible"] != false {
+            bail!("expected one normal replay after preemption: {replay}");
+        }
     }
     let low_task = d.wait_task(&low, None)?;
     require_status(&low_task, "completed")?;
@@ -210,10 +233,14 @@ fn test_queue_positions_contiguous(d: &mut Deployment) -> Result<TestOutcome> {
         if positions != expected {
             bail!("queue positions not contiguous: {entries:?}");
         }
+        let fifo = matches!(
+            d.status()?["scheduler"]["policy"].as_str(),
+            Some("fifo" | "preemptive")
+        );
         let mut ranks: HashMap<i64, i64> = HashMap::new();
         for entry in &entries {
             let priority = entry.get("priority").and_then(Value::as_i64).unwrap_or(0);
-            let rank = ranks.entry(priority).or_insert(0);
+            let rank = ranks.entry(if fifo { 0 } else { priority }).or_insert(0);
             *rank += 1;
             let queue_position = entry.get("queue_position");
             if queue_position.and_then(Value::as_object).map(|value| {

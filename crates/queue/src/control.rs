@@ -82,7 +82,11 @@ impl Queue {
         if running {
             let mut state = self.state.lock().unwrap();
             let notify = if let Some(task) = state.running.get_mut(identifier) {
-                if task.stop_reason.is_none() {
+                if task.stop_reason == Some(StopReason::Preempted) {
+                    // The executor is stopping. A manual cancellation vetoes replay.
+                    task.canceled = true;
+                    task.stop_reason = Some(StopReason::Cancelled);
+                } else if task.stop_reason.is_none() {
                     task.stop_reason = Some(StopReason::Cancelled);
                     task.canceled = true;
                     task.stop.store(
