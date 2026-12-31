@@ -30,8 +30,30 @@ pub(crate) fn env_float(name: &str, default: f64) -> Result<f64> {
         .map_err(|_| anyhow!("{name} 必须是数字，实际为 {value:?}"))
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Policy {
+    Window,
+    Fifo,
+    Preemptive,
+}
+
+impl Policy {
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Window => "window",
+            Self::Fifo => "fifo",
+            Self::Preemptive => "preemptive",
+        }
+    }
+
+    pub fn uses_priority(self) -> bool {
+        self == Self::Window
+    }
+}
+
 #[derive(Debug, Clone)]
 pub(crate) struct QueueConfig {
+    pub policy: Policy,
     pub max_completed_tasks: i64,
     pub recent_limit: i64,
     pub node_command_timeout: Option<f64>,
@@ -46,8 +68,21 @@ impl QueueConfig {
         let timeout = env_int("NEU_BOX_COMMAND_TIMEOUT", 0)?;
         let node_command_timeout = (timeout > 0).then_some(timeout as f64);
         let idle_policy = IdlePolicy::from_env().map_err(|error| anyhow!(error))?;
-        let window = window_config_from_env()?;
+        let policy = match env_text("NEU_BOX_SCHED_POLICY", "window").as_str() {
+            "window" => Policy::Window,
+            "fifo" => Policy::Fifo,
+            "preemptive" => Policy::Preemptive,
+            other => {
+                bail!("NEU_BOX_SCHED_POLICY 必须是 window、fifo 或 preemptive，实际为 {other:?}")
+            }
+        };
+        let window = if policy == Policy::Window {
+            window_config_from_env()?
+        } else {
+            WindowConfig::default()
+        };
         Ok(Self {
+            policy,
             max_completed_tasks,
             recent_limit,
             node_command_timeout,

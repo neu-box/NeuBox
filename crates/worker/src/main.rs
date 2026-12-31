@@ -1,5 +1,6 @@
 //! neuboxd has two mutually exclusive entry points. Local maintenance never
 //! enters the server, creates a scheduler, or applies accelerator policy.
+mod admin;
 mod http;
 mod node;
 
@@ -85,6 +86,7 @@ fn serve(config: Option<&str>, test_root: Option<&std::path::Path>) -> Result<()
     let paused = control::pause_marker().try_exists()?;
     let queue = Arc::new(Queue::new(&db, &logs, node.clone(), paused)?);
     node.start_reaper(Duration::from_secs(interval))?;
+    node.admin.start(node.clone(), queue.clone())?;
     queue.start();
     eprintln!("neuboxd {VERSION} 已监听 {host}:{port}, paused={paused}");
     http::run(server, threads, node, queue)

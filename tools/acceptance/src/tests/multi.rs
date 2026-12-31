@@ -40,7 +40,7 @@ pub fn registry() -> Vec<TestSpec> {
             "multi::high_priority_head_reserves_needed_free_device",
             "multi",
             "high_priority_head_reserves_needed_free_device",
-            "ordinary tail cannot take a free device reserved by a queued high-priority head",
+            "only preemptive backfill may borrow a reserved card",
             test_high_priority_head_reserves,
         ),
         plain(
@@ -216,11 +216,11 @@ fn test_high_priority_head_reserves(d: &mut Deployment) -> Result<TestOutcome> {
             .device_ids(&[second])
             .priority(0),
     )?;
-    thread::sleep(Duration::from_secs_f64(d.poll * 2.0));
-    let tail_entry = d.queue_entry(&tail)?;
-    match tail_entry {
-        Some(ref entry) if entry.get("status").and_then(Value::as_str) == Some("queued") => {}
-        other => bail!("tail task should be queued: {other:?}"),
+    if d.status()?["scheduler"]["policy"] == "preemptive" {
+        require_status(&d.wait_task(&tail, Some(15.0))?, "completed")?;
+    } else {
+        thread::sleep(Duration::from_secs_f64(d.poll * 2.0));
+        require_status(&d.get_task(&tail)?, "queued")?;
     }
     let entry = d.queue_entry(&head)?;
     match entry {

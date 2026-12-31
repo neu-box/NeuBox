@@ -220,6 +220,20 @@ impl Database {
         Ok(())
     }
 
+    pub(crate) fn requeue_preempted(&self, task_id: &str) -> rusqlite::Result<()> {
+        let rows = self.open()?.execute(
+            "UPDATE tasks SET status='queued', devices='[]', started_at=NULL, \
+             execution_started_at=NULL, deadline_at=NULL, finished_at=NULL, \
+             returncode=NULL, timed_out=0, error=NULL \
+             WHERE task_id=? AND status='running'",
+            [task_id],
+        )?;
+        if rows != 1 {
+            return Err(rusqlite::Error::QueryReturnedNoRows);
+        }
+        Ok(())
+    }
+
     pub(crate) fn update_task_execution_start(
         &self,
         task_id: &str,

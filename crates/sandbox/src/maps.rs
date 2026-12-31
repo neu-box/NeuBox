@@ -107,7 +107,7 @@ pub fn populate_protected_devices(devices: &[DeviceId]) -> Result<(), SandboxErr
     Ok(())
 }
 
-pub fn validate_pinned_protected_devices(policy: &BpfPolicy) -> Result<(), SandboxError> {
+pub fn pinned_protected_devices() -> Result<Vec<DeviceId>, SandboxError> {
     if !pin_exists(K_PROTECTED_DEVICES_PIN) {
         return Err(SandboxError::reload_required(
             "缺少 pinned protected_devices map",
@@ -126,7 +126,11 @@ pub fn validate_pinned_protected_devices(policy: &BpfPolicy) -> Result<(), Sandb
     }
     actual.sort_unstable();
     actual.dedup();
-    if actual != policy.protected_devices {
+    Ok(actual)
+}
+
+pub fn validate_pinned_protected_devices(policy: &BpfPolicy) -> Result<(), SandboxError> {
+    if pinned_protected_devices()? != policy.protected_devices {
         return Err(SandboxError::reload_required(
             "pinned protected_devices 内容与当前配置不一致；不会就地改写长期保护池",
         ));
@@ -550,6 +554,22 @@ pub fn dump_bpf_maps(output: &mut dyn Write) -> Result<(), SandboxError> {
                 u32::from(value)
             );
         }
+    }
+    Ok(())
+}
+
+pub fn update_protection(device: &DeviceId, add: bool) -> Result<(), SandboxError> {
+    // Never change reservations, including on a failed operation.
+    let counts = open_pin(K_RESERVED_DEVICE_COUNTS_PIN)?;
+    if lookup_value::<DeviceId, u32>(counts.get(), device)?.is_some() {
+        return Err(SandboxError::runtime("设备仍有动态预留"));
+    }
+    if add {
+        return populate_protected_devices(&[*device]);
+    }
+    let map = open_pin(K_PROTECTED_DEVICES_PIN)?;
+    if unsafe { bpf_map_delete_elem(map.get(), (device as *const DeviceId).cast()) } != 0 {
+        return Err(system_from_errno(errno_now(), "移除保护卡"));
     }
     Ok(())
 }

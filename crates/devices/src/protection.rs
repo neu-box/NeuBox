@@ -173,7 +173,7 @@ fn validate_chosen(ctx: &Context, chosen: Vec<String>) -> Result<Vec<String>> {
     Ok(chosen)
 }
 
-fn resolve_explicit(ctx: &Context, minors: &[i64]) -> Result<Vec<String>> {
+pub(crate) fn resolve_explicit(ctx: &Context, minors: &[i64]) -> Result<Vec<String>> {
     let managed = managed_by_minor(ctx);
     let missing: Vec<i64> = minors
         .iter()
@@ -310,6 +310,29 @@ fn auto_protected_pool(ctx: &Context) -> Result<Vec<String>> {
         bail!("{}=auto 找不到受管物理卡", PROTECTED_DEVICES_ENV);
     }
     let required = total.div_ceil(2);
+    let (free_minors, reasons) = verified_idle(ctx)?;
+    if free_minors.len() < required {
+        bail!(
+            "{}=auto 需要 {required} 张空闲卡（总卡 {total} 的 ceil(50%)），\
+             当前仅有 {} 张可验证空闲 {:?}; 明细: {}; 不抢占外部工作",
+            PROTECTED_DEVICES_ENV,
+            free_minors.len(),
+            free_minors,
+            reasons.join("; ")
+        );
+    }
+    let chosen: Vec<String> = free_minors
+        .iter()
+        .take(required)
+        .filter_map(|minor| managed.get(minor).and_then(|items| items.first()).cloned())
+        .collect();
+    let chosen = validate_chosen(ctx, chosen)?;
+    *cache = Some(chosen.clone());
+    Ok(chosen)
+}
+
+pub(crate) fn verified_idle(ctx: &Context) -> Result<(Vec<i64>, Vec<String>)> {
+    let managed = managed_by_minor(ctx);
     let data = match info_script_data(ctx, 10.0, true) {
         Some(data) => data,
         None => bail!(
@@ -396,27 +419,17 @@ fn auto_protected_pool(ctx: &Context) -> Result<Vec<String>> {
         })
         .collect();
     free_minors.retain(|minor| !held.contains(minor));
-    if free_minors.len() < required {
-        bail!(
-            "{}=auto 需要 {required} 张空闲卡（总卡 {total} 的 ceil(50%)），\
-             当前仅有 {} 张可验证空闲 {:?}; 明细: {}; 不抢占外部工作",
-            PROTECTED_DEVICES_ENV,
-            free_minors.len(),
-            free_minors,
-            reasons.join("; ")
-        );
-    }
-    let chosen: Vec<String> = free_minors
-        .iter()
-        .take(required)
-        .filter_map(|minor| managed.get(minor).and_then(|items| items.first()).cloned())
-        .collect();
-    let chosen = validate_chosen(ctx, chosen)?;
-    *cache = Some(chosen.clone());
-    Ok(chosen)
+    Ok((free_minors, reasons))
 }
 
 pub(crate) fn protected_devices(ctx: &Context) -> Result<Vec<String>> {
+    if let Some(active) = ctx.runtime_pool.lock().unwrap().clone() {
+        return Ok(active);
+    }
+    startup_pool(ctx)
+}
+
+pub(crate) fn startup_pool(ctx: &Context) -> Result<Vec<String>> {
     match configured_mode(ctx) {
         Mode::Disabled => Ok(Vec::new()),
         Mode::Auto => auto_protected_pool(ctx),

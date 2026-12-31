@@ -165,6 +165,16 @@ pub fn try_http_request(
     path: &str,
     body: Option<&[u8]>,
 ) -> Result<HttpResponse, String> {
+    request_with_headers(port, method, path, body, &[])
+}
+
+pub fn request_with_headers(
+    port: u16,
+    method: &str,
+    path: &str,
+    body: Option<&[u8]>,
+    headers: &[(&str, &str)],
+) -> Result<HttpResponse, String> {
     let address: SocketAddr = format!("127.0.0.1:{port}")
         .parse()
         .map_err(|err| format!("invalid loopback address: {err}"))?;
@@ -179,6 +189,9 @@ pub fn try_http_request(
 
     let mut request =
         format!("{method} {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n");
+    for (name, value) in headers {
+        request.push_str(&format!("{name}: {value}\r\n"));
+    }
     if body.is_some() || method == "POST" {
         request.push_str("Content-Type: application/json\r\n");
         request.push_str(&format!(
@@ -315,6 +328,18 @@ pub struct Node {
 
 impl Node {
     pub fn new() -> Self {
+        Self::with_scheduler(None)
+    }
+
+    pub fn with_scheduler(policy: Option<&str>) -> Self {
+        Self::configured(policy, None)
+    }
+
+    pub fn with_admin(key: &str) -> Self {
+        Self::configured(None, Some(key))
+    }
+
+    fn configured(policy: Option<&str>, key: Option<&str>) -> Self {
         let daemon = daemon_binary();
         let cli = cli_binary();
         assert_executable(&cli, "CLI");
@@ -353,6 +378,16 @@ impl Node {
             ),
         )
         .expect("write worker config");
+        if let Some(key) = key {
+            let path = root.join("admin.key");
+            fs::write(&path, key).unwrap();
+            let mut file = fs::OpenOptions::new().append(true).open(&config).unwrap();
+            writeln!(file, "NEU_BOX_ADMIN_KEY_FILE={}", path.display()).unwrap();
+        }
+        if let Some(policy) = policy {
+            let mut file = fs::OpenOptions::new().append(true).open(&config).unwrap();
+            writeln!(file, "NEU_BOX_SCHED_POLICY={policy}").unwrap();
+        }
 
         let env = vec![
             (

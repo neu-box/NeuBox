@@ -24,7 +24,7 @@ pub(crate) const PHASE_WARNING: &str = "warning";
 pub(crate) const PHASE_UNKNOWN: &str = "unknown";
 pub(crate) const PHASE_TERMINATING: &str = "terminating";
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub(crate) struct IdlePolicy {
     pub enabled: bool,
     pub timeout_seconds: f64,
@@ -46,6 +46,27 @@ impl IdlePolicy {
         let warning = read_env_number(WARNING_ENV, DEFAULT_WARNING_SECONDS)?;
         let threshold = read_env_number(UTILIZATION_ENV, DEFAULT_UTILIZATION_THRESHOLD_PERCENT)?;
 
+        let policy = Self {
+            enabled: timeout > 0.0,
+            timeout_seconds: timeout,
+            warmup_seconds: warmup,
+            sample_interval_seconds: interval,
+            warning_seconds: warning,
+            utilization_threshold_percent: threshold,
+        };
+        policy.validate()?;
+        Ok(policy)
+    }
+
+    pub(crate) fn validate(&self) -> Result<(), String> {
+        let Self {
+            timeout_seconds: timeout,
+            warmup_seconds: warmup,
+            sample_interval_seconds: interval,
+            warning_seconds: warning,
+            utilization_threshold_percent: threshold,
+            ..
+        } = *self;
         if !(0.0..=MAX_TASK_TIMEOUT_SECONDS).contains(&timeout) {
             return Err(format!(
                 "{TIMEOUT_ENV} 必须在 0..{MAX_TASK_TIMEOUT_SECONDS} 秒内（0 表示关闭），实际为 {timeout:?}"
@@ -79,14 +100,7 @@ impl IdlePolicy {
                 return Err(format!("{SAMPLE_INTERVAL_ENV} 不能大于 {TIMEOUT_ENV}"));
             }
         }
-        Ok(Self {
-            enabled: timeout > 0.0,
-            timeout_seconds: timeout,
-            warmup_seconds: warmup,
-            sample_interval_seconds: interval,
-            warning_seconds: warning,
-            utilization_threshold_percent: threshold,
-        })
+        Ok(())
     }
 
     pub(crate) fn status(&self) -> Value {

@@ -10,6 +10,9 @@ path = "src/main.rs"
 
 [dependencies]
 anyhow.workspace = true
+ring = "0.17"
+serde.workspace = true
+tempfile.workspace = true
 serde_json.workspace = true
 tiny_http.workspace = true
 url.workspace = true

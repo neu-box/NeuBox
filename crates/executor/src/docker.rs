@@ -838,6 +838,7 @@ fn choose_target(task: &Value) -> &Value {
 
 enum Outcome {
     Normal(i64),
+    Preempted,
     WaitTimeout,
     IdentityTimeout,
     Cancel,
@@ -923,6 +924,7 @@ fn start_container(config: &ClientConfig, container_id: &str) -> Result<(), Dock
 
 enum IdentityWait {
     Found(ContainerIdentity),
+    PreemptRequested,
     Exited,
     Timeout,
     Cancel,
@@ -976,6 +978,7 @@ fn wait_identity(
                 let ok = sandbox.hard_kill(sandbox_name).is_ok();
                 return Ok(IdentityWait::Idle(ok));
             }
+            3 => return Ok(IdentityWait::PreemptRequested),
             _ => {}
         }
         let remaining = registration_deadline.duration_since(now);
@@ -1080,6 +1083,7 @@ fn execute_docker(
             IdentityWait::Exited => {
                 let _ = log.write_str("[neu-box] 容器在观测前已退出，runtime 登记未复核\n");
             }
+            IdentityWait::PreemptRequested => {}
             IdentityWait::Timeout => return Ok(Outcome::IdentityTimeout),
             IdentityWait::Cancel => return Ok(Outcome::Cancel),
             IdentityWait::Idle(ok) => return Ok(Outcome::Idle(ok)),
@@ -1115,6 +1119,24 @@ fn execute_docker(
                 kill_container(config, &state.container_id);
                 log_timeout(log, timeout_seconds);
                 return Ok(Outcome::WaitTimeout);
+            }
+            if stop.load(Ordering::Acquire) == 3 {
+                let path = format!("/containers/{}/kill?signal=SIGKILL", state.container_id);
+                let response = config.request("POST", &path, None)?;
+                match response.status {
+                    204 => return Ok(Outcome::Preempted),
+                    // Already stopped. Inspect again for the real exit code.
+                    409 => {
+                        let current = container_state(config, &state.container_id)?;
+                        if current["Running"] == false
+                            && let Some(code) = current["ExitCode"].as_i64()
+                        {
+                            return Ok(Outcome::Normal(code));
+                        }
+                    }
+                    _ => {}
+                }
+                return Err(response_error(&response, "抢占容器失败"));
             }
             thread::sleep(POLL_INTERVAL);
         }
@@ -1197,7 +1219,7 @@ pub(crate) fn run_docker(
                 let _ = log.write_str("[neu-box] 容器退出，returncode=-1\n");
             }
         }
-        Outcome::IdentityTimeout => {}
+        Outcome::IdentityTimeout | Outcome::Preempted => {}
     }
     let stopped = ensure_container_stopped(&config, &state.container_id);
     if stopped {
@@ -1237,6 +1259,17 @@ pub(crate) fn run_docker(
     }
     match outcome {
         Outcome::Normal(code) => result_dict(code, "", "", false, None),
+        Outcome::Preempted => result_dict(
+            -1,
+            "",
+            "",
+            false,
+            Some(if stopped {
+                "preempted"
+            } else {
+                "preemption_unconfirmed"
+            }),
+        ),
         Outcome::WaitTimeout | Outcome::IdentityTimeout => {
             result_dict(124, "", "", true, Some("execution_timeout"))
         }

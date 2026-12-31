@@ -564,6 +564,7 @@ name = "neubox-integration"
 version = "0.5.0"
 dependencies = [
  "libc",
+ "ring",
  "rusqlite",
  "serde_json",
  "tempfile",
@@ -665,7 +666,10 @@ dependencies = [
  "neubox-isolation",
  "neubox-queue",
  "percent-encoding",
+ "ring",
+ "serde",
  "serde_json",
+ "tempfile",
  "tiny_http",
  "url",
 ]

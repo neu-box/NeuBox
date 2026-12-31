@@ -40,6 +40,7 @@ impl ShareMode {
 pub(crate) enum StopReason {
     Cancelled,
     IdleTimeout,
+    Preempted,
 }
 
 impl StopReason {
@@ -47,6 +48,7 @@ impl StopReason {
         match self {
             Self::Cancelled => 1,
             Self::IdleTimeout => 2,
+            Self::Preempted => 3,
         }
     }
 }

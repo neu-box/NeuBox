@@ -12,6 +12,7 @@ mod idle;
 mod logs;
 mod model;
 mod scheduler;
+mod settings;
 mod view;
 mod window;
 
@@ -31,6 +32,12 @@ use model::{ShareMode, StopReason, TaskData, wall_now};
 use window::TrialWindow;
 
 pub(crate) struct State {
+    pub policy: config::Policy,
+    pub next_policy: Option<(config::Policy, neubox_scheduler::window::WindowConfig)>,
+    pub idle_policy: idle::IdlePolicy,
+    pub idle_epoch: u64,
+    pub watchdog: Option<std::thread::Thread>,
+    pub draining: Vec<String>,
     pub paused: bool,
     pub pause_in_progress: bool,
     pub running_flag: bool,
@@ -51,9 +58,13 @@ pub(crate) struct State {
 pub(crate) struct PendingTask {
     pub task: TaskData,
     pub enqueue_seq: i64,
+    pub preempt_count: u8,
 }
 
 pub(crate) struct RunningTask {
+    pub enqueue_seq: i64,
+    pub preempt_count: u8,
+    pub preemptible: bool,
     pub token: u64,
     pub task: TaskData,
     pub dispatch_seq: i64,
@@ -158,9 +169,15 @@ impl Queue {
             db: database,
             logs_dir: logs.to_path_buf(),
             backend,
-            config,
+            config: config.clone(),
             origin: Instant::now(),
             state: Mutex::new(State {
+                policy: config.policy,
+                next_policy: None,
+                idle_policy: config.idle_policy,
+                idle_epoch: 0,
+                watchdog: None,
+                draining: Vec::new(),
                 paused,
                 pause_in_progress: false,
                 running_flag: false,
@@ -199,8 +216,9 @@ impl Queue {
         let item = PendingTask {
             task,
             enqueue_seq: sequence,
+            preempt_count: 0,
         };
-        if priority != 0 {
+        if state.policy.uses_priority() && priority != 0 {
             state.pending_high.push(item);
         } else {
             state.pending_normal.push(item);
@@ -272,14 +290,10 @@ impl Queue {
             recovered.push(task);
         }
         recovered.sort_by(|left, right| {
-            left.sort_key()
-                .0
-                .cmp(&right.sort_key().0)
-                .then_with(|| {
-                    left.created_at_or_zero()
-                        .partial_cmp(&right.created_at_or_zero())
-                        .unwrap_or(std::cmp::Ordering::Equal)
-                })
+            // Assign global sequence numbers before splitting the priority queues.
+            left.created_at_or_zero()
+                .partial_cmp(&right.created_at_or_zero())
+                .unwrap_or(std::cmp::Ordering::Equal)
                 .then_with(|| left.task_id.cmp(&right.task_id))
         });
         let mut state = self.state.lock().unwrap();
@@ -426,16 +440,16 @@ impl Queue {
     }
 
     pub(crate) fn idle_status(&self, task_id: &str) -> Option<Value> {
-        let policy = &self.config.idle_policy;
+        let state = self.state.lock().unwrap();
+        let policy = &state.idle_policy;
         if !policy.enabled {
             return None;
         }
-        let state = self.state.lock().unwrap();
         let tracker = state.idle_trackers.get(task_id)?;
         Some(tracker.public(policy, self.mono_now()))
     }
 
     pub(crate) fn idle_policy_status(&self) -> Value {
-        self.config.idle_policy.status()
+        self.state.lock().unwrap().idle_policy.status()
     }
 }

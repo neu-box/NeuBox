@@ -14,3 +14,6 @@ rusqlite.workspace = true
 serde_json.workspace = true
 tempfile.workspace = true
 wait-timeout.workspace = true
+
+[dev-dependencies]
+ring = "0.17"

@@ -7,6 +7,9 @@ use std::sync::{Arc, Weak};
 use std::thread;
 use std::time::Duration;
 
+mod fifo;
+
+use crate::config::Policy;
 use crate::idle::{IdleTracker, PHASE_TERMINATING, UtilizationSample};
 use crate::logs;
 use crate::model::{ShareMode, StopReason, TaskData, wall_now};
@@ -29,6 +32,7 @@ struct IdleRef {
 
 enum PickOutcome {
     Entry(String),
+    Backfill(String),
     None,
 }
 
@@ -100,21 +104,32 @@ impl Queue {
             .spawn(move || {
                 Queue::scheduler_loop(scheduler_weak);
             });
-        if self.config.idle_policy.enabled {
-            let watchdog_weak = Arc::downgrade(self);
-            let interval = self.config.idle_policy.sample_interval_seconds;
-            let _ = thread::Builder::new()
-                .name("task-idle-watchdog".to_string())
-                .spawn(move || {
-                    loop {
-                        thread::sleep(Duration::from_secs_f64(interval.max(0.001)));
-                        let Some(queue) = watchdog_weak.upgrade() else {
-                            break;
-                        };
+        let weak = Arc::downgrade(self);
+        let _ = thread::Builder::new()
+            .name("task-idle-watchdog".into())
+            .spawn(move || {
+                while let Some(queue) = weak.upgrade() {
+                    let (interval, epoch) = {
+                        let mut state = queue.state.lock().unwrap();
+                        state.watchdog = Some(thread::current());
+                        let idle = &state.idle_policy;
+                        (
+                            if idle.enabled {
+                                idle.sample_interval_seconds
+                            } else {
+                                30.
+                            },
+                            state.idle_epoch,
+                        )
+                    };
+                    drop(queue);
+                    thread::park_timeout(Duration::from_secs_f64(interval));
+                    let Some(queue) = weak.upgrade() else { break };
+                    if queue.state.lock().unwrap().idle_epoch == epoch {
                         queue.run_idle_watchdog_once();
                     }
-                });
-        }
+                }
+            });
     }
 
     fn scheduler_loop(weak: Weak<Self>) {
@@ -128,10 +143,11 @@ impl Queue {
             let (outcome, dispatched_attempt) = {
                 let _round = queue.round.lock().unwrap();
                 let pick = queue.pick_round();
+                let backfill = matches!(pick, PickOutcome::Backfill(_));
                 match pick {
-                    PickOutcome::Entry(task_id) => {
+                    PickOutcome::Entry(task_id) | PickOutcome::Backfill(task_id) => {
                         let _dispatch_guard = DispatchGuard::new(&queue);
-                        let outcome = queue.dispatch_task(&queue, &task_id);
+                        let outcome = queue.dispatch_task(&queue, &task_id, backfill);
                         (outcome, true)
                     }
                     PickOutcome::None => (DispatchOutcome::Deferred, false),
@@ -158,9 +174,14 @@ impl Queue {
     }
 
     fn pick_round(&self) -> PickOutcome {
-        if self.state.lock().unwrap().paused {
-            return PickOutcome::None;
-        }
+        let policy = {
+            let mut state = self.state.lock().unwrap();
+            state.apply_pending_policy();
+            if state.paused {
+                return PickOutcome::None;
+            }
+            state.policy
+        };
         let needs_probe = {
             let state = self.state.lock().unwrap();
             state
@@ -170,8 +191,11 @@ impl Queue {
                 .any(|item| !item.task.device_ids.is_empty() || item.task.device_num != 0)
         };
         let (free, managed, topology) = if needs_probe {
-            let free = match catch_unwind(AssertUnwindSafe(|| self.backend.free())) {
+            let mut free = match catch_unwind(AssertUnwindSafe(|| self.backend.free())) {
                 Ok(Ok(value)) => value,
+                Ok(Err(_)) | Err(_) if policy != Policy::Window => {
+                    return fifo::cpu_only(&self.state.lock().unwrap());
+                }
                 Ok(Err(_)) | Err(_) => Vec::new(),
             };
             let managed =
@@ -185,11 +209,27 @@ impl Queue {
             } else {
                 HashMap::new()
             };
+            let state = self.state.lock().unwrap();
+            free.retain(|id| !state.draining.contains(id));
+            let mut managed = managed;
+            managed.retain(|id| !state.draining.contains(id));
             (free, managed, topology)
         } else {
             (Vec::new(), Vec::new(), HashMap::new())
         };
 
+        match policy {
+            Policy::Window => self.pick_window(free, managed, topology),
+            Policy::Fifo | Policy::Preemptive => self.pick_fifo(&free, &managed),
+        }
+    }
+
+    fn pick_window(
+        &self,
+        free: Vec<String>,
+        managed: Vec<String>,
+        topology: HashMap<String, i64>,
+    ) -> PickOutcome {
         let mut state_guard = self.state.lock().unwrap();
         {
             let state = &mut *state_guard;
@@ -234,7 +274,7 @@ impl Queue {
                 shared: item.task.share_mode.is_shared(),
             })
             .collect();
-        let margin = self.config.window.margin;
+        let margin = trial_window.config.margin;
         let mut running_views: Vec<RunningView<'_>> =
             Vec::with_capacity(running.len() + running_acquires.len());
         for item in running.values() {
@@ -272,15 +312,23 @@ impl Queue {
         }
     }
 
-    fn dispatch_task(&self, self_arc: &Arc<Self>, task_id: &str) -> DispatchOutcome {
-        let task = {
+    fn dispatch_task(
+        &self,
+        self_arc: &Arc<Self>,
+        task_id: &str,
+        preemptible: bool,
+    ) -> DispatchOutcome {
+        let (task, policy) = {
             let state = self.state.lock().unwrap();
-            state
-                .pending_high
-                .iter()
-                .chain(state.pending_normal.iter())
-                .find(|item| item.task.task_id == task_id)
-                .map(|item| item.task.clone())
+            (
+                state
+                    .pending_high
+                    .iter()
+                    .chain(state.pending_normal.iter())
+                    .find(|item| item.task.task_id == task_id)
+                    .map(|item| item.task.clone()),
+                state.policy,
+            )
         };
         let Some(task) = task else {
             return DispatchOutcome::Deferred;
@@ -289,13 +337,30 @@ impl Queue {
         let devices = if !task.device_ids.is_empty() || task.device_num > 0 {
             let free = match catch_unwind(AssertUnwindSafe(|| self.backend.free())) {
                 Ok(Ok(value)) => value,
+                Ok(Err(_)) | Err(_) if policy != Policy::Window => {
+                    return DispatchOutcome::Deferred;
+                }
                 Ok(Err(_)) | Err(_) => Vec::new(),
             };
+            let mut reserved = Vec::new();
             let (shared_used, exclusive_used) = {
                 let state = self.state.lock().unwrap();
-                snapshot_occupied(&state)
+                let (shared, exclusive) = snapshot_occupied(&state);
+                // The second probe may see a release since the scheduling decision.
+                if preemptible && let Some(head) = state.pending_normal.first() {
+                    let pool = available_pool(&head.task, &free, &shared, &exclusive);
+                    if is_schedulable_task(&head.task, &pool) {
+                        return DispatchOutcome::Deferred;
+                    }
+                    reserved.clone_from(&head.task.device_ids);
+                }
+                (shared, exclusive)
             };
-            let available = available_pool(&task, &free, &shared_used, &exclusive_used);
+            let available = if preemptible {
+                exclusive_pool(&free, &shared_used, &exclusive_used)
+            } else {
+                available_pool(&task, &free, &shared_used, &exclusive_used)
+            };
             if !task.device_ids.is_empty() {
                 if task
                     .device_ids
@@ -314,7 +379,11 @@ impl Queue {
                 }
                 let topology = catch_unwind(AssertUnwindSafe(|| self.backend.topology(&available)))
                     .unwrap_or_default();
-                let selected = window::select_automatic(task.device_num, &available, &topology);
+                let selected = if preemptible {
+                    fifo::select_backfill(count, &available, &reserved, &topology)
+                } else {
+                    window::select_automatic(task.device_num, &available, &topology)
+                };
                 if selected.len() < count {
                     return DispatchOutcome::Deferred;
                 }
@@ -352,7 +421,12 @@ impl Queue {
         let stop = Arc::new(AtomicU8::new(0));
         let (executor_task, running_sandbox_name) = {
             let mut state = self.state.lock().unwrap();
-            let Some(mut task) = remove_pending_task(&mut state, task_id) else {
+            let Some(PendingTask {
+                mut task,
+                enqueue_seq,
+                preempt_count,
+            }) = remove_pending_task(&mut state, task_id)
+            else {
                 drop(state);
                 let _allocation = AllocationGuard::new(self);
                 let _ = catch_unwind(AssertUnwindSafe(|| self.backend.destroy(&sandbox_name)));
@@ -370,6 +444,9 @@ impl Queue {
             state.running.insert(
                 task_id.to_string(),
                 RunningTask {
+                    enqueue_seq,
+                    preempt_count,
+                    preemptible,
                     token,
                     task,
                     dispatch_seq,
@@ -410,6 +487,13 @@ impl Queue {
             self.finish_start_failure(task_id, "sandbox 或执行器启动失败: 非法任务 ID".to_string());
             return DispatchOutcome::Failed;
         };
+        if preemptible {
+            logs::append_log(
+                &self.logs_dir,
+                task_id,
+                "\n[neu-box] 提前使用空闲卡，本次执行可被抢占。\n",
+            );
+        }
         let queue_clone = self_arc.clone();
         let backend = self.backend.clone();
         let stop_thread = stop.clone();
@@ -457,6 +541,7 @@ impl Queue {
             let mut state = self.state.lock().unwrap();
             let State {
                 running,
+                idle_policy,
                 idle_trackers,
                 ..
             } = &mut *state;
@@ -468,10 +553,7 @@ impl Queue {
             running.task.execution_started_mono = Some(mono_start);
             running.task.execution_started_at = Some(wall_start);
             running.task.deadline_at = deadline;
-            if self.config.idle_policy.enabled
-                && !running.task.devices.is_empty()
-                && !task_id.is_empty()
-            {
+            if idle_policy.enabled && !running.task.devices.is_empty() && !task_id.is_empty() {
                 idle_trackers.insert(
                     task_id.to_string(),
                     IdleTracker::new(
@@ -546,6 +628,21 @@ impl Queue {
                 map
             }
         };
+        if cleanup_ok
+            && result_map.get("error").and_then(Value::as_str) == Some("preempted")
+            && result_map.get("timed_out") != Some(&Value::Bool(true))
+        {
+            match self.requeue_preempted(task_id) {
+                Ok(true) => return,
+                Ok(false) => {}
+                Err(error) => {
+                    result_map.insert(
+                        "error".into(),
+                        json!(format!("抢占后重新入队失败: {error}")),
+                    );
+                }
+            }
+        }
         let (stop_reason, idle_hard_kill_failed) = {
             let state = self.state.lock().unwrap();
             match state.running.get(task_id) {
@@ -719,7 +816,10 @@ impl Queue {
     }
 
     fn run_idle_watchdog_once(self: &Arc<Self>) -> Option<Value> {
-        let policy = self.config.idle_policy.clone();
+        let (policy, epoch) = {
+            let state = self.state.lock().unwrap();
+            (state.idle_policy.clone(), state.idle_epoch)
+        };
         if !policy.enabled {
             return None;
         }
@@ -749,6 +849,9 @@ impl Queue {
         let mut expired: Vec<(String, IdleGeneration, Value)> = Vec::new();
         {
             let mut state = self.state.lock().unwrap();
+            if epoch != state.idle_epoch {
+                return None;
+            }
             let State {
                 running,
                 idle_trackers,
@@ -911,8 +1014,8 @@ impl Queue {
 
     fn claim_idle_expiry(&self, task_id: &str, generation: &IdleGeneration) -> bool {
         let now = self.mono_now();
-        let policy = &self.config.idle_policy;
         let mut state = self.state.lock().unwrap();
+        let policy = state.idle_policy.clone();
         let State {
             running,
             idle_trackers,
@@ -1033,27 +1136,27 @@ impl Queue {
     }
 }
 
-fn remove_pending_task(state: &mut State, task_id: &str) -> Option<TaskData> {
+fn remove_pending_task(state: &mut State, task_id: &str) -> Option<PendingTask> {
     if let Some(index) = state
         .pending_high
         .iter()
         .position(|item| item.task.task_id == task_id)
     {
-        return Some(state.pending_high.remove(index).task);
+        return Some(state.pending_high.remove(index));
     }
     if let Some(index) = state
         .pending_normal
         .iter()
         .position(|item| item.task.task_id == task_id)
     {
-        return Some(state.pending_normal.remove(index).task);
+        return Some(state.pending_normal.remove(index));
     }
     None
 }
 
 fn snapshot_occupied(state: &State) -> (HashSet<String>, HashSet<String>) {
     let mut shared_used = HashSet::new();
-    let mut exclusive_used = HashSet::new();
+    let mut exclusive_used: HashSet<String> = state.draining.iter().cloned().collect();
     for item in state.running.values() {
         for device in &item.task.devices {
             match item.task.share_mode {

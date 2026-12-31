@@ -367,3 +367,47 @@ fn concurrent_jobs_do_not_inherit_sibling_script_fd() {
     assert_eq!(script_result["returncode"], 0);
     assert_eq!(script_result["timed_out"], false);
 }
+
+#[test]
+fn host_confirms_preemption_after_start() {
+    let Some((user, _)) = current_user() else {
+        return;
+    };
+    // The executor joins its own stopped child before calling started().
+    struct ChildSandbox(Mutex<Option<i32>>);
+    impl Sandbox for ChildSandbox {
+        fn join(&self, _: &str, pid: i32) -> anyhow::Result<()> {
+            *self.0.lock().unwrap() = Some(pid);
+            Ok(())
+        }
+        fn hard_kill(&self, _: &str) -> anyhow::Result<()> {
+            let pid = self.0.lock().unwrap().take().unwrap();
+            assert!(pid > 0);
+            assert_eq!(unsafe { libc::kill(pid, libc::SIGKILL) }, 0);
+            Ok(())
+        }
+        fn release_container(&self, _: u64) -> anyhow::Result<()> {
+            unreachable!()
+        }
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let stop = AtomicU8::new(0);
+    let task = json!({
+        "task_id":"deadbeef1234","user_id":user,"command_mode":"argv","command":"",
+        "command_argv":["/bin/sleep","5"],"target":{"type":"host"}
+    });
+    let result = run(
+        &task,
+        "sbx_test_deadbeef1234",
+        &[],
+        &dir.path().join("db"),
+        &dir.path().join("log"),
+        &ChildSandbox(Mutex::new(None)),
+        &stop,
+        &|| stop.store(3, Ordering::Release),
+    )
+    .unwrap();
+    assert_eq!(result["returncode"], -9);
+    assert_eq!(result["error"], "preempted");
+    assert_eq!(result["timed_out"], false);
+}

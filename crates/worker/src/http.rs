@@ -56,6 +56,10 @@ fn dispatch(
         ("GET", "/status") => {
             let mut status = node.devices.status();
             status["maintenance"] = queue.maintenance_status();
+            status["scheduler"] = queue.scheduler_status();
+            if let Ok(pool) = node.admin.summary(&node.devices) {
+                status["protection"] = pool;
+            }
             status["api_version"] = json!(API_VERSION);
             (200, status)
         }
@@ -107,6 +111,24 @@ fn handle(req: &mut Request, node: &Node, queue: &Queue) -> Reply {
     {
         return (413, json!({"error":"请求体过大或读取失败"}));
     }
+    let admin = matches!(path.as_str(), "/admin/config" | "/admin/config/reset");
+    if admin {
+        let field = |name: &'static str| {
+            req.headers()
+                .iter()
+                .find(|h| h.field.equiv(name))
+                .map_or("", |h| h.value.as_str())
+        };
+        if !node.admin.authenticate(
+            req.method().as_str(),
+            &path,
+            &bytes,
+            field("X-NeuBox-Time"),
+            field("X-NeuBox-Signature"),
+        ) {
+            return (403, json!({"error":"节点管理未启用或签名无效"}));
+        }
+    }
     let body = if bytes.is_empty() {
         json!({})
     } else {
@@ -115,6 +137,11 @@ fn handle(req: &mut Request, node: &Node, queue: &Queue) -> Reply {
             _ => return (400, json!({"error":"请求体必须为 JSON 对象"})),
         }
     };
+    if admin {
+        return node
+            .admin
+            .handle(&node.devices, queue, req.method().as_str(), &path, &body);
+    }
     let method = match req.method().as_str() {
         "HEAD" => "GET",
         method => method,

@@ -53,8 +53,13 @@ impl Devices {
     }
 
     pub fn free(&self) -> anyhow::Result<Vec<String>> {
+        Ok(self.probe_free()?.unwrap_or_default())
+    }
+
+    /// Keep an unavailable probe distinct from a confirmed all-busy node.
+    pub fn probe_free(&self) -> anyhow::Result<Option<Vec<String>>> {
         let Some(external) = devfs::external_busy(&self.inner) else {
-            return Ok(Vec::new());
+            return Ok(None);
         };
         let allocated: HashSet<String> = db::all_sandbox_devices(&self.inner.db_path)?
             .into_iter()
@@ -65,7 +70,7 @@ impl Devices {
             .filter(|device| !allocated.contains(device) && !external.contains(device))
             .collect();
         sort_devices(&mut free);
-        Ok(free)
+        Ok(Some(free))
     }
 
     /// Devices a shared task may join.  Cards allocated by exclusive tasks are
@@ -313,5 +318,58 @@ fn status_snapshot(ctx: &Context) -> Value {
 impl Devices {
     pub(crate) fn from_context(inner: Arc<Context>) -> Self {
         Self { inner }
+    }
+}
+
+impl Devices {
+    pub const MAX_PROTECTED: usize = bpf::MAX_PROTECTED_DEVICES;
+
+    pub fn protected(&self) -> Result<Vec<String>> {
+        protection::protected_devices(&self.inner)
+    }
+
+    pub fn startup_pool(&self) -> Result<Vec<String>> {
+        protection::startup_pool(&self.inner)
+    }
+
+    pub fn resolve_pool(&self, minors: &[i64]) -> Result<Vec<String>> {
+        if minors.iter().collect::<HashSet<_>>().len() != minors.len() {
+            bail!("保护卡编号重复")
+        }
+        protection::resolve_explicit(&self.inner, minors)
+    }
+
+    pub fn verified_idle(&self) -> Result<Vec<String>> {
+        let (ids, _) = protection::verified_idle(&self.inner)?;
+        let allocated = db::all_sandbox_devices(&self.inner.db_path)?;
+        Ok(self
+            .managed()
+            .into_iter()
+            .filter(|id| {
+                !allocated.contains(id) && parse_minor_identity(id).is_ok_and(|n| ids.contains(&n))
+            })
+            .collect())
+    }
+
+    pub fn pinned_pool(&self) -> Result<Vec<String>> {
+        sandbox::protection_command(&self.inner, None)
+    }
+
+    pub fn set_active_pool(&self, active: Vec<String>) -> Result<()> {
+        let ids = active
+            .iter()
+            .map(|id| parse_minor_identity(id))
+            .collect::<Result<Vec<_>>>()?;
+        if self.resolve_pool(&ids)? != active {
+            bail!("保护卡物理设备标识已改变")
+        }
+        *self.inner.runtime_pool.lock().unwrap() = Some(active);
+        self.inner.telemetry.lock().unwrap().snapshot = None;
+        Ok(())
+    }
+
+    pub fn change_protection(&self, id: &str, add: bool) -> Result<()> {
+        sandbox::protection_command(&self.inner, Some((id, add)))?;
+        Ok(())
     }
 }

@@ -59,6 +59,10 @@ fn maintenance_and_validation() {
     assert_eq!(status, 200, "{worker}");
     assert_eq!(worker["maintenance"]["paused"], json!(true));
     assert_eq!(worker["total_devices"], json!(0));
+    assert_eq!(
+        worker["scheduler"],
+        json!({"policy":"window","preemptible_tasks":0,"preempting_tasks":0})
+    );
 
     let cli = node.run_cli(&["--json", "check"]);
     assert_success(&cli, "CLI compatibility check");
@@ -205,4 +209,78 @@ fn client_cpu_submit_execution_and_release_printf() {
 #[test]
 fn client_cpu_submit_execution_and_release_hard_timeout() {
     run_cpu_task(true);
+}
+
+#[test]
+fn scheduler_policy_is_local_to_each_worker_config() {
+    let fifo = Node::with_scheduler(Some("fifo"));
+    let preemptive = Node::with_scheduler(Some("preemptive"));
+    assert_eq!(fifo.get_json("/status").1["scheduler"]["policy"], "fifo");
+    assert_eq!(
+        preemptive.get_json("/status").1["scheduler"]["policy"],
+        "preemptive"
+    );
+}
+
+#[test]
+fn live_node_settings_require_authentication_and_current_revision() {
+    use neubox_integration::request_with_headers;
+    use ring::hmac;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    let legacy = Node::new();
+    assert_eq!(legacy.get_json("/admin/config").0, 403);
+    let secret = "test".repeat(12);
+    let node = Node::with_admin(&secret);
+    let key = hmac::Key::new(hmac::HMAC_SHA256, secret.as_bytes());
+    let call = |method: &str, body: Value| {
+        let path = if method == "POST" {
+            "/admin/config/reset"
+        } else {
+            "/admin/config"
+        };
+        let raw = serde_json::to_vec(&body).unwrap();
+        let time = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs()
+            .to_string();
+        let mut data = format!("{method}\n{path}\n{time}\n").into_bytes();
+        data.extend_from_slice(&raw);
+        let signature: String = hmac::sign(&key, &data)
+            .as_ref()
+            .iter()
+            .map(|v| format!("{v:02x}"))
+            .collect();
+        request_with_headers(
+            node.port(),
+            method,
+            path,
+            Some(&raw),
+            &[("X-NeuBox-Time", &time), ("X-NeuBox-Signature", &signature)],
+        )
+        .unwrap()
+    };
+
+    assert_eq!(node.get_json("/admin/config").0, 403);
+    let invalid = json!({"revision":0,"policy":"fifo","protected_devices":[1]});
+    assert_eq!(call("PATCH", invalid).status, 400);
+    assert_eq!(node.get_json("/status").1["scheduler"]["policy"], "window");
+    let update = json!({"revision":0,"policy":"fifo","idle":{"timeout_seconds":0}});
+    let response = call("PATCH", update.clone());
+    assert_eq!(response.status, 200);
+    assert_eq!(response.json()["protection"]["revision"], 1);
+    assert_eq!(
+        node.get_json("/status").1["maintenance"]["idle_watchdog"]["enabled"],
+        false
+    );
+    assert_eq!(call("PATCH", update).status, 400);
+    assert_eq!(call("GET", json!({})).json()["policy"], "fifo");
+    assert_eq!(
+        legacy.get_json("/status").1["scheduler"]["policy"],
+        "window"
+    );
+    let restored = call("POST", json!({"revision":1})).json();
+    assert_eq!(restored["policy"], "window");
+    assert_eq!(restored["idle"]["timeout_seconds"], 900.0);
 }

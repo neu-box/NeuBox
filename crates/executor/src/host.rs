@@ -654,6 +654,25 @@ pub(crate) fn run_host(
             };
             return result_dict(124, &stdout, "", true, Some(&error));
         }
+        if stop_value == 3 {
+            let killed = sandbox.hard_kill(sandbox_name).is_ok();
+            if !killed && let Ok(None) = child.try_wait() {
+                kill_process(pid);
+            }
+            let status = wait_bounded(&mut child, CONFIRM_TIMEOUT);
+            join_reader_timeout(reader.take(), READER_GRACE);
+            let stdout = output.lock().unwrap_or_else(|e| e.into_inner()).clone();
+            let Some(status) = status else {
+                return result_dict(-1, &stdout, "", false, Some("preemption_unconfirmed"));
+            };
+            // Normal exit can race with the scheduler's request. Never replay it.
+            let error = (status.signal() == Some(libc::SIGKILL)).then_some(if killed {
+                "preempted"
+            } else {
+                "preemption_failed"
+            });
+            return result_dict(exit_code(status), &stdout, "", false, error);
+        }
         thread::sleep(POLL_INTERVAL);
     }
 }

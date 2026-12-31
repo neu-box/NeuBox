@@ -11,8 +11,8 @@
 | `crates/client` | 命令行、HTTP 客户端、本机升级 | `neubox` |
 | `crates/worker` | 进程入口、HTTP 路由、连接下列服务 | `neuboxd` |
 | `crates/control` | 配置、节点维护、SQLite 迁移和检查 | Worker |
-| `crates/queue` | 任务和会话、调度循环、空闲回收 | Worker |
-| `crates/scheduler` | 试探窗口、阻塞队首、NUMA 选卡 | 队列直接调用 |
+| `crates/queue` | 任务和会话、按节点选择策略、FIFO 派发和抢占重排、空闲回收 | Worker |
+| `crates/scheduler` | 试探窗口、阻塞队首、抢占任务选择、NUMA 选卡 | 队列直接调用 |
 | `crates/devices` | 设备清单、保护池、状态和采样 | Worker |
 | `crates/isolation` | 沙盒生命周期、容器登记和回收 | Worker |
 | `crates/executor` | 宿主机与 Docker 任务执行、日志和截止时间 | Worker |
