@@ -16,6 +16,9 @@ target/debug/neu-box-deployment-tests --self-check
 ```
 
 - `crates/*` 内的测试覆盖客户端、控制面、设备、隔离、调度、执行、OCI 和驱动采集。
+  单独验证保护卡变更时运行
+  `cargo test --locked --offline -p neubox-devices -p neubox-sandbox`。
+  测试覆盖设备占用、已打开的设备文件、沙盒分配和卡号映射校验。
 - `tools/integration` 通过回环地址和临时数据库测试实际二进制，设备和沙盒使用测试替身。
   这些测试需要本机端口和启动子进程的权限。调试版 Worker 的 `--test-root` 只接受
   回环地址、独立数据库、零卡配置和独立的模拟沙盒路径。

@@ -772,7 +772,7 @@ GET /status
   `users` 只是进程里能解析出的 Linux 账户，三者不合并。
 - `numa_node` 是通用 sysfs（缺失时可用厂商 `pci_bus_id` fallback）解析出的真实
   NUMA 节点；未知或 `-1` 为 `null`，不会被当成节点 0。
-- `protected` 表示这张卡属于 `NEU_BOX_PROTECTED_DEVICES` 固定保护池；
+- `protected` 表示这张卡属于当前已生效的保护池；
   `protected_idle` 区分“保护池空闲卡”（true）与“保护池但已分配/忙”（false），
   未知为 `null`。池成员身份本身不是占用，不减少 `idle_devices`，也不改变
   `scheduler_free`。顶层 `protected_devices` / `protected_pool_known` 给出配置

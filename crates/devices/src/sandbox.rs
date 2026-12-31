@@ -217,3 +217,31 @@ pub(crate) fn active_sandbox_count(ctx: &Context) -> i64 {
 }
 
 pub(crate) fn _unused_path(_: &Path) {}
+
+pub(crate) fn protection_command(
+    ctx: &Context,
+    change: Option<(&str, bool)>,
+) -> Result<Vec<String>> {
+    let mut args = if change.is_some() {
+        policy_args(ctx)?
+    } else {
+        Vec::new()
+    };
+    args.push("protection".into());
+    if let Some((id, add)) = change {
+        args.push(if add { "add" } else { "remove" }.into());
+        args.push(id.to_owned());
+    }
+    let output = run_native(ctx, &args)
+        .map_err(|e| anyhow::anyhow!("保护卡操作失败: {}", display_run_error(&e)))?;
+    if output.status != 0 {
+        bail!(
+            "保护卡操作失败: {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        )
+    }
+    Ok(std::str::from_utf8(&output.stdout)?
+        .lines()
+        .map(String::from)
+        .collect())
+}

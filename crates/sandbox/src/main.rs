@@ -44,6 +44,7 @@ use crate::state::{
 
 #[derive(Debug, PartialEq, Eq)]
 enum Command {
+    Protection,
     Load,
     Create,
     Join,
@@ -58,6 +59,7 @@ enum Command {
 
 fn command_kind(command: &str) -> Command {
     match command {
+        "protection" => Command::Protection,
         "load" => Command::Load,
         "create" => Command::Create,
         "join" => Command::Join,
@@ -429,6 +431,39 @@ fn dispatch(
             dump_bpf_maps(stdout)?;
             let _ = writeln!(stdout, "\n--- 进程列表 ---");
             show_cgroup_processes(&arguments[1], stdout)?;
+            Ok(0)
+        }
+        Command::Protection => {
+            // ProcessLock serializes this comparison and the single-key update with create/destroy.
+            crate::bpf::validate_bpf_status_ready(&object_path)?;
+            if arguments.len() == 1 {
+                for device in maps::pinned_protected_devices()? {
+                    writeln!(stdout, "{}:{}", device.major, device.minor)
+                        .map_err(|_| SandboxError::runtime("无法输出保护卡"))?;
+                }
+                return Ok(0);
+            }
+            let [_, op, id] = arguments else {
+                return Err(SandboxError::invalid_argument(
+                    "protection [add|remove major:minor]",
+                ));
+            };
+            let device = &parse_device(id)?;
+            let previous = policy()?;
+            let mut next = previous.clone();
+            match op.as_str() {
+                "add" if !previous.protected_devices.contains(device) => {
+                    next.protected_devices.push(*device)
+                }
+                "remove" if previous.protected_devices.contains(device) => {
+                    next.protected_devices.retain(|d| d != device)
+                }
+                _ => return Err(SandboxError::invalid_argument("保护卡变更无效")),
+            }
+            let next = normalize_bpf_policy(&next)?;
+            crate::bpf::ensure_bpf_ready(&object_path, previous)?;
+            maps::update_protection(device, op == "add")?;
+            maps::validate_pinned_protected_devices(&next)?;
             Ok(0)
         }
         Command::Load => {

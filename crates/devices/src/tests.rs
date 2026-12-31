@@ -1591,3 +1591,45 @@ fn utilization_snapshot_fails_closed_without_falling_back_to_cache() {
     assert_eq!(invalid["stale"], true);
     assert_eq!(h.runner.calls().len(), 2);
 }
+
+#[test]
+fn live_pool_checks_busy_open_allocated_and_device_identity() {
+    let h = Harness::new();
+    h.set_filter("nvidia[0-9]+");
+    for index in 0..4 {
+        h.add_card(&format!("nvidia{index}"), 195, index);
+    }
+    h.env.set("NEU_BOX_PROTECTED_DEVICES", "0");
+    h.env.set("NEU_BOX_DEVICE_INFO_SCRIPT", "/fake/info");
+    h.fs.add_char("/proc/555/fd/9", 195, 0);
+    h.add_sandbox("sbx_task", &["195:1"]);
+    h.queue_script(
+        &json!({
+            "total": 4, "busy_ids": [2],
+            "devices": (0..4).map(|id| script_device(id, json!({}))).collect::<Vec<_>>()
+        }),
+        true,
+    );
+    let dev = h.devices();
+    assert_eq!(dev.verified_idle().unwrap(), ["195:3"]);
+    assert!(dev.resolve_pool(&[1, 1]).is_err());
+    assert!(dev.resolve_pool(&[4]).is_err());
+    assert!(dev.set_active_pool(vec!["196:3".into()]).is_err());
+    assert_eq!(dev.protected().unwrap(), ["195:0"]);
+    h.runner.push_output(0, "", "");
+    dev.change_protection("195:3", true).unwrap();
+    let args = &h.runner.calls().last().unwrap().1.clone();
+    assert!(args.ends_with(&[
+        "195:0".into(),
+        "protection".into(),
+        "add".into(),
+        "195:3".into()
+    ]));
+    dev.set_active_pool(dev.resolve_pool(&[0, 3]).unwrap())
+        .unwrap();
+    assert_eq!(dev.protected().unwrap(), ["195:0", "195:3"]);
+    assert_eq!(dev.startup_pool().unwrap(), ["195:0"]);
+    h.runner.push_output(1, "", "reserved");
+    assert!(dev.change_protection("195:3", false).is_err());
+    assert_eq!(dev.protected().unwrap(), ["195:0", "195:3"]);
+}
